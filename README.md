@@ -1,0 +1,69 @@
+# AutoCore — Voice-First, Local-First AI Orchestration Platform
+
+**Hackathon:** Scaler × Wispr Flow — India Runs on Voice  
+**Theme:** Everyday Access for All  
+**Mode:** Keyless, Local-First Working Prototype (₹0 Paid API Budget)
+
+## What AutoCore Does
+Humans should not need to understand how every application works. AutoCore converts natural spoken or dictated instructions (English, Hindi, and Hinglish) into structured, dependency-aware, user-approved actions—and reports truthful execution outcomes.
+
+Instead of acting as a chatbot or single-command assistant, AutoCore:
+1. Extracts multiple interconnected actions from one natural instruction.
+2. Models data and execution dependencies (e.g., changing an appointment from 10 AM to 11 AM updates the linked reminder and draft message and invalidates stale approvals).
+3. Asks focused clarification questions when contacts, dates, or AM/PM times are ambiguous.
+4. Requires deterministic policy checks and explicit user approval before executing any action.
+5. Distinguishes **completed local actions** (calendar events, tasks, reminders) from **prepared actions awaiting user interaction** (WhatsApp chat links, email drafts, `.ics` exports).
+
+## Supported Functionality (P0)
+- **Voice & Text Input:** Local Faster-Whisper CPU STT integration (when installed), Wispr Flow dictation-compatible accessible input field, and manual text fallback.
+- **Multilingual Understanding:** Local LLM adapter (`llama-server` / Liquid AI `LFM3-1.7B-Q4_K_M` GGUF) + always-available deterministic English/Hindi/Hinglish fallback engine.
+- **Dependency-Aware Planning & Contextual Corrections:** Time/date shifts, reminder offsets, recipient replacement, action removal, and optimistic plan versioning (`STALE_PLAN_VERSION` protection).
+- **Local Connectors:**
+  - Persistent SQLite Calendar + RFC 5545 `.ics` export
+  - Persistent Local Tasks
+  - Persistent Reminders linked to events/tasks
+  - User-managed Contact Directory (with E.164 validation & disambiguation)
+  - WhatsApp message preparation (`https://wa.me/...` link; user presses Send)
+  - Email draft preparation (local draft + `mailto:` composer with header-injection guard)
+- **Engineering Verification Harness:** Accessible browser UI served at `http://127.0.0.1:8000/` when the final `frontend/dist` bundle is not present.
+
+## Quick Start (Local Python)
+No secret API keys are required.
+```bash
+cd backend
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+Open `http://127.0.0.1:8000/` in your browser (or `/docs` for OpenAPI).
+
+## Docker Startup (Keyless)
+```bash
+docker compose up --build
+```
+Optional local LLM profile (after downloading weights with `scripts/setup_models.py`):
+```bash
+docker compose --profile local-llm up --build
+```
+
+## Local Model Setup
+Models are **not** committed to Git. To download `Systran/faster-whisper-small` and `LiquidAI/LFM3-1.7B-GGUF` (`LFM3-1.7B-Q4_K_M.gguf` + `LFM3_LICENSE.txt`) into `./models/`:
+```bash
+python scripts/setup_models.py
+```
+If models are absent or offline, AutoCore still boots immediately and operates via its deterministic fallback engine and Wispr Flow / manual text input.
+
+## Hardware Expectations
+- Consumer x86_64/ARM64 CPU laptop (no GPU required; tested on 12th Gen Intel Core i5-12500H, 16 GB RAM, CPU-only).
+- Backend + SQLite + deterministic fallback require < 150 MB RAM.
+- Optional `LFM3-1.7B-Q4_K_M` (~1.02 GiB GGUF, ~2.0–2.3 GB RSS) + `faster-whisper-small` (`INT8`, ~464 MB disk, ~325 MB delta RSS) run locally on CPU without paid APIs.
+
+## Known Limitations
+- WhatsApp links open a prefilled chat; AutoCore never bypasses WhatsApp or auto-sends messages.
+- Email drafts are saved locally and opened via `mailto:` (or copyable text if long); no SMTP/paid email API is used.
+- Local reminders are active while AutoCore is running; guaranteed background OS push notifications when the browser/app is closed are not promised.
+- Live Google Calendar / Gmail OAuth connectors are P1 stubs and disabled in default keyless standalone mode.
+- Local Whisper / `LFM3-1.7B` model weights require network access to Hugging Face to download initially unless pre-cached in `./models/`.
+
+## Troubleshooting
+- **Port 8000 busy:** Run `uvicorn app.main:app --port 8001` or adjust `docker-compose.yml`.
+- **Microphone denied / Whisper unavailable:** Use Wispr Flow dictation or type directly into the command box.
+- **Database migrations:** Handled automatically via Alembic on startup (`AUTOCORE_DATABASE_URL`).

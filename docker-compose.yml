@@ -1,0 +1,69 @@
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: autocore-backend
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      AUTOCORE_ENV: production
+      AUTOCORE_HOST: 0.0.0.0
+      AUTOCORE_PORT: 8000
+      AUTOCORE_DEFAULT_TIMEZONE: Asia/Kolkata
+      AUTOCORE_DATABASE_URL: sqlite:////app/data/autocore.db
+      AUTOCORE_STT_ENABLED: "true"
+      AUTOCORE_STT_MODEL: Systran/faster-whisper-small
+      AUTOCORE_STT_CACHE_DIR: /app/models/whisper
+      AUTOCORE_STT_DOWNLOAD_ON_STARTUP: "false"
+      AUTOCORE_LLM_PROVIDER: llama_server
+      AUTOCORE_LLM_BASE_URL: http://llm:8080
+      AUTOCORE_LLM_MODEL_NAME: LFM3-1.7B-Q4_K_M.gguf
+      AUTOCORE_ALLOWED_ORIGINS: http://127.0.0.1:8000,http://localhost:8000,http://127.0.0.1:5173,http://localhost:5173
+      AUTOCORE_EXPOSE_DIAGNOSTICS: "true"
+    volumes:
+      - autocore_data:/app/data
+      - ./models:/app/models
+    restart: unless-stopped
+    mem_limit: 2048m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/ready', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # Optional local LLM inference service (LiquidAI LFM3-1.7B Q4_K_M; no exposed host ports)
+  llm:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile.llm
+    image: autocore-llm:b12810
+    container_name: autocore-llm
+    profiles: ["local-llm"]
+    command:
+      - "--model"
+      - "/models/llm/LFM3-1.7B-Q4_K_M.gguf"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8080"
+      - "--ctx-size"
+      - "2048"
+      - "--threads"
+      - "4"
+      - "--reasoning-budget"
+      - "0"
+    volumes:
+      - ./models:/models:ro
+    restart: unless-stopped
+    mem_limit: 3500m
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8080/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+volumes:
+  autocore_data:

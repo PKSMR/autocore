@@ -1,0 +1,551 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AutoCore — Engineering Verification Harness</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --surface-2: #273449;
+      --text: #f8fafc;
+      --muted: #cbd5e1;
+      --accent: #38bdf8;
+      --accent-text: #082f49;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+      --border: #475569;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      padding: 1rem;
+    }
+    .container { max-width: 1080px; margin: 0 auto; }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.75rem;
+      padding-bottom: 1rem;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 1rem;
+    }
+    h1, h2, h3 { margin: 0 0 0.5rem; }
+    .badge {
+      display: inline-block;
+      padding: 0.2rem 0.6rem;
+      border-radius: 999px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 1rem;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 0.75rem;
+      padding: 1rem;
+      margin-bottom: 1rem;
+    }
+    label { display: block; font-weight: 600; margin-bottom: 0.35rem; }
+    textarea, input[type="text"], input[type="email"], select {
+      width: 100%;
+      padding: 0.65rem 0.75rem;
+      border-radius: 0.5rem;
+      border: 2px solid var(--border);
+      background: #0b1220;
+      color: var(--text);
+      font-size: 1rem;
+    }
+    textarea:focus, input:focus, button:focus, select:focus, a:focus {
+      outline: 3px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .btn-row { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.75rem; }
+    button, .btn-link {
+      min-height: 44px;
+      padding: 0.55rem 1rem;
+      border-radius: 0.5rem;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      font-size: 0.95rem;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+    button.ok { background: #15803d; border-color: #22c55e; }
+    button.danger { background: #991b1b; border-color: #ef4444; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .status-box {
+      padding: 0.75rem;
+      border-radius: 0.5rem;
+      background: #0b1220;
+      border-left: 4px solid var(--accent);
+      margin-top: 0.75rem;
+    }
+    .status-box.error { border-left-color: var(--err); }
+    .status-box.ok { border-left-color: var(--ok); }
+    .status-box.warn { border-left-color: var(--warn); }
+    .action-item {
+      border: 1px solid var(--border);
+      border-radius: 0.5rem;
+      padding: 0.75rem;
+      margin-bottom: 0.65rem;
+      background: #0b1220;
+    }
+    .muted { color: var(--muted); font-size: 0.9rem; }
+    .sr-only {
+      position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+      overflow: hidden; clip: rect(0,0,0,0); border: 0;
+    }
+  </style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <div>
+      <h1>AutoCore <span class="badge">Engineering Test Harness</span></h1>
+      <p class="muted" style="margin:0">Minimal accessible integration harness for backend verification. Daksh owns the final React product UI in <code>frontend/</code>.</p>
+    </div>
+    <div id="capabilityBadges" aria-live="polite">Loading capabilities...</div>
+  </header>
+
+  <div id="liveAnnouncement" class="sr-only" aria-live="assertive"></div>
+
+  <main>
+    <section class="card" aria-labelledby="input-heading">
+      <h2 id="input-heading">1. Voice or Text Instruction (Wispr Flow Compatible)</h2>
+      <p class="muted">Use your microphone (when local Whisper is installed), dictate directly into the text box with Wispr Flow, or type an English/Hindi/Hinglish command.</p>
+
+      <div class="btn-row" style="margin-bottom:0.75rem;">
+        <button type="button" id="recordBtn" class="primary">Start Microphone</button>
+        <button type="button" id="stopBtn" disabled>Stop Recording</button>
+        <button type="button" id="cancelRecBtn" disabled>Cancel Recording</button>
+        <button type="button" id="seedDemoBtn">Seed Demo Contacts</button>
+        <button type="button" id="newPlanBtn">Start New Request</button>
+      </div>
+      <div id="micStatus" class="muted" aria-live="polite">Microphone idle.</div>
+
+      <label for="commandInput" style="margin-top:0.75rem;">Command / Editable Transcript</label>
+      <textarea id="commandInput" rows="3" placeholder="Example: Kal subah 10 baje doctor ki appointment calendar mein add kar do, mere bete Aman ko WhatsApp par bata do, aur ek ghante pehle reminder laga dena."></textarea>
+
+      <div class="btn-row">
+        <button type="button" id="interpretBtn" class="primary">Build / Update Plan</button>
+        <button type="button" id="speakBtn">Speak Summary (TTS)</button>
+      </div>
+      <div id="feedbackBox" class="status-box" role="status" aria-live="polite">Ready.</div>
+    </section>
+
+    <div class="grid">
+      <section class="card" aria-labelledby="plan-heading">
+        <h2 id="plan-heading">2. Active Plan, Clarifications &amp; Approval</h2>
+        <div id="planMeta" class="muted">No active plan yet.</div>
+        <div id="clarificationArea" style="margin-top:0.75rem;"></div>
+        <div id="actionsArea" style="margin-top:0.75rem;"></div>
+        <div class="btn-row" id="planControls" style="display:none;">
+          <button type="button" id="approveAllBtn" class="ok">Approve All Pending</button>
+          <button type="button" id="executeBtn" class="primary">Execute Approved Actions</button>
+          <button type="button" id="rejectAllBtn" class="danger">Cancel Pending Plan</button>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="records-heading">
+        <h2 id="records-heading">3. Persistent Local Records</h2>
+        <div class="btn-row" style="margin-top:0; margin-bottom:0.75rem;">
+          <button type="button" id="refreshRecordsBtn">Refresh Records</button>
+          <button type="button" id="clearHistoryBtn" class="danger">Clear Local Plan History</button>
+        </div>
+        <div id="recordsArea" aria-live="polite">Loading...</div>
+      </section>
+    </div>
+  </main>
+</div>
+
+<script>
+const API = "/api/v1";
+let currentSessionId = null;
+let currentPlan = null;
+let mediaRecorder = null;
+let audioChunks = [];
+let recCancelled = false;
+
+function announce(msg) {
+  document.getElementById("liveAnnouncement").textContent = msg;
+}
+
+function setFeedback(msg, kind = "info") {
+  const box = document.getElementById("feedbackBox");
+  box.textContent = msg;
+  box.className = "status-box" + (kind === "error" ? " error" : kind === "ok" ? " ok" : kind === "warn" ? " warn" : "");
+  announce(msg);
+}
+
+function speakText(text) {
+  if (!("speechSynthesis" in window) || !text) return;
+  window.speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  window.speechSynthesis.speak(u);
+}
+
+async function apiJson(path, options = {}) {
+  const res = await fetch(API + path, {
+    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+    ...options,
+  });
+  if (res.status === 204) return null;
+  const data = await res.json();
+  if (!res.ok) {
+    const errMsg = data?.error?.message || `Request failed (${res.status})`;
+    throw new Error(errMsg);
+  }
+  return data;
+}
+
+async function loadCapabilities() {
+  try {
+    const cap = await apiJson("/capabilities");
+    document.getElementById("capabilityBadges").innerHTML =
+      `<span class="badge">Mode: ${cap.mode}</span> ` +
+      `<span class="badge">STT: ${cap.stt.state}</span> ` +
+      `<span class="badge">LLM: ${cap.llm.state}</span> ` +
+      `<span class="badge">Fallback: ready</span>`;
+  } catch (e) {
+    document.getElementById("capabilityBadges").textContent = "Capabilities unavailable";
+  }
+}
+
+function renderPlan(plan) {
+  currentPlan = plan;
+  const meta = document.getElementById("planMeta");
+  const clrArea = document.getElementById("clarificationArea");
+  const actArea = document.getElementById("actionsArea");
+  const controls = document.getElementById("planControls");
+
+  if (!plan) {
+    meta.textContent = "No active plan.";
+    clrArea.innerHTML = "";
+    actArea.innerHTML = "";
+    controls.style.display = "none";
+    return;
+  }
+
+  meta.innerHTML = `<strong>Plan ${plan.id}</strong> (v${plan.current_version}) — Status: <strong>${plan.status_label}</strong> | Mode: <code>${plan.interpretation_mode}</code>`;
+
+  clrArea.innerHTML = "";
+  for (const clr of plan.pending_clarifications || []) {
+    const div = document.createElement("div");
+    div.className = "status-box warn";
+    div.innerHTML = `<p><strong>Clarification needed:</strong> ${escapeHtml(clr.question)}</p>`;
+    const row = document.createElement("div");
+    row.className = "btn-row";
+    for (const opt of clr.options || []) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = opt.label + (opt.description ? ` (${opt.description})` : "");
+      b.onclick = () => resolveClarification(clr.id, opt.value, null);
+      row.appendChild(b);
+    }
+    if (clr.allowed_format !== "choice") {
+      const inp = document.createElement("input");
+      inp.type = "text";
+      inp.placeholder = "Enter value...";
+      inp.setAttribute("aria-label", clr.question);
+      const sub = document.createElement("button");
+      sub.type = "button";
+      sub.className = "primary";
+      sub.textContent = "Submit Answer";
+      sub.onclick = () => resolveClarification(clr.id, null, inp.value);
+      div.appendChild(inp);
+      row.appendChild(sub);
+    }
+    div.appendChild(row);
+    clrArea.appendChild(div);
+  }
+
+  actArea.innerHTML = "";
+  for (const a of plan.actions || []) {
+    const item = document.createElement("div");
+    item.className = "action-item";
+    let extra = "";
+    if (a.result_summary) {
+      extra += `<p class="muted"><strong>Result:</strong> ${escapeHtml(a.result_summary)}</p>`;
+    }
+    if (a.result_payload?.whatsapp_url) {
+      extra += `<p><a class="btn-link" target="_blank" rel="noopener noreferrer" href="${escapeHtml(a.result_payload.whatsapp_url)}">Open WhatsApp (Tap Send there)</a></p>`;
+    }
+    if (a.result_payload?.mailto_url) {
+      extra += `<p><a class="btn-link" href="${escapeHtml(a.result_payload.mailto_url)}">Open Email Composer</a></p>`;
+    }
+    if (a.result_payload?.ics_download_url) {
+      extra += `<p><a class="btn-link" href="${escapeHtml(a.result_payload.ics_download_url)}">Download .ics File</a></p>`;
+    }
+    if (a.error_message) {
+      extra += `<p style="color:#fca5a5"><strong>Error:</strong> ${escapeHtml(a.error_message)}</p>`;
+    }
+    item.innerHTML =
+      `<div><strong>${escapeHtml(a.human_title)}</strong> <span class="badge">${escapeHtml(a.status_label)}</span></div>` +
+      `<p class="muted">${escapeHtml(a.human_description)}</p>${extra}`;
+
+    const btnRow = document.createElement("div");
+    btnRow.className = "btn-row";
+    if (["awaiting_approval", "ready", "needs_clarification"].includes(a.status)) {
+      if (a.status === "awaiting_approval") {
+        const appBtn = document.createElement("button");
+        appBtn.type = "button";
+        appBtn.className = "ok";
+        appBtn.textContent = "Approve";
+        appBtn.onclick = () => approveActions([a.id], "approved");
+        btnRow.appendChild(appBtn);
+      }
+      const remBtn = document.createElement("button");
+      remBtn.type = "button";
+      remBtn.className = "danger";
+      remBtn.textContent = "Remove";
+      remBtn.onclick = () => removeAction(a.id);
+      btnRow.appendChild(remBtn);
+    }
+    if (a.status === "failed") {
+      const retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.textContent = "Retry Action";
+      retryBtn.onclick = () => retryAction(a.id);
+      btnRow.appendChild(retryBtn);
+    }
+    if (btnRow.children.length > 0) item.appendChild(btnRow);
+    actArea.appendChild(item);
+  }
+  controls.style.display = "flex";
+}
+
+function escapeHtml(s) {
+  return String(s ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+async function interpret(forceNew = false) {
+  const text = document.getElementById("commandInput").value.trim();
+  if (!text) return setFeedback("Please enter or dictate a command first.", "warn");
+  try {
+    const res = await apiJson("/commands/interpret", {
+      method: "POST",
+      body: JSON.stringify({
+        text,
+        session_id: forceNew ? null : currentSessionId,
+        force_new_plan: forceNew,
+        input_source: "manual_text",
+      }),
+    });
+    if (res.plan) {
+      currentSessionId = res.plan.session_id;
+      renderPlan(res.plan);
+    }
+    setFeedback(res.spoken_feedback || res.message, "ok");
+  } catch (e) {
+    setFeedback(e.message, "error");
+  }
+}
+
+async function resolveClarification(clrId, optionVal, textVal) {
+  if (!currentPlan) return;
+  try {
+    const plan = await apiJson(`/plans/${currentPlan.id}/clarifications/${clrId}/resolve`, {
+      method: "POST",
+      body: JSON.stringify({
+        plan_version: currentPlan.current_version,
+        selected_option_value: optionVal,
+        free_text_value: textVal,
+      }),
+    });
+    renderPlan(plan);
+    setFeedback(plan.spoken_summary, "ok");
+  } catch (e) {
+    setFeedback(e.message, "error");
+  }
+}
+
+async function approveActions(actionIds, decision) {
+  if (!currentPlan) return;
+  try {
+    const plan = await apiJson(`/plans/${currentPlan.id}/approve`, {
+      method: "POST",
+      body: JSON.stringify({
+        plan_version: currentPlan.current_version,
+        action_ids: actionIds,
+        decision,
+        approved_via: "ui",
+      }),
+    });
+    renderPlan(plan);
+    setFeedback(decision === "approved" ? "Approval recorded. Ready to execute." : "Pending actions cancelled.", "ok");
+  } catch (e) {
+    setFeedback(e.message, "error");
+  }
+}
+
+async function executePlan() {
+  if (!currentPlan) return;
+  try {
+    const plan = await apiJson(`/plans/${currentPlan.id}/execute`, {
+      method: "POST",
+      body: JSON.stringify({ plan_version: currentPlan.current_version }),
+    });
+    renderPlan(plan);
+    setFeedback(plan.spoken_summary, "ok");
+    await refreshRecords();
+  } catch (e) {
+    setFeedback(e.message, "error");
+  }
+}
+
+async function removeAction(actionId) {
+  if (!currentPlan) return;
+  try {
+    const plan = await apiJson(`/plans/${currentPlan.id}/actions/${actionId}?plan_version=${currentPlan.current_version}`, {
+      method: "DELETE",
+    });
+    renderPlan(plan);
+    setFeedback("Action removed.", "ok");
+  } catch (e) {
+    setFeedback(e.message, "error");
+  }
+}
+
+async function retryAction(actionId) {
+  if (!currentPlan) return;
+  try {
+    const plan = await apiJson(`/plans/${currentPlan.id}/actions/${actionId}/retry`, {
+      method: "POST",
+      body: JSON.stringify({ plan_version: currentPlan.current_version }),
+    });
+    renderPlan(plan);
+    await refreshRecords();
+  } catch (e) {
+    setFeedback(e.message, "error");
+  }
+}
+
+async function refreshRecords() {
+  try {
+    const [contacts, events, tasks, reminders, drafts] = await Promise.all([
+      apiJson("/contacts"),
+      apiJson("/calendar/events"),
+      apiJson("/tasks"),
+      apiJson("/reminders"),
+      apiJson("/drafts"),
+    ]);
+    document.getElementById("recordsArea").innerHTML =
+      `<p><strong>Contacts (${contacts.length}):</strong> ${contacts.map(c => escapeHtml(c.name)).join(", ") || "None"}</p>` +
+      `<p><strong>Calendar Events (${events.length}):</strong> ${events.map(e => escapeHtml(e.title)).join(", ") || "None"}</p>` +
+      `<p><strong>Tasks (${tasks.length}):</strong> ${tasks.map(t => `${escapeHtml(t.title)} [${t.status}]`).join(", ") || "None"}</p>` +
+      `<p><strong>Reminders (${reminders.length}):</strong> ${reminders.map(r => escapeHtml(r.title)).join(", ") || "None"}</p>` +
+      `<p><strong>Drafts (${drafts.length}):</strong> ${drafts.map(d => `${d.channel} to ${escapeHtml(d.recipient_name)} (${d.status})`).join(", ") || "None"}</p>`;
+  } catch (e) {
+    document.getElementById("recordsArea").textContent = "Failed to load records: " + e.message;
+  }
+}
+
+document.getElementById("interpretBtn").onclick = () => interpret(false);
+document.getElementById("newPlanBtn").onclick = () => { currentSessionId = null; renderPlan(null); setFeedback("Started a fresh session."); };
+document.getElementById("approveAllBtn").onclick = () => approveActions(null, "approved");
+document.getElementById("rejectAllBtn").onclick = () => approveActions(null, "rejected");
+document.getElementById("executeBtn").onclick = executePlan;
+document.getElementById("refreshRecordsBtn").onclick = refreshRecords;
+document.getElementById("speakBtn").onclick = () => speakText(currentPlan?.spoken_summary || document.getElementById("feedbackBox").textContent);
+
+document.getElementById("seedDemoBtn").onclick = async () => {
+  try {
+    await apiJson("/contacts/seed-demo", { method: "POST" });
+    await refreshRecords();
+    setFeedback("Fictional demo contacts ready.", "ok");
+  } catch (e) {
+    setFeedback(e.message, "error");
+  }
+};
+
+document.getElementById("clearHistoryBtn").onclick = async () => {
+  try {
+    const res = await apiJson("/history", { method: "DELETE" });
+    currentPlan = null;
+    currentSessionId = null;
+    renderPlan(null);
+    setFeedback(res.notice, "warn");
+  } catch (e) {
+    setFeedback(e.message, "error");
+  }
+};
+
+// Microphone capture
+document.getElementById("recordBtn").onclick = async () => {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    return setFeedback("Microphone API unavailable in this browser. Use Wispr Flow or text input.", "warn");
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    audioChunks = [];
+    recCancelled = false;
+    mediaRecorder = new MediaRecorder(stream);
+    mediaRecorder.ondataavailable = (ev) => { if (ev.data.size > 0) audioChunks.push(ev.data); };
+    mediaRecorder.onstop = async () => {
+      stream.getTracks().forEach(t => t.stop());
+      document.getElementById("recordBtn").disabled = false;
+      document.getElementById("stopBtn").disabled = true;
+      document.getElementById("cancelRecBtn").disabled = true;
+      if (recCancelled) {
+        document.getElementById("micStatus").textContent = "Recording cancelled.";
+        return;
+      }
+      document.getElementById("micStatus").textContent = "Transcribing audio...";
+      const blob = new Blob(audioChunks, { type: mediaRecorder.mimeType || "audio/webm" });
+      const res = await fetch(API + "/speech/transcribe", {
+        method: "POST",
+        headers: { "Content-Type": blob.type || "application/octet-stream" },
+        body: blob,
+      });
+      const data = await res.json();
+      document.getElementById("micStatus").textContent = data.message;
+      if (data.text) {
+        document.getElementById("commandInput").value = data.text;
+        setFeedback("Transcription ready for review.", "ok");
+      } else {
+        setFeedback(data.message, "warn");
+      }
+    };
+    mediaRecorder.start();
+    document.getElementById("recordBtn").disabled = true;
+    document.getElementById("stopBtn").disabled = false;
+    document.getElementById("cancelRecBtn").disabled = false;
+    document.getElementById("micStatus").textContent = "Recording... Speak now.";
+  } catch (e) {
+    setFeedback("Microphone permission denied or unavailable. Use Wispr Flow dictation or type below.", "warn");
+  }
+};
+
+document.getElementById("stopBtn").onclick = () => { if (mediaRecorder && mediaRecorder.state === "recording") mediaRecorder.stop(); };
+document.getElementById("cancelRecBtn").onclick = () => { recCancelled = true; if (mediaRecorder && mediaRecorder.state === "recording") mediaRecorder.stop(); };
+
+loadCapabilities();
+refreshRecords();
+</script>
+</body>
+</html>

@@ -1,0 +1,21 @@
+FROM ubuntu:24.04
+
+ARG LLAMA_CPP_TAG=b12810
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl libgomp1 && \
+    rm -rf /var/lib/apt/lists/* && \
+    curl -fL -o /tmp/llama.tar.gz "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_CPP_TAG}/llama-${LLAMA_CPP_TAG}-bin-ubuntu-x64.tar.gz" && \
+    mkdir -p /opt/llama && \
+    tar -xzf /tmp/llama.tar.gz -C /opt/llama --strip-components=1 && \
+    rm -f /tmp/llama.tar.gz && \
+    groupadd --system autocore && useradd --system --gid autocore --create-home autocore
+
+ENV PATH="/opt/llama:${PATH}" \
+    LD_LIBRARY_PATH="/opt/llama"
+
+USER autocore
+EXPOSE 8080
+
+ENTRYPOINT ["/opt/llama/llama-server"]

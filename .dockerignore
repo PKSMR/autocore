@@ -1,0 +1,17 @@
+.git
+.venv
+__pycache__
+*.pyc
+*.pyo
+.pytest_cache
+data
+models/*.gguf
+models/*.bin
+models/whisper
+models/llm
+node_modules
+frontend/node_modules
+.env
+*.db
+*.db-wal
+*.db-shm

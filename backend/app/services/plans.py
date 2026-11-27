@@ -1,0 +1,398 @@
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from sqlalchemy.orm import Session
+
+from app.core.errors import NotFoundError, StalePlanVersionError, ValidationDomainError
+from app.core.security import sanitize_single_line_text
+from app.persistence.models import (
+    Contact,
+    Plan,
+    PlanRevision,
+)
+from app.planning.datetime_resolver import get_zoneinfo, resolve_datetime
+from app.planning.engine import (
+    _propagate_downstream_dependencies,
+    _refresh_action_descriptions,
+    recompute_plan_states,
+)
+from app.policy.engine import invalidate_action_approvals
+from app.schemas.actions import ActionStatus, ActionType, compute_params_hash, validate_action_params
+from app.schemas.api import (
+    ActionResponseItem,
+    ClarificationOption,
+    ClarificationResponseItem,
+    PlanResponse,
+)
+from app.services.contacts import normalize_phone
+
+_STATUS_LABELS: dict[str, str] = {
+    "draft": "Draft",
+    "needs_clarification": "Needs clarification",
+    "awaiting_approval": "Waiting for your approval",
+    "approved": "Approved",
+    "ready": "Ready to run",
+    "executing": "Running",
+    "completed": "Completed",
+    "partially_completed": "Partially completed",
+    "awaiting_user_action": "Prepared — awaiting your action",
+    "failed": "Failed",
+    "unknown_outcome": "Uncertain outcome — check before retrying",
+    "cancelled": "Cancelled",
+    "blocked": "Blocked by dependency",
+}
+
+
+def build_spoken_summary(plan: Plan) -> str:
+    """Generate a concise, screen-reader and TTS-friendly summary of the plan."""
+    pending_clrs = [c for c in plan.clarifications if c.status == "pending"]
+    if pending_clrs:
+        return pending_clrs[0].question
+
+    active_actions = [a for a in plan.actions if a.status != ActionStatus.CANCELLED.value]
+    if not active_actions:
+        return "All pending actions in this plan were cancelled."
+
+    if plan.status == "awaiting_approval":
+        titles = ", ".join(a.human_title for a in active_actions[:4])
+        return f"I understood {len(active_actions)} action(s): {titles}. Please review and approve to proceed."
+
+    if plan.status in {"completed", "awaiting_user_action", "partially_completed", "failed"}:
+        parts = [a.result_summary or f"{a.human_title}: {_STATUS_LABELS.get(a.status, a.status)}" for a in active_actions]
+        return " ".join(parts)
+
+    return plan.summary or f"Plan has {len(active_actions)} action(s)."
+
+
+def serialize_plan(plan: Plan) -> PlanResponse:
+    actions_out = [
+        ActionResponseItem(
+            id=a.id,
+            plan_id=a.plan_id,
+            plan_version=a.plan_version,
+            action_type=a.action_type,
+            execution_order=a.execution_order,
+            params=json.loads(a.params_json),
+            params_hash=a.params_hash,
+            depends_on=json.loads(a.depends_on_json or "[]"),
+            data_dependencies=json.loads(a.data_dependencies_json or "[]"),
+            required_capability=a.required_capability,
+            required_permission=a.required_permission,
+            requires_confirmation=a.requires_confirmation,
+            risk_level=a.risk_level,
+            status=a.status,
+            status_label=_STATUS_LABELS.get(a.status, a.status),
+            idempotency_key=a.idempotency_key,
+            execution_attempts=a.execution_attempts,
+            external_ref=a.external_ref,
+            human_title=a.human_title,
+            human_description=a.human_description,
+            result_summary=a.result_summary,
+            result_payload=json.loads(a.result_payload_json) if a.result_payload_json else None,
+            error_code=a.error_code,
+            error_message=a.error_message,
+            created_at=a.created_at,
+            updated_at=a.updated_at,
+        )
+        for a in sorted(plan.actions, key=lambda x: x.execution_order)
+    ]
+
+    clarifications_out = [
+        ClarificationResponseItem(
+            id=c.id,
+            plan_id=c.plan_id,
+            plan_version=c.plan_version,
+            action_id=c.action_id,
+            field_name=c.field_name,
+            question=c.question,
+            options=[ClarificationOption(**opt) for opt in json.loads(c.options_json or "[]")],
+            allowed_format=c.allowed_format,
+            status=c.status,
+        )
+        for c in plan.clarifications
+        if c.status == "pending"
+    ]
+
+    return PlanResponse(
+        id=plan.id,
+        session_id=plan.session_id,
+        current_version=plan.current_version,
+        status=plan.status,
+        status_label=_STATUS_LABELS.get(plan.status, plan.status),
+        source_transcript=plan.source_transcript,
+        interpretation_mode=plan.interpretation_mode,
+        summary=plan.summary,
+        timezone=plan.timezone,
+        actions=actions_out,
+        pending_clarifications=clarifications_out,
+        spoken_summary=build_spoken_summary(plan),
+        created_at=plan.created_at,
+        updated_at=plan.updated_at,
+    )
+
+
+def build_active_plan_context(plan: Plan | None) -> dict[str, Any] | None:
+    """Return minimal, non-sensitive summary of the active plan for contextual interpretation."""
+    if plan is None:
+        return None
+    editable_statuses = {
+        ActionStatus.DRAFT.value,
+        ActionStatus.NEEDS_CLARIFICATION.value,
+        ActionStatus.AWAITING_APPROVAL.value,
+        ActionStatus.APPROVED.value,
+        ActionStatus.READY.value,
+        ActionStatus.BLOCKED.value,
+    }
+    editable = [a for a in plan.actions if a.status in editable_statuses]
+    return {
+        "plan_id": plan.id,
+        "version": plan.current_version,
+        "has_editable_actions": len(editable) > 0,
+        "actions": [
+            {
+                "id": a.id,
+                "action_type": a.action_type,
+                "status": a.status,
+                "title": a.human_title,
+            }
+            for a in plan.actions
+        ],
+    }
+
+
+def resolve_clarification(
+    db: Session,
+    plan: Plan,
+    clarification_id: str,
+    expected_plan_version: int,
+    selected_option_value: str | None,
+    free_text_value: str | None,
+    cancel_clarification: bool,
+) -> Plan:
+    """Resolve or cancel an active clarification deterministically with strict validation."""
+    if plan.current_version != expected_plan_version:
+        raise StalePlanVersionError(expected_plan_version, plan.current_version)
+
+    clr = next((c for c in plan.clarifications if c.id == clarification_id), None)
+    if clr is None:
+        raise NotFoundError("Clarification", clarification_id)
+    if clr.status != "pending":
+        raise ValidationDomainError("This clarification has already been resolved or cancelled.")
+
+    action = next((a for a in plan.actions if a.id == clr.action_id), None)
+
+    if cancel_clarification:
+        clr.status = "cancelled"
+        clr.resolved_at = datetime.now(timezone.utc)
+        if action and action.status == ActionStatus.NEEDS_CLARIFICATION.value:
+            action.status = ActionStatus.CANCELLED.value
+            invalidate_action_approvals(db, action.id, "Action cancelled during clarification")
+        plan.current_version += 1
+        for a in plan.actions:
+            if a.status not in {ActionStatus.COMPLETED.value, ActionStatus.AWAITING_USER_ACTION.value, ActionStatus.CANCELLED.value}:
+                a.plan_version = plan.current_version
+                a.idempotency_key = f"{plan.id}:{a.id}:v{plan.current_version}"
+        db.add(
+            PlanRevision(
+                plan_id=plan.id,
+                version=plan.current_version,
+                source_text="Clarification cancelled",
+                interpretation_mode="clarification",
+                change_summary=f"Cancelled clarification for '{clr.field_name}'",
+            )
+        )
+        recompute_plan_states(db, plan)
+        return plan
+
+    options = json.loads(clr.options_json or "[]")
+    valid_option_values = {o["value"] for o in options}
+    raw_answer = selected_option_value if selected_option_value is not None else free_text_value
+    if not raw_answer or not raw_answer.strip():
+        raise ValidationDomainError("Please select an option or enter a value to answer the clarification.")
+
+    if clr.allowed_format == "choice" and valid_option_values and raw_answer not in valid_option_values:
+        raise ValidationDomainError("Selected option is not valid for this clarification.")
+
+    if action is None:
+        raise NotFoundError("Action", str(clr.action_id))
+
+    params = json.loads(action.params_json)
+    tz = get_zoneinfo(plan.timezone)
+    now_utc = datetime.now(timezone.utc)
+
+    if clr.field_name == "contact_id":
+        contact = db.get(Contact, raw_answer)
+        if contact is None:
+            raise ValidationDomainError("Selected contact was not found. Please pick a listed contact.")
+        params["contact_id"] = contact.id
+        params["recipient_name"] = contact.name
+        if action.action_type == ActionType.WHATSAPP_PREPARE.value:
+            if not contact.phone_e164:
+                raise ValidationDomainError(f"Contact '{contact.name}' has no saved phone number.")
+            params["phone_e164"] = contact.phone_e164
+        else:
+            if not contact.email:
+                raise ValidationDomainError(f"Contact '{contact.name}' has no saved email address.")
+            params["recipient_email"] = contact.email
+
+    elif clr.field_name == "recipient_contact_or_address":
+        text_val = sanitize_single_line_text(raw_answer, 254)
+        if action.action_type == ActionType.WHATSAPP_PREPARE.value:
+            params["phone_e164"] = normalize_phone(text_val)
+            if not params.get("recipient_name"):
+                params["recipient_name"] = params.get("recipient_query", "Recipient")
+        else:
+            from app.schemas.api import validate_email_field
+            try:
+                params["recipient_email"] = validate_email_field(text_val)
+                if not params.get("recipient_name"):
+                    params["recipient_name"] = params.get("recipient_query", "Recipient")
+            except ValueError as exc:
+                raise ValidationDomainError("Please enter a valid email address.") from exc
+
+    elif clr.field_name == "meridiem":
+        mer = raw_answer.strip().lower()
+        if mer not in {"am", "pm"}:
+            raise ValidationDomainError("Please choose either 'am' or 'pm'.")
+        existing_start = params.get("start_at_utc")
+        if existing_start:
+            local_dt = datetime.fromisoformat(str(existing_start)).astimezone(tz)
+            h12 = local_dt.hour % 12 or 12
+            new_h = 0 if (mer == "am" and h12 == 12) else (h12 if mer == "am" else (12 if h12 == 12 else h12 + 12))
+            new_utc = local_dt.replace(hour=new_h).astimezone(timezone.utc)
+        else:
+            dt_res = resolve_datetime(f"tomorrow 10 {mer}", now_utc, plan.timezone)
+            new_utc = dt_res.start_at_utc or now_utc
+        params["start_at_utc"] = new_utc.isoformat()
+        params["end_at_utc"] = (new_utc + timedelta(minutes=int(params.get("duration_minutes") or 60))).isoformat()
+        params["time_ambiguous"] = False
+        params["date_missing"] = False
+
+    elif clr.field_name == "start_at_utc":
+        if raw_answer == "tomorrow_10am":
+            expr = "tomorrow 10 am"
+        elif raw_answer == "tomorrow_5pm":
+            expr = "tomorrow 5 pm"
+        else:
+            expr = raw_answer
+        dt_res = resolve_datetime(expr, now_utc, plan.timezone)
+        if not dt_res.start_at_utc or dt_res.time_ambiguous or dt_res.kal_ambiguous:
+            raise ValidationDomainError(
+                dt_res.ambiguity_note or "Please provide a clear date and time (e.g., 'tomorrow 10 AM')."
+            )
+        params["start_at_utc"] = dt_res.start_at_utc.isoformat()
+        params["end_at_utc"] = (
+            dt_res.start_at_utc + timedelta(minutes=int(params.get("duration_minutes") or 60))
+        ).isoformat()
+        params["date_missing"] = False
+        params["time_ambiguous"] = False
+
+    elif clr.field_name == "reminder_offset_or_time":
+        raw_clean = raw_answer.strip()
+        if raw_clean.isdigit() and params.get("source_action_ref"):
+            offset = int(raw_clean)
+            if offset < 0 or offset > 10080:
+                raise ValidationDomainError("Reminder offset must be between 0 and 10080 minutes.")
+            params["offset_minutes"] = offset
+            src_act = next((x for x in plan.actions if x.id == params["source_action_ref"]), None)
+            if src_act:
+                src_p = json.loads(src_act.params_json)
+                if src_p.get("start_at_utc"):
+                    src_dt = datetime.fromisoformat(str(src_p["start_at_utc"]))
+                    params["remind_at_utc"] = (src_dt - timedelta(minutes=offset)).isoformat()
+            params["time_ambiguous"] = False
+        else:
+            expr = "tomorrow 10 am" if raw_clean == "tomorrow_10am" else ("tomorrow 5 pm" if raw_clean == "tomorrow_5pm" else raw_clean)
+            dt_res = resolve_datetime(expr, now_utc, plan.timezone)
+            if not dt_res.start_at_utc or dt_res.time_ambiguous or dt_res.kal_ambiguous:
+                raise ValidationDomainError(
+                    dt_res.ambiguity_note or "Please provide an offset in minutes (e.g. 30) or a clear date and time."
+                )
+            params["remind_at_utc"] = dt_res.start_at_utc.isoformat()
+            params["time_ambiguous"] = False
+
+    validated = validate_action_params(action.action_type, params)
+    dumped = validated.model_dump(mode="json")
+    dumped.pop("action_type", None)
+
+    plan.current_version += 1
+    clr.status = "resolved"
+    clr.resolved_value_json = json.dumps(raw_answer)
+    clr.resolved_at = now_utc
+
+    action.plan_version = plan.current_version
+    action.params_json = json.dumps(dumped, sort_keys=True)
+    action.params_hash = compute_params_hash(action.action_type, dumped)
+    action.idempotency_key = f"{plan.id}:{action.id}:v{plan.current_version}"
+    _refresh_action_descriptions(action, dumped, plan.timezone)
+    invalidate_action_approvals(db, action.id, "Resolved clarification")
+    _propagate_downstream_dependencies(db, plan, action)
+
+    for a in plan.actions:
+        if a.id != action.id and a.status not in {
+            ActionStatus.COMPLETED.value,
+            ActionStatus.AWAITING_USER_ACTION.value,
+            ActionStatus.CANCELLED.value,
+        }:
+            a.plan_version = plan.current_version
+            a.idempotency_key = f"{plan.id}:{a.id}:v{plan.current_version}"
+
+    db.add(
+        PlanRevision(
+            plan_id=plan.id,
+            version=plan.current_version,
+            source_text=f"Clarification resolved ({clr.field_name})",
+            interpretation_mode="clarification",
+            change_summary=f"Resolved clarification for '{clr.field_name}'",
+        )
+    )
+    db.flush()
+    recompute_plan_states(db, plan)
+    db.flush()
+    return plan
+
+
+def remove_pending_action(db: Session, plan: Plan, action_id: str, expected_plan_version: int) -> Plan:
+    if plan.current_version != expected_plan_version:
+        raise StalePlanVersionError(expected_plan_version, plan.current_version)
+    action = next((a for a in plan.actions if a.id == action_id), None)
+    if action is None:
+        raise NotFoundError("Action", action_id)
+    if action.status in {ActionStatus.COMPLETED.value, ActionStatus.AWAITING_USER_ACTION.value, ActionStatus.EXECUTING.value}:
+        raise ValidationDomainError("Already executed actions cannot be removed.")
+
+    plan.current_version += 1
+    action.status = ActionStatus.CANCELLED.value
+    action.plan_version = plan.current_version
+    invalidate_action_approvals(db, action.id, "Removed by user")
+    for clr in plan.clarifications:
+        if clr.action_id == action.id and clr.status == "pending":
+            clr.status = "cancelled"
+
+    for a in plan.actions:
+        if a.id != action.id and a.status not in {
+            ActionStatus.COMPLETED.value,
+            ActionStatus.AWAITING_USER_ACTION.value,
+            ActionStatus.CANCELLED.value,
+        }:
+            a.plan_version = plan.current_version
+            a.idempotency_key = f"{plan.id}:{a.id}:v{plan.current_version}"
+            data_deps = set(json.loads(a.data_dependencies_json or "[]"))
+            if action.id in data_deps:
+                invalidate_action_approvals(db, a.id, "Upstream source action cancelled")
+
+    db.add(
+        PlanRevision(
+            plan_id=plan.id,
+            version=plan.current_version,
+            source_text=f"Removed action {action.human_title}",
+            interpretation_mode="manual_edit",
+            change_summary=f"Cancelled '{action.human_title}'",
+        )
+    )
+    recompute_plan_states(db, plan)
+    db.flush()
+    return plan

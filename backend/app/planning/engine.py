@@ -1,0 +1,876 @@
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from sqlalchemy.orm import Session
+
+from app.connectors.registry import get_connector_registry
+from app.core.config import get_settings
+from app.core.errors import PolicyRejectionError, StalePlanVersionError, ValidationDomainError
+from app.persistence.models import (
+    ActionRecord,
+    ClarificationRecord,
+    Contact,
+    ConversationSession,
+    Plan,
+    PlanRevision,
+    new_id,
+)
+from app.planning.datetime_resolver import get_zoneinfo, resolve_date_expression
+from app.policy.engine import evaluate_action_policy, invalidate_action_approvals
+from app.schemas.actions import ActionStatus, ActionType, compute_params_hash, validate_action_params
+from app.schemas.intelligence import IntelligenceOutput, ProposedActionSpec, ProposedCorrection
+from app.services.contacts import resolve_contact_by_query
+
+
+def validate_and_sort_dag(nodes: list[str], edges: dict[str, list[str]]) -> list[str]:
+    """Topological sort using Kahn's algorithm; raises ValidationDomainError on missing refs or cycles."""
+    node_set = set(nodes)
+    in_degree: dict[str, int] = {n: 0 for n in nodes}
+    dependents: dict[str, list[str]] = {n: [] for n in nodes}
+
+    for node, deps in edges.items():
+        for dep in deps:
+            if dep not in node_set:
+                raise ValidationDomainError(f"Action '{node}' depends on unknown action '{dep}'.")
+            if dep == node:
+                raise ValidationDomainError(f"Action '{node}' cannot depend on itself.")
+            in_degree[node] += 1
+            dependents[dep].append(node)
+
+    queue = [n for n in nodes if in_degree[n] == 0]
+    order: list[str] = []
+    while queue:
+        curr = queue.pop(0)
+        order.append(curr)
+        for nxt in dependents[curr]:
+            in_degree[nxt] -= 1
+            if in_degree[nxt] == 0:
+                queue.append(nxt)
+
+    if len(order) != len(nodes):
+        raise ValidationDomainError("Cyclic dependency detected in action plan.")
+    return order
+
+
+def _format_local_dt(dt: datetime, tz_name: str) -> str:
+    tz = get_zoneinfo(tz_name)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(tz).strftime("%d %b %Y at %I:%M %p %Z")
+
+
+def _format_local_time_only(dt: datetime, tz_name: str) -> str:
+    tz = get_zoneinfo(tz_name)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(tz).strftime("%I:%M %p").lstrip("0")
+
+
+def _refresh_action_descriptions(action: ActionRecord, params: dict[str, Any], tz_name: str) -> None:
+    atype = action.action_type
+    if atype == ActionType.CALENDAR_CREATE_EVENT.value:
+        title = params.get("title", "Calendar Event")
+        action.human_title = f"Add calendar event: {title}"
+        if params.get("start_at_utc") and not params.get("time_ambiguous") and not params.get("date_missing"):
+            dt = datetime.fromisoformat(str(params["start_at_utc"]))
+            action.human_description = f"Create local calendar event '{title}' on {_format_local_dt(dt, tz_name)} ({params.get('duration_minutes', 60)} min)."
+        else:
+            action.human_description = f"Create local calendar event '{title}' (date/time needs clarification)."
+    elif atype == ActionType.REMINDER_CREATE.value:
+        title = params.get("title", "Reminder")
+        action.human_title = f"Set reminder: {title}"
+        if params.get("remind_at_utc") and not params.get("time_ambiguous"):
+            dt = datetime.fromisoformat(str(params["remind_at_utc"]))
+            offset_note = f" ({params['offset_minutes']} min before)" if params.get("offset_minutes") else ""
+            action.human_description = f"Set local reminder '{title}' for {_format_local_dt(dt, tz_name)}{offset_note}."
+        else:
+            action.human_description = f"Set local reminder '{title}' (time needs clarification)."
+    elif atype == ActionType.TASK_CREATE.value:
+        title = params.get("title", "Task")
+        action.human_title = f"Create task: {title}"
+        action.human_description = f"Save local task '{title}'."
+    elif atype == ActionType.TASK_COMPLETE.value:
+        q = params.get("task_title_query") or params.get("task_id") or "task"
+        action.human_title = f"Complete task: {q}"
+        action.human_description = f"Mark task '{q}' as completed."
+    elif atype == ActionType.WHATSAPP_PREPARE.value:
+        rec = params.get("recipient_name") or params.get("recipient_query") or "recipient"
+        action.human_title = f"Prepare WhatsApp message for {rec}"
+        action.human_description = f"Prepare WhatsApp draft for {rec}: \"{params.get('message', '')}\" (awaits your Send tap)."
+    elif atype == ActionType.EMAIL_DRAFT.value:
+        rec = params.get("recipient_name") or params.get("recipient_query") or "recipient"
+        action.human_title = f"Prepare email draft for {rec}"
+        action.human_description = f"Save local email draft to {rec} with subject '{params.get('subject', '')}'."
+    elif atype == ActionType.CALENDAR_EXPORT_ICS.value:
+        action.human_title = "Prepare .ics calendar export"
+        action.human_description = "Generate an iCalendar (.ics) file ready to import."
+
+
+def _create_clarification_if_needed(
+    db: Session,
+    plan: Plan,
+    action: ActionRecord,
+    params: dict[str, Any],
+) -> None:
+    atype = action.action_type
+    if atype == ActionType.CALENDAR_CREATE_EVENT.value:
+        if params.get("date_missing") or not params.get("start_at_utc"):
+            note = params.get("ambiguity_note")
+            if params.get("time_ambiguous") and params.get("hour_hint") is not None:
+                h = int(params["hour_hint"])
+                m = int(params.get("minute_hint") or 0)
+                question = note or f"Should '{h}:{m:02d}' be in the morning (AM) or evening (PM)?"
+                options = [
+                    {"value": "am", "label": f"{h}:{m:02d} AM (Morning)"},
+                    {"value": "pm", "label": f"{h}:{m:02d} PM (Evening)"},
+                ]
+                field_name = "meridiem"
+            else:
+                question = note or f"What date and time should '{params.get('title', 'this event')}' be scheduled for?"
+                options = [
+                    {"value": "tomorrow_10am", "label": "Tomorrow at 10:00 AM"},
+                    {"value": "tomorrow_5pm", "label": "Tomorrow at 5:00 PM"},
+                ]
+                field_name = "start_at_utc"
+
+            db.add(
+                ClarificationRecord(
+                    plan_id=plan.id,
+                    plan_version=plan.current_version,
+                    action_id=action.id,
+                    field_name=field_name,
+                    question=question,
+                    options_json=json.dumps(options),
+                    allowed_format="choice_or_text",
+                    status="pending",
+                )
+            )
+        elif params.get("time_ambiguous"):
+            dt = datetime.fromisoformat(str(params["start_at_utc"]))
+            tz = get_zoneinfo(plan.timezone)
+            local_dt = dt.astimezone(tz)
+            h12 = local_dt.hour % 12 or 12
+            question = params.get("ambiguity_note") or f"Did you mean {h12}:{local_dt.minute:02d} AM or PM?"
+            options = [
+                {"value": "am", "label": f"{h12}:{local_dt.minute:02d} AM (Morning)"},
+                {"value": "pm", "label": f"{h12}:{local_dt.minute:02d} PM (Evening)"},
+            ]
+            db.add(
+                ClarificationRecord(
+                    plan_id=plan.id,
+                    plan_version=plan.current_version,
+                    action_id=action.id,
+                    field_name="meridiem",
+                    question=question,
+                    options_json=json.dumps(options),
+                    allowed_format="choice",
+                    status="pending",
+                )
+            )
+
+    elif atype == ActionType.REMINDER_CREATE.value:
+        if (not params.get("remind_at_utc") and params.get("offset_minutes") is None) or params.get("time_ambiguous"):
+            if params.get("source_action_ref"):
+                db.add(
+                    ClarificationRecord(
+                        plan_id=plan.id,
+                        plan_version=plan.current_version,
+                        action_id=action.id,
+                        field_name="reminder_offset_or_time",
+                        question=f"How far in advance should I set '{params.get('title', 'the reminder')}'?",
+                        options_json=json.dumps([
+                            {"value": "15", "label": "15 minutes before"},
+                            {"value": "30", "label": "30 minutes before"},
+                            {"value": "60", "label": "1 hour before"},
+                        ]),
+                        allowed_format="choice_or_text",
+                        status="pending",
+                    )
+                )
+            else:
+                db.add(
+                    ClarificationRecord(
+                        plan_id=plan.id,
+                        plan_version=plan.current_version,
+                        action_id=action.id,
+                        field_name="reminder_offset_or_time",
+                        question=f"What date and time should I set '{params.get('title', 'this reminder')}' for?",
+                        options_json=json.dumps([
+                            {"value": "tomorrow_10am", "label": "Tomorrow at 10:00 AM"},
+                            {"value": "tomorrow_5pm", "label": "Tomorrow at 5:00 PM"},
+                        ]),
+                        allowed_format="choice_or_text",
+                        status="pending",
+                    )
+                )
+
+    if atype in {ActionType.WHATSAPP_PREPARE.value, ActionType.EMAIL_DRAFT.value}:
+        query = str(params.get("recipient_query", "")).strip()
+        needs_phone = atype == ActionType.WHATSAPP_PREPARE.value and not params.get("phone_e164")
+        needs_email = atype == ActionType.EMAIL_DRAFT.value and not params.get("recipient_email")
+        if needs_phone or needs_email:
+            res = resolve_contact_by_query(db, query)
+            if res.status == "ambiguous":
+                options = []
+                for c in res.matches:
+                    detail = c.phone_e164 if atype == ActionType.WHATSAPP_PREPARE.value else c.email
+                    options.append({
+                        "value": c.id,
+                        "label": f"{c.name}" + (f" ({c.relationship_label})" if c.relationship_label else ""),
+                        "description": detail or "No contact address stored",
+                    })
+                db.add(
+                    ClarificationRecord(
+                        plan_id=plan.id,
+                        plan_version=plan.current_version,
+                        action_id=action.id,
+                        field_name="contact_id",
+                        question=f"Multiple contacts match '{query}'. Which person should receive this message?",
+                        options_json=json.dumps(options),
+                        allowed_format="choice",
+                        status="pending",
+                    )
+                )
+            elif res.status == "not_found":
+                channel_label = "phone number" if atype == ActionType.WHATSAPP_PREPARE.value else "email address"
+                db.add(
+                    ClarificationRecord(
+                        plan_id=plan.id,
+                        plan_version=plan.current_version,
+                        action_id=action.id,
+                        field_name="recipient_contact_or_address",
+                        question=(
+                            f"I could not find '{query}' in your saved contacts. "
+                            f"Please enter their {channel_label} (with country code for phone) or add them to Contacts."
+                        ),
+                        options_json="[]",
+                        allowed_format="text",
+                        status="pending",
+                    )
+                )
+            elif res.selected is not None:
+                c = res.selected
+                missing_field = "phone number" if atype == ActionType.WHATSAPP_PREPARE.value else "email address"
+                db.add(
+                    ClarificationRecord(
+                        plan_id=plan.id,
+                        plan_version=plan.current_version,
+                        action_id=action.id,
+                        field_name="recipient_contact_or_address",
+                        question=f"Contact '{c.name}' does not have a saved {missing_field}. Please provide one.",
+                        options_json="[]",
+                        allowed_format="text",
+                        status="pending",
+                    )
+                )
+
+
+def _resolve_contact_fields_for_spec(db: Session, action_type: str, params: dict[str, Any]) -> dict[str, Any]:
+    if action_type not in {ActionType.WHATSAPP_PREPARE.value, ActionType.EMAIL_DRAFT.value}:
+        return params
+    if params.get("contact_id"):
+        c = db.get(Contact, params["contact_id"])
+        if c:
+            params["recipient_name"] = c.name
+            if action_type == ActionType.WHATSAPP_PREPARE.value and c.phone_e164:
+                params["phone_e164"] = c.phone_e164
+            if action_type == ActionType.EMAIL_DRAFT.value and c.email:
+                params["recipient_email"] = c.email
+        return params
+
+    query = str(params.get("recipient_query", "")).strip()
+    res = resolve_contact_by_query(db, query)
+    if res.status == "resolved" and res.selected is not None:
+        c = res.selected
+        params["contact_id"] = c.id
+        params["recipient_name"] = c.name
+        if action_type == ActionType.WHATSAPP_PREPARE.value and c.phone_e164:
+            params["phone_e164"] = c.phone_e164
+        if action_type == ActionType.EMAIL_DRAFT.value and c.email:
+            params["recipient_email"] = c.email
+    return params
+
+
+def create_plan_from_intelligence(
+    db: Session,
+    session: ConversationSession,
+    source_text: str,
+    tz_name: str,
+    intel: IntelligenceOutput,
+) -> Plan:
+    """Create a validated, dependency-ordered Plan from structured IntelligenceOutput."""
+    settings = get_settings()
+    if intel.kind == "unsupported":
+        raise PolicyRejectionError(
+            intel.unsupported_reason
+            or "This request falls outside AutoCore's supported safe actions."
+        )
+    if not intel.actions:
+        raise ValidationDomainError(
+            "No supported actions could be constructed from your instruction. Please rephrase with a calendar event, task, reminder, WhatsApp draft, or email draft."
+        )
+    if len(intel.actions) > settings.max_actions_per_plan:
+        raise ValidationDomainError(f"Plan exceeds maximum limit of {settings.max_actions_per_plan} actions.")
+
+    registry = get_connector_registry()
+    ref_ids = [a.ref_id for a in intel.actions]
+    if len(set(ref_ids)) != len(ref_ids):
+        raise ValidationDomainError("Duplicate action ref_ids in proposed plan.")
+    edges = {a.ref_id: list(a.depends_on_refs) for a in intel.actions}
+    sorted_refs = validate_and_sort_dag(ref_ids, edges)
+    spec_by_ref = {a.ref_id: a for a in intel.actions}
+
+    plan = Plan(
+        session_id=session.id,
+        current_version=1,
+        status="draft",
+        source_transcript=source_text,
+        interpretation_mode=intel.interpretation_mode,
+        summary=intel.summary,
+        timezone=tz_name,
+    )
+    db.add(plan)
+    db.flush()
+
+    db.add(
+        PlanRevision(
+            plan_id=plan.id,
+            version=1,
+            source_text=source_text,
+            interpretation_mode=intel.interpretation_mode,
+            change_summary="Initial plan created",
+        )
+    )
+
+    ref_to_action_id: dict[str, str] = {}
+    ref_to_params: dict[str, dict[str, Any]] = {}
+
+    for idx, ref_id in enumerate(sorted_refs):
+        spec: ProposedActionSpec = spec_by_ref[ref_id]
+        connector = registry.get_for_action_type(spec.action_type)
+        if connector is None:
+            raise PolicyRejectionError(f"Unsupported action type: {spec.action_type}")
+
+        params = dict(spec.params)
+        params = _resolve_contact_fields_for_spec(db, spec.action_type, params)
+
+        # Strip non-schema temporary hints before Pydantic validation
+        hour_hint = params.pop("hour_hint", None)
+        minute_hint = params.pop("minute_hint", None)
+
+        # Resolve data dependencies from upstream actions (e.g., reminder offset or message time)
+        if spec.action_type == ActionType.REMINDER_CREATE.value:
+            src_ref = params.get("source_action_ref")
+            if src_ref and src_ref in ref_to_params:
+                upstream = ref_to_params[src_ref]
+                if upstream.get("start_at_utc") and params.get("offset_minutes") is not None:
+                    up_start = datetime.fromisoformat(str(upstream["start_at_utc"]))
+                    rem_dt = up_start - timedelta(minutes=int(params["offset_minutes"]))
+                    params["remind_at_utc"] = rem_dt.isoformat()
+                    params["time_ambiguous"] = bool(upstream.get("time_ambiguous", False))
+
+        if spec.action_type in {ActionType.WHATSAPP_PREPARE.value, ActionType.EMAIL_DRAFT.value}:
+            src_ref = params.get("source_action_ref")
+            if src_ref and src_ref in ref_to_params:
+                upstream = ref_to_params[src_ref]
+                if upstream.get("start_at_utc"):
+                    up_dt = datetime.fromisoformat(str(upstream["start_at_utc"]))
+                    formatted_dt = _format_local_dt(up_dt, tz_name)
+                    tmpl = params.get("message_template") or params.get("body_template")
+                    if tmpl:
+                        rendered = tmpl.replace("{datetime}", formatted_dt).replace(
+                            "{time}", _format_local_time_only(up_dt, tz_name)
+                        )
+                        if spec.action_type == ActionType.WHATSAPP_PREPARE.value:
+                            params["message"] = rendered
+                        else:
+                            params["body"] = rendered
+
+        validated = validate_action_params(spec.action_type, params)
+        dumped_params = validated.model_dump(mode="json")
+        dumped_params.pop("action_type", None)
+
+        dep_action_ids = [ref_to_action_id[r] for r in spec.depends_on_refs if r in ref_to_action_id]
+        data_dep_ids = [ref_to_action_id[r] for r in spec.data_dependency_refs if r in ref_to_action_id]
+        # Store resolved upstream action_id inside source_action_ref for downstream propagation on revisions
+        if dumped_params.get("source_action_ref") and dumped_params["source_action_ref"] in ref_to_action_id:
+            dumped_params["source_action_ref"] = ref_to_action_id[dumped_params["source_action_ref"]]
+
+        act_id = new_id("act")
+        ref_to_action_id[ref_id] = act_id
+        ref_to_params[ref_id] = dumped_params
+
+        action = ActionRecord(
+            id=act_id,
+            plan_id=plan.id,
+            plan_version=1,
+            action_type=spec.action_type,
+            execution_order=idx,
+            params_json=json.dumps(dumped_params, sort_keys=True),
+            params_hash=compute_params_hash(spec.action_type, dumped_params),
+            depends_on_json=json.dumps(dep_action_ids),
+            data_dependencies_json=json.dumps(data_dep_ids),
+            required_capability=connector.required_capability,
+            required_permission=connector.required_permission,
+            requires_confirmation=connector.requires_confirmation,
+            risk_level=connector.risk_level,
+            status=ActionStatus.DRAFT.value,
+            idempotency_key=f"{plan.id}:{act_id}:v1",
+            human_title=spec.human_title,
+            human_description=spec.human_description,
+        )
+        _refresh_action_descriptions(action, dumped_params, tz_name)
+        db.add(action)
+        db.flush()
+
+        clar_params = dict(dumped_params)
+        if hour_hint is not None:
+            clar_params["hour_hint"] = hour_hint
+            clar_params["minute_hint"] = minute_hint or 0
+        _create_clarification_if_needed(db, plan, action, clar_params)
+
+    session.active_plan_id = plan.id
+    recompute_plan_states(db, plan)
+    db.flush()
+    return plan
+
+
+def recompute_plan_states(db: Session, plan: Plan) -> None:
+    """Re-evaluate every action through policy and update overall Plan.status."""
+    db.flush()
+    actions_by_id = {a.id: a for a in plan.actions}
+    for action in sorted(plan.actions, key=lambda x: x.execution_order):
+        ev = evaluate_action_policy(db, action, actions_by_id)
+        action.status = ev.status.value
+        if ev.blocked_reason and action.status in {ActionStatus.BLOCKED.value, ActionStatus.FAILED.value}:
+            action.error_message = ev.blocked_reason
+
+    statuses = {a.status for a in plan.actions}
+    if not plan.actions or statuses == {ActionStatus.CANCELLED.value}:
+        plan.status = "cancelled"
+    elif ActionStatus.NEEDS_CLARIFICATION.value in statuses:
+        plan.status = "needs_clarification"
+    elif ActionStatus.AWAITING_APPROVAL.value in statuses:
+        plan.status = "awaiting_approval"
+    elif ActionStatus.EXECUTING.value in statuses:
+        plan.status = "executing"
+    elif statuses <= {ActionStatus.READY.value, ActionStatus.APPROVED.value, ActionStatus.CANCELLED.value}:
+        plan.status = "ready"
+    elif statuses <= {ActionStatus.COMPLETED.value, ActionStatus.CANCELLED.value}:
+        plan.status = "completed"
+    elif ActionStatus.AWAITING_USER_ACTION.value in statuses and not (
+        statuses & {ActionStatus.READY.value, ActionStatus.FAILED.value, ActionStatus.BLOCKED.value}
+    ):
+        plan.status = "awaiting_user_action"
+    elif statuses & {ActionStatus.FAILED.value, ActionStatus.BLOCKED.value, ActionStatus.UNKNOWN_OUTCOME.value}:
+        if statuses & {ActionStatus.COMPLETED.value, ActionStatus.AWAITING_USER_ACTION.value}:
+            plan.status = "partially_completed"
+        else:
+            plan.status = "failed"
+    else:
+        plan.status = "awaiting_approval"
+    db.flush()
+
+
+def _propagate_downstream_dependencies(
+    db: Session,
+    plan: Plan,
+    updated_action: ActionRecord,
+) -> list[str]:
+    """Propagate parameter updates to unexecuted downstream dependent actions and invalidate stale approvals."""
+    updated_params = json.loads(updated_action.params_json)
+    affected_ids: list[str] = []
+    tz_name = plan.timezone
+
+    if updated_action.action_type != ActionType.CALENDAR_CREATE_EVENT.value:
+        return affected_ids
+
+    start_raw = updated_params.get("start_at_utc")
+    if not start_raw:
+        return affected_ids
+    new_start = datetime.fromisoformat(str(start_raw))
+
+    for act in plan.actions:
+        if act.id == updated_action.id:
+            continue
+        if act.status in {
+            ActionStatus.COMPLETED.value,
+            ActionStatus.AWAITING_USER_ACTION.value,
+            ActionStatus.CANCELLED.value,
+            ActionStatus.EXECUTING.value,
+        }:
+            continue
+
+        dep_ids = set(json.loads(act.depends_on_json or "[]")) | set(json.loads(act.data_dependencies_json or "[]"))
+        p = json.loads(act.params_json)
+        if updated_action.id not in dep_ids and p.get("source_action_ref") != updated_action.id:
+            continue
+
+        changed = False
+        if act.action_type == ActionType.REMINDER_CREATE.value and p.get("offset_minutes") is not None:
+            new_rem = new_start - timedelta(minutes=int(p["offset_minutes"]))
+            p["remind_at_utc"] = new_rem.isoformat()
+            p["time_ambiguous"] = bool(updated_params.get("time_ambiguous", False))
+            changed = True
+        elif act.action_type in {ActionType.WHATSAPP_PREPARE.value, ActionType.EMAIL_DRAFT.value}:
+            formatted_dt = _format_local_dt(new_start, tz_name)
+            formatted_t = _format_local_time_only(new_start, tz_name)
+            tmpl = p.get("message_template") or p.get("body_template")
+            if tmpl:
+                rendered = tmpl.replace("{datetime}", formatted_dt).replace("{time}", formatted_t)
+                if act.action_type == ActionType.WHATSAPP_PREPARE.value:
+                    p["message"] = rendered
+                else:
+                    p["body"] = rendered
+                changed = True
+            else:
+                # Replace time mention if template wasn't preserved
+                field = "message" if act.action_type == ActionType.WHATSAPP_PREPARE.value else "body"
+                if field in p and p[field]:
+                    p[field] = re.sub(
+                        r"\d{1,2}\s+[A-Za-z]{3}\s+\d{4}\s+at\s+\d{1,2}:\d{2}\s+[AP]M\s+[A-Za-z]+",
+                        formatted_dt,
+                        p[field],
+                    )
+                    changed = True
+
+        if changed:
+            validated = validate_action_params(act.action_type, p)
+            dumped = validated.model_dump(mode="json")
+            dumped.pop("action_type", None)
+            act.params_json = json.dumps(dumped, sort_keys=True)
+            act.params_hash = compute_params_hash(act.action_type, dumped)
+            _refresh_action_descriptions(act, dumped, tz_name)
+            invalidate_action_approvals(db, act.id, "Propagated change from upstream action")
+            affected_ids.append(act.id)
+
+    return affected_ids
+
+
+def apply_corrections_to_plan(
+    db: Session,
+    plan: Plan,
+    source_text: str,
+    intel: IntelligenceOutput,
+    reference_now_utc: datetime,
+) -> tuple[Plan, list[str]]:
+    """Apply contextual corrections atomically, bump plan version, propagate dependencies, and invalidate stale approvals."""
+    editable_statuses = {
+        ActionStatus.DRAFT.value,
+        ActionStatus.NEEDS_CLARIFICATION.value,
+        ActionStatus.AWAITING_APPROVAL.value,
+        ActionStatus.APPROVED.value,
+        ActionStatus.READY.value,
+        ActionStatus.BLOCKED.value,
+    }
+    editable_actions = [a for a in plan.actions if a.status in editable_statuses]
+
+    # Cancel entire pending plan if requested
+    if any(c.operation == "cancel_plan" for c in intel.corrections):
+        if not editable_actions:
+            raise ValidationDomainError("No pending unexecuted actions remain to cancel. Completed actions cannot be reversed automatically.")
+        plan.current_version += 1
+        for a in editable_actions:
+            a.status = ActionStatus.CANCELLED.value
+            a.plan_version = plan.current_version
+            invalidate_action_approvals(db, a.id, "Plan cancelled by user")
+        for clr in plan.clarifications:
+            if clr.status == "pending":
+                clr.status = "cancelled"
+        db.add(
+            PlanRevision(
+                plan_id=plan.id,
+                version=plan.current_version,
+                source_text=source_text,
+                interpretation_mode=intel.interpretation_mode,
+                change_summary="Pending actions cancelled by user",
+            )
+        )
+        recompute_plan_states(db, plan)
+        return plan, ["Cancelled all pending actions."]
+
+    if not editable_actions and intel.corrections:
+        raise ValidationDomainError(
+            "These actions have already executed and cannot be silently modified. Please start a new request."
+        )
+
+    plan.current_version += 1
+    changes: list[str] = []
+
+    for corr in intel.corrections:
+        _apply_single_correction(db, plan, editable_actions, corr, reference_now_utc, changes)
+
+    # Bump version on all editable actions and update idempotency key for unexecuted actions
+    for a in plan.actions:
+        if a.status in editable_statuses:
+            a.plan_version = plan.current_version
+            a.idempotency_key = f"{plan.id}:{a.id}:v{plan.current_version}"
+
+    db.add(
+        PlanRevision(
+            plan_id=plan.id,
+            version=plan.current_version,
+            source_text=source_text,
+            interpretation_mode=intel.interpretation_mode,
+            change_summary="; ".join(changes) or "Plan updated",
+        )
+    )
+    recompute_plan_states(db, plan)
+    db.flush()
+    return plan, changes
+
+
+def _find_target_actions(editable_actions: list[ActionRecord], target_hint: str, op: str) -> list[ActionRecord]:
+    hint = target_hint.lower()
+    if hint in {"calendar", "event", "appointment", "meeting"}:
+        return [a for a in editable_actions if a.action_type == ActionType.CALENDAR_CREATE_EVENT.value]
+    if hint in {"reminder"}:
+        return [a for a in editable_actions if a.action_type == ActionType.REMINDER_CREATE.value]
+    if hint in {"whatsapp"}:
+        return [a for a in editable_actions if a.action_type == ActionType.WHATSAPP_PREPARE.value]
+    if hint in {"email", "mail"}:
+        return [a for a in editable_actions if a.action_type == ActionType.EMAIL_DRAFT.value]
+    if hint in {"task"}:
+        return [a for a in editable_actions if a.action_type in {ActionType.TASK_CREATE.value, ActionType.TASK_COMPLETE.value}]
+
+    # Auto-infer based on operation
+    if op in {"update_time", "update_date"}:
+        cal = [a for a in editable_actions if a.action_type == ActionType.CALENDAR_CREATE_EVENT.value]
+        if cal:
+            return cal
+        return [a for a in editable_actions if a.action_type == ActionType.REMINDER_CREATE.value]
+    if op == "update_offset":
+        return [a for a in editable_actions if a.action_type == ActionType.REMINDER_CREATE.value]
+    if op == "replace_recipient":
+        return [a for a in editable_actions if a.action_type in {ActionType.WHATSAPP_PREPARE.value, ActionType.EMAIL_DRAFT.value}]
+    return editable_actions
+
+
+def _apply_single_correction(
+    db: Session,
+    plan: Plan,
+    editable_actions: list[ActionRecord],
+    corr: ProposedCorrection,
+    reference_now_utc: datetime,
+    changes: list[str],
+) -> None:
+    tz = get_zoneinfo(plan.timezone)
+    targets = _find_target_actions(editable_actions, corr.target_hint, corr.operation)
+
+    if corr.operation == "remove_action":
+        removed_any = False
+        for a in targets:
+            if corr.exclude_recipient_query:
+                p = json.loads(a.params_json)
+                q = corr.exclude_recipient_query.lower()
+                if q not in str(p.get("recipient_query", "")).lower() and q not in str(p.get("recipient_name", "")).lower():
+                    continue
+            a.status = ActionStatus.CANCELLED.value
+            invalidate_action_approvals(db, a.id, "Action removed by user")
+            for clr in plan.clarifications:
+                if clr.action_id == a.id and clr.status == "pending":
+                    clr.status = "cancelled"
+            changes.append(f"Removed '{a.human_title}'")
+            removed_any = True
+        if not removed_any:
+            raise ValidationDomainError("Could not find a matching pending action to remove.")
+        return
+
+    if corr.operation == "update_time" and corr.new_hour is not None:
+        if not targets:
+            raise ValidationDomainError("No pending scheduled event or reminder found to update time.")
+        for a in targets:
+            p = json.loads(a.params_json)
+            field = "start_at_utc" if a.action_type == ActionType.CALENDAR_CREATE_EVENT.value else "remind_at_utc"
+            existing_raw = p.get(field)
+            base_local = (
+                datetime.fromisoformat(str(existing_raw)).astimezone(tz)
+                if existing_raw
+                else reference_now_utc.astimezone(tz) + timedelta(days=1)
+            )
+            new_hour = corr.new_hour
+            if corr.new_meridiem == "pm" and new_hour < 12:
+                new_hour += 12
+            elif corr.new_meridiem == "am" and new_hour == 12:
+                new_hour = 0
+            elif corr.new_meridiem is None and 1 <= new_hour <= 12 and existing_raw:
+                # Preserve existing AM/PM period when correcting e.g. "10 nahi, 11 baje"
+                if base_local.hour >= 12 and new_hour < 12:
+                    new_hour += 12
+
+            new_local = base_local.replace(hour=new_hour, minute=corr.new_minute or 0, second=0, microsecond=0)
+            new_utc = new_local.astimezone(timezone.utc)
+            p[field] = new_utc.isoformat()
+            p["time_ambiguous"] = False
+            if a.action_type == ActionType.CALENDAR_CREATE_EVENT.value:
+                dur = int(p.get("duration_minutes") or 60)
+                p["end_at_utc"] = (new_utc + timedelta(minutes=dur)).isoformat()
+
+            validated = validate_action_params(a.action_type, p)
+            dumped = validated.model_dump(mode="json")
+            dumped.pop("action_type", None)
+            a.params_json = json.dumps(dumped, sort_keys=True)
+            a.params_hash = compute_params_hash(a.action_type, dumped)
+            _refresh_action_descriptions(a, dumped, plan.timezone)
+            invalidate_action_approvals(db, a.id, "Time updated by user")
+            for clr in plan.clarifications:
+                if clr.action_id == a.id and clr.field_name == "meridiem" and clr.status == "pending":
+                    clr.status = "resolved"
+            changes.append(f"Updated time to {new_local.strftime('%I:%M %p')}")
+            _propagate_downstream_dependencies(db, plan, a)
+        return
+
+    if corr.operation == "update_date" and corr.new_date_expr:
+        new_date, date_missing, kal_ambig = resolve_date_expression(corr.new_date_expr, reference_now_utc, plan.timezone)
+        if new_date is None or date_missing or kal_ambig:
+            raise ValidationDomainError(f"Could not unambiguously resolve date '{corr.new_date_expr}'.")
+        for a in targets:
+            p = json.loads(a.params_json)
+            field = "start_at_utc" if a.action_type == ActionType.CALENDAR_CREATE_EVENT.value else "remind_at_utc"
+            existing_raw = p.get(field)
+            base_local = (
+                datetime.fromisoformat(str(existing_raw)).astimezone(tz)
+                if existing_raw
+                else reference_now_utc.astimezone(tz).replace(hour=10, minute=0, second=0, microsecond=0)
+            )
+            new_local = base_local.replace(year=new_date.year, month=new_date.month, day=new_date.day)
+            new_utc = new_local.astimezone(timezone.utc)
+            p[field] = new_utc.isoformat()
+            p["date_missing"] = False
+            if a.action_type == ActionType.CALENDAR_CREATE_EVENT.value:
+                dur = int(p.get("duration_minutes") or 60)
+                p["end_at_utc"] = (new_utc + timedelta(minutes=dur)).isoformat()
+
+            validated = validate_action_params(a.action_type, p)
+            dumped = validated.model_dump(mode="json")
+            dumped.pop("action_type", None)
+            a.params_json = json.dumps(dumped, sort_keys=True)
+            a.params_hash = compute_params_hash(a.action_type, dumped)
+            _refresh_action_descriptions(a, dumped, plan.timezone)
+            invalidate_action_approvals(db, a.id, "Date updated by user")
+            changes.append(f"Updated date to {new_date.isoformat()}")
+            _propagate_downstream_dependencies(db, plan, a)
+        return
+
+    if corr.operation == "update_offset" and corr.new_offset_minutes is not None:
+        if not targets:
+            raise ValidationDomainError("No pending reminder found to update.")
+        for a in targets:
+            p = json.loads(a.params_json)
+            p["offset_minutes"] = corr.new_offset_minutes
+            src_id = p.get("source_action_ref")
+            if src_id:
+                src_act = next((x for x in plan.actions if x.id == src_id), None)
+                if src_act:
+                    src_p = json.loads(src_act.params_json)
+                    if src_p.get("start_at_utc"):
+                        src_dt = datetime.fromisoformat(str(src_p["start_at_utc"]))
+                        p["remind_at_utc"] = (src_dt - timedelta(minutes=corr.new_offset_minutes)).isoformat()
+            validated = validate_action_params(a.action_type, p)
+            dumped = validated.model_dump(mode="json")
+            dumped.pop("action_type", None)
+            a.params_json = json.dumps(dumped, sort_keys=True)
+            a.params_hash = compute_params_hash(a.action_type, dumped)
+            _refresh_action_descriptions(a, dumped, plan.timezone)
+            invalidate_action_approvals(db, a.id, "Reminder offset updated by user")
+            changes.append(f"Updated reminder offset to {corr.new_offset_minutes} minutes before")
+        return
+
+    if corr.operation == "replace_recipient" and corr.new_recipient_query:
+        if not targets:
+            raise ValidationDomainError("No pending message action found to update recipient.")
+        for a in targets:
+            p = json.loads(a.params_json)
+            old_names = [
+                str(p.get("recipient_query") or "").strip(),
+                str(p.get("recipient_name") or "").strip(),
+                str(p.get("recipient_name") or "").strip().split()[0] if p.get("recipient_name") else "",
+            ]
+            p["recipient_query"] = corr.new_recipient_query
+            p["contact_id"] = None
+            p["recipient_name"] = None
+            if a.action_type == ActionType.WHATSAPP_PREPARE.value:
+                p["phone_e164"] = None
+            else:
+                p["recipient_email"] = None
+            p = _resolve_contact_fields_for_spec(db, a.action_type, p)
+            new_first = (str(p.get("recipient_name") or corr.new_recipient_query)).split()[0]
+            for old_n in [x for x in old_names if len(x) >= 2]:
+                pat = re.compile(rf"\b{re.escape(old_n)}\b", re.IGNORECASE)
+                for txt_key in ("message", "message_template", "body", "body_template"):
+                    if p.get(txt_key):
+                        p[txt_key] = pat.sub(new_first, str(p[txt_key]))
+            validated = validate_action_params(a.action_type, p)
+            dumped = validated.model_dump(mode="json")
+            dumped.pop("action_type", None)
+            a.params_json = json.dumps(dumped, sort_keys=True)
+            a.params_hash = compute_params_hash(a.action_type, dumped)
+            _refresh_action_descriptions(a, dumped, plan.timezone)
+            invalidate_action_approvals(db, a.id, "Recipient updated by user")
+            for clr in plan.clarifications:
+                if clr.action_id == a.id and clr.status == "pending":
+                    clr.status = "cancelled"
+            _create_clarification_if_needed(db, plan, a, dumped)
+            changes.append(f"Updated recipient to '{p.get('recipient_name') or corr.new_recipient_query}'")
+        return
+
+    raise ValidationDomainError(f"Could not apply correction '{corr.operation}' to the current plan.")
+
+
+def patch_action_params(
+    db: Session,
+    plan: Plan,
+    action: ActionRecord,
+    expected_plan_version: int,
+    new_params: dict[str, Any],
+) -> ActionRecord:
+    """Explicit UI edit of a pending action's parameters with optimistic version check."""
+    if plan.current_version != expected_plan_version:
+        raise StalePlanVersionError(expected_plan_version, plan.current_version)
+    if action.status in {
+        ActionStatus.COMPLETED.value,
+        ActionStatus.AWAITING_USER_ACTION.value,
+        ActionStatus.CANCELLED.value,
+        ActionStatus.EXECUTING.value,
+    }:
+        raise ValidationDomainError("Cannot edit an action that has already executed or been cancelled.")
+
+    merged = {**json.loads(action.params_json), **new_params}
+    validated = validate_action_params(action.action_type, merged)
+    dumped = validated.model_dump(mode="json")
+    dumped.pop("action_type", None)
+
+    plan.current_version += 1
+    action.plan_version = plan.current_version
+    action.params_json = json.dumps(dumped, sort_keys=True)
+    action.params_hash = compute_params_hash(action.action_type, dumped)
+    action.idempotency_key = f"{plan.id}:{action.id}:v{plan.current_version}"
+    _refresh_action_descriptions(action, dumped, plan.timezone)
+    invalidate_action_approvals(db, action.id, "Action parameters edited")
+    _propagate_downstream_dependencies(db, plan, action)
+
+    for a in plan.actions:
+        if a.id != action.id and a.status not in {
+            ActionStatus.COMPLETED.value,
+            ActionStatus.AWAITING_USER_ACTION.value,
+            ActionStatus.CANCELLED.value,
+        }:
+            a.plan_version = plan.current_version
+            a.idempotency_key = f"{plan.id}:{a.id}:v{plan.current_version}"
+
+    db.add(
+        PlanRevision(
+            plan_id=plan.id,
+            version=plan.current_version,
+            source_text=f"UI edit on {action.human_title}",
+            interpretation_mode="manual_edit",
+            change_summary=f"Edited parameters for '{action.human_title}'",
+        )
+    )
+    recompute_plan_states(db, plan)
+    db.flush()
+    return action
