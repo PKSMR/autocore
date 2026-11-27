@@ -1,6 +1,6 @@
 # AutoCore — Voice-First, Local-First AI Orchestration Platform
 
-**Hackathon:** Scaler × Wispr Flow — India Runs on Voice  
+**Hackathon:** Scaler × Wispr Flow — India Runs On Voice  
 **Theme:** Everyday Access for All  
 **Mode:** Keyless, Local-First Working Prototype (₹0 Paid API Budget)
 
