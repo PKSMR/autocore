@@ -1,0 +1,111 @@
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  min-height: var(--target-min);
+  padding: var(--space-3) var(--space-5);
+  border-radius: var(--radius-md);
+  border: var(--border-width) solid var(--border-strong);
+  font-family: var(--font-sans);
+  font-size: var(--text-button);
+  font-weight: 600;
+  line-height: 1.3;
+  text-decoration: none;
+  text-align: center;
+  white-space: normal;
+  transition:
+    background-color var(--transition-fast),
+    border-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.button:disabled {
+  opacity: 0.58;
+  cursor: not-allowed;
+}
+
+.fullWidth {
+  width: 100%;
+}
+
+/* Primary: black text on light teal (#63C8C1) for >= 10:1 contrast */
+.primary {
+  background-color: var(--action);
+  color: var(--ink);
+  border-color: var(--border-strong);
+}
+
+.primary:hover:not(:disabled) {
+  background-color: var(--action-hover);
+}
+
+.primary:active:not(:disabled) {
+  background-color: var(--action-active);
+}
+
+/* Secondary: white surface with strong 1px border */
+.secondary {
+  background-color: var(--canvas);
+  color: var(--ink);
+  border-color: var(--border-strong);
+}
+
+.secondary:hover:not(:disabled) {
+  background-color: var(--surface-quiet);
+}
+
+.secondary:active:not(:disabled) {
+  background-color: var(--border);
+}
+
+/* Quiet: low-emphasis text action */
+.quiet {
+  background-color: transparent;
+  color: var(--ink);
+  border-color: transparent;
+}
+
+.quiet:hover:not(:disabled) {
+  background-color: var(--surface-quiet);
+  border-color: var(--border);
+}
+
+/* Destructive: semantic error palette */
+.destructive {
+  background-color: var(--status-error-bg);
+  color: var(--status-error-ink);
+  border-color: var(--status-error-border);
+}
+
+.destructive:hover:not(:disabled) {
+  background-color: #fee2e2;
+}
+
+.iconSlot {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.spinner {
+  width: 16px;
+  height: 16px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: autocore-spin 700ms linear infinite;
+}
+
+@keyframes autocore-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (max-width: 480px) {
+  .button {
+    white-space: normal;
+    text-align: center;
+  }
+}

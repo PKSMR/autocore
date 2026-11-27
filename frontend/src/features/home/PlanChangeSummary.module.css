@@ -1,0 +1,53 @@
+.list {
+  margin: var(--space-2) 0 0;
+  padding-left: var(--space-5);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.changeLine {
+  font-size: var(--text-supporting);
+  color: var(--ink);
+}
+
+.changeHeading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.reapproveBadge {
+  font-size: var(--text-meta);
+  font-weight: 600;
+  color: var(--status-warning-ink);
+  background-color: var(--canvas);
+  border: var(--border-width) solid var(--status-warning-border);
+  border-radius: var(--radius-sm);
+  padding: 1px var(--space-2);
+}
+
+.fieldList {
+  margin: var(--space-1) 0 0;
+  padding-left: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.before {
+  text-decoration: line-through;
+  color: var(--muted-ink);
+}
+
+.after {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.invalidatedNote {
+  margin-top: var(--space-2);
+  font-weight: 600;
+  color: var(--status-warning-ink);
+}

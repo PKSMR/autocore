@@ -1,0 +1,73 @@
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.label {
+  font-size: var(--text-supporting);
+  font-weight: 600;
+  color: var(--ink);
+  line-height: 1.4;
+}
+
+.input,
+.textarea {
+  width: 100%;
+  border: var(--border-width) solid var(--control-border);
+  border-radius: var(--radius-md);
+  background-color: var(--canvas);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: var(--text-body);
+  line-height: 1.5;
+  transition: border-color var(--transition-fast);
+}
+
+.input {
+  min-height: var(--target-min);
+  padding: var(--space-3) var(--space-4);
+}
+
+.textarea {
+  min-height: 128px;
+  padding: var(--space-4);
+  resize: vertical;
+  line-height: 1.6;
+}
+
+.input:hover:not(:disabled),
+.textarea:hover:not(:disabled) {
+  border-color: var(--border-strong);
+}
+
+.input:focus-visible,
+.textarea:focus-visible {
+  outline: var(--focus-width) solid var(--focus-ring-light);
+  outline-offset: var(--focus-offset);
+  border-color: var(--border-strong);
+}
+
+.input:disabled,
+.textarea:disabled {
+  background-color: var(--surface-quiet);
+  color: var(--ink-soft);
+  cursor: not-allowed;
+}
+
+.invalid {
+  border-color: var(--status-error-border);
+}
+
+.helpText {
+  font-size: var(--text-supporting);
+  color: var(--ink-soft);
+  line-height: 1.5;
+}
+
+.errorText {
+  font-size: var(--text-supporting);
+  font-weight: 600;
+  color: var(--status-error-ink);
+  line-height: 1.5;
+}

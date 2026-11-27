@@ -1,0 +1,31 @@
+.loading {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  background-color: var(--surface);
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.spinner {
+  width: 20px;
+  height: 20px;
+  border: 2px solid var(--border-strong);
+  border-right-color: var(--action-strong);
+  border-radius: 50%;
+  flex-shrink: 0;
+  animation: autocore-loading-spin 800ms linear infinite;
+}
+
+.label {
+  font-size: var(--text-supporting);
+  font-weight: 500;
+  color: var(--ink);
+}
+
+@keyframes autocore-loading-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}

@@ -1,0 +1,162 @@
+.panel {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: var(--space-3);
+  padding: var(--space-5) var(--space-4);
+  background-color: var(--surface);
+  border: var(--border-width) solid var(--border-strong);
+  border-radius: var(--radius-card);
+}
+
+.compactPanel {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  background-color: var(--surface);
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.compactInfo {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.unavailablePanel {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  background-color: var(--surface);
+  border: var(--border-width) solid var(--control-border);
+  border-radius: var(--radius-md);
+}
+
+.unavailableRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.unavailableCopy {
+  flex: 1 1 220px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  text-align: left;
+}
+
+.compactText {
+  font-size: var(--text-supporting);
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.micButton {
+  width: var(--mic-size);
+  height: var(--mic-size);
+  border-radius: 50%;
+  border: 2px solid var(--border-strong);
+  background-color: var(--action);
+  color: var(--ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition:
+    background-color var(--transition-fast),
+    transform var(--transition-fast);
+}
+
+.micButton.micButtonCompact {
+  width: 52px;
+  height: 52px;
+  flex-shrink: 0;
+}
+
+.micButton:hover:not(:disabled) {
+  background-color: var(--action-hover);
+}
+
+.micButton:active:not(:disabled) {
+  background-color: var(--action-active);
+}
+
+.micButton:disabled {
+  background-color: var(--surface-quiet);
+  color: var(--ink-soft);
+  border-color: var(--control-border);
+  cursor: not-allowed;
+}
+
+.micButtonRecording {
+  background-color: var(--status-error-bg);
+  color: var(--status-error-ink);
+  border-color: var(--status-error-border);
+  border-width: 3px;
+}
+
+.micButtonRecording:hover:not(:disabled) {
+  background-color: #fee2e2;
+}
+
+.statusTitle {
+  font-size: var(--text-card-title);
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.timer {
+  font-family: var(--font-mono);
+  font-size: var(--text-supporting);
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.levelTrack {
+  width: min(260px, 100%);
+  height: 8px;
+  background-color: var(--canvas);
+  border: var(--border-width) solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+
+.levelFill {
+  height: 100%;
+  background-color: var(--action-strong);
+  transition: width 80ms linear;
+}
+
+.recordingControls {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--space-3);
+}
+
+.hint {
+  margin: 0;
+  max-width: 52ch;
+  font-size: var(--text-supporting);
+  color: var(--ink-soft);
+  line-height: 1.5;
+}
+
+.fullWidthAlert {
+  width: 100%;
+  text-align: left;
+}

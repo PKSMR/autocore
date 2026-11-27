@@ -1,57 +1,449 @@
-import type { Capabilities, Contact, InterpretResponse, Plan } from "../types/autocore";
+import type {
+  ActionPatchRequest,
+  ActionRetryRequest,
+  CalendarEvent,
+  Capabilities,
+  ClarificationResolveRequest,
+  CommunicationDraft,
+  Contact,
+  ContactCreateRequest,
+  ContactUpdateRequest,
+  ErrorEnvelope,
+  HealthResponse,
+  HistoryClearResponse,
+  InputSource,
+  InterpretRequest,
+  InterpretResponse,
+  Plan,
+  PlanApprovalRequest,
+  PlanExecuteRequest,
+  Preferences,
+  PreferencesUpdateRequest,
+  ReadyResponse,
+  ReminderItem,
+  TaskItem,
+  TaskUpdateRequest,
+  TranscriptionResponse,
+} from "../types/autocore";
 
 const BASE = "/api/v1";
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${BASE}${path}`, {
-    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
-    ...init,
-  });
-  if (res.status === 204) return undefined as T;
-  const body = await res.json();
-  if (!res.ok) {
-    throw new Error(body?.error?.message ?? `Request failed (${res.status})`);
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly details: Record<string, unknown>;
+  readonly recoverable: boolean;
+  readonly recoveryHint: string | null;
+
+  constructor(params: {
+    status: number;
+    code: string;
+    message: string;
+    details?: Record<string, unknown>;
+    recoverable?: boolean;
+    recoveryHint?: string | null;
+  }) {
+    super(params.message);
+    this.name = "ApiError";
+    this.status = params.status;
+    this.code = params.code;
+    this.details = params.details ?? {};
+    this.recoverable = params.recoverable ?? true;
+    this.recoveryHint = params.recoveryHint ?? null;
   }
-  return body as T;
+
+  get isStalePlanVersion(): boolean {
+    return this.status === 409 && this.code === "STALE_PLAN_VERSION";
+  }
+
+  get isPolicyRejected(): boolean {
+    return this.status === 403 && this.code === "POLICY_REJECTED";
+  }
+
+  get isAborted(): boolean {
+    return this.code === "ABORTED";
+  }
+}
+
+export function isSafeExternalActionUrl(url: string | null | undefined): url is string {
+  if (!url) return false;
+  const trimmed = url.trim();
+  if (trimmed.includes("\\")) return false;
+  if (trimmed.startsWith("/api/v1/")) {
+    return !trimmed.includes("..");
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "mailto:") return true;
+    if (parsed.protocol === "https:") {
+      return (
+        parsed.hostname === "wa.me" ||
+        parsed.hostname === "api.whatsapp.com" ||
+        parsed.hostname.endsWith(".whatsapp.com")
+      );
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function getCalendarIcsDownloadUrl(eventId: string): string {
+  return `${BASE}/calendar/events/${encodeURIComponent(eventId)}/ics`;
+}
+
+function isErrorEnvelope(value: unknown): value is ErrorEnvelope {
+  if (typeof value !== "object" || value === null) return false;
+  const err = (value as Record<string, unknown>).error;
+  return typeof err === "object" && err !== null && typeof (err as Record<string, unknown>).message === "string";
+}
+
+function normalizeFetchError(err: unknown): ApiError {
+  if (err instanceof ApiError) return err;
+  if (err instanceof DOMException && err.name === "AbortError") {
+    return new ApiError({
+      status: 0,
+      code: "ABORTED",
+      message: "Request was cancelled.",
+      recoverable: true,
+    });
+  }
+  if (err instanceof Error && err.name === "AbortError") {
+    return new ApiError({
+      status: 0,
+      code: "ABORTED",
+      message: "Request was cancelled.",
+      recoverable: true,
+    });
+  }
+  return new ApiError({
+    status: 0,
+    code: "NETWORK_ERROR",
+    message: "Unable to reach the AutoCore backend. Check that the server is running.",
+    recoverable: true,
+    recoveryHint: "Verify the backend service is running and try again.",
+  });
+}
+
+async function parseErrorResponse(res: Response): Promise<ApiError> {
+  const contentType = res.headers.get("content-type") ?? "";
+  let parsedBody: unknown = null;
+
+  if (contentType.includes("application/json")) {
+    try {
+      parsedBody = await res.json();
+    } catch {
+      parsedBody = null;
+    }
+  } else {
+    try {
+      const text = await res.text();
+      if (text) {
+        try {
+          parsedBody = JSON.parse(text);
+        } catch {
+          const looksLikeHtml = /<[a-z][\s\S]*>/i.test(text);
+          const fallbackMessage = res.statusText
+            ? `Request failed (${res.status} ${res.statusText})`
+            : `Request failed (${res.status})`;
+          return new ApiError({
+            status: res.status,
+            code: `HTTP_${res.status}`,
+            message: looksLikeHtml ? fallbackMessage : text.slice(0, 240),
+            recoverable: res.status >= 500 || res.status === 429,
+          });
+        }
+      }
+    } catch {
+      parsedBody = null;
+    }
+  }
+
+  if (isErrorEnvelope(parsedBody)) {
+    const e = parsedBody.error;
+    return new ApiError({
+      status: res.status,
+      code: e.code || `HTTP_${res.status}`,
+      message: e.message,
+      details: e.details ?? {},
+      recoverable: e.recoverable ?? true,
+      recoveryHint: e.recovery_hint ?? null,
+    });
+  }
+
+  return new ApiError({
+    status: res.status,
+    code: `HTTP_${res.status}`,
+    message: res.statusText ? `Request failed (${res.status} ${res.statusText})` : `Request failed (${res.status})`,
+    recoverable: res.status >= 500 || res.status === 429,
+  });
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (!(init?.body instanceof Blob) && !(init?.body instanceof ArrayBuffer) && !ArrayBuffer.isView(init?.body)) {
+    if (!headers.has("Content-Type")) {
+      headers.set("Content-Type", "application/json");
+    }
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(`${BASE}${path}`, {
+      ...init,
+      headers,
+    });
+  } catch (err) {
+    throw normalizeFetchError(err);
+  }
+
+  if (res.status === 204) {
+    return undefined as T;
+  }
+
+  if (!res.ok) {
+    throw await parseErrorResponse(res);
+  }
+
+  const contentType = res.headers.get("content-type") ?? "";
+  if (contentType && !contentType.includes("application/json")) {
+    throw new ApiError({
+      status: res.status,
+      code: "INVALID_RESPONSE",
+      message: "Backend returned an unexpected non-JSON response.",
+      recoverable: true,
+    });
+  }
+
+  try {
+    return (await res.json()) as T;
+  } catch {
+    throw new ApiError({
+      status: res.status,
+      code: "INVALID_RESPONSE",
+      message: "Backend returned malformed JSON.",
+      recoverable: true,
+    });
+  }
+}
+
+export interface InterpretCommandOptions {
+  timezone?: string | null;
+  inputSource?: InputSource;
+  signal?: AbortSignal;
+}
+
+export interface TranscribeAudioOptions {
+  contentType?: string;
+  languageHint?: string | null;
+  signal?: AbortSignal;
 }
 
 export const autoCoreApi = {
-  getCapabilities: () => request<Capabilities>("/capabilities"),
-  interpretCommand: (text: string, sessionId?: string | null, forceNewPlan = false) =>
-    request<InterpretResponse>("/commands/interpret", {
+  // --- Health, Readiness & Capabilities ---
+  getHealth: (signal?: AbortSignal) => request<HealthResponse>("/health", { signal }),
+  getReady: (signal?: AbortSignal) => request<ReadyResponse>("/ready", { signal }),
+  getCapabilities: (signal?: AbortSignal) => request<Capabilities>("/capabilities", { signal }),
+
+  // --- Speech Transcription (raw audio bytes) ---
+  transcribeAudio: (
+    audio: Blob | ArrayBuffer | Uint8Array,
+    options?: TranscribeAudioOptions,
+  ) => {
+    const query = options?.languageHint
+      ? `?language_hint=${encodeURIComponent(options.languageHint)}`
+      : "";
+    const rawMime =
+      options?.contentType ?? (audio instanceof Blob && audio.type ? audio.type : "audio/webm");
+    const cleanMime = rawMime.split(";")[0].trim() || "audio/webm";
+    const body: BodyInit = audio instanceof Uint8Array ? new Blob([new Uint8Array(audio)], { type: cleanMime }) : audio;
+    return request<TranscriptionResponse>(`/speech/transcribe${query}`, {
       method: "POST",
-      body: JSON.stringify({
-        text,
-        session_id: sessionId ?? null,
-        force_new_plan: forceNewPlan,
-        input_source: "manual_text",
-      }),
-    }),
+      headers: { "Content-Type": cleanMime },
+      body,
+      signal: options?.signal,
+    });
+  },
+
+  // --- Command Interpretation & Corrections ---
+  interpretCommand: (
+    text: string,
+    sessionId?: string | null,
+    forceNewPlan = false,
+    options?: InterpretCommandOptions,
+  ) => {
+    const payload: InterpretRequest = {
+      text,
+      session_id: sessionId ?? null,
+      timezone: options?.timezone ?? null,
+      input_source: options?.inputSource ?? "manual_text",
+      force_new_plan: forceNewPlan,
+    };
+    return request<InterpretResponse>("/commands/interpret", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal: options?.signal,
+    });
+  },
+
+  // --- Plans, Clarifications, Edits, Approvals, Execution, Retries ---
+  listPlans: (limit = 20, offset = 0, signal?: AbortSignal) =>
+    request<Plan[]>(`/plans?limit=${limit}&offset=${offset}`, { signal }),
+
+  getPlan: (planId: string, signal?: AbortSignal) =>
+    request<Plan>(`/plans/${encodeURIComponent(planId)}`, { signal }),
+
   resolveClarification: (
     planId: string,
     clarificationId: string,
     planVersion: number,
     selectedOptionValue?: string | null,
-    freeTextValue?: string | null
-  ) =>
-    request<Plan>(`/plans/${planId}/clarifications/${clarificationId}/resolve`, {
+    freeTextValue?: string | null,
+    cancelClarification = false,
+  ) => {
+    const payload: ClarificationResolveRequest = {
+      plan_version: planVersion,
+      selected_option_value: selectedOptionValue ?? null,
+      free_text_value: freeTextValue ?? null,
+      cancel_clarification: cancelClarification,
+    };
+    return request<Plan>(
+      `/plans/${encodeURIComponent(planId)}/clarifications/${encodeURIComponent(clarificationId)}/resolve`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+
+  editAction: (
+    planId: string,
+    actionId: string,
+    planVersion: number,
+    params: Record<string, unknown>,
+  ) => {
+    const payload: ActionPatchRequest = {
+      plan_version: planVersion,
+      params,
+    };
+    return request<Plan>(
+      `/plans/${encodeURIComponent(planId)}/actions/${encodeURIComponent(actionId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+
+  removeAction: (planId: string, actionId: string, planVersion: number) =>
+    request<Plan>(
+      `/plans/${encodeURIComponent(planId)}/actions/${encodeURIComponent(actionId)}?plan_version=${planVersion}`,
+      { method: "DELETE" },
+    ),
+
+  approvePlan: (
+    planId: string,
+    planVersion: number,
+    actionIds?: string[] | null,
+    decision: "approved" | "rejected" = "approved",
+    approvedVia: "ui" | "voice_in_context" = "ui",
+  ) => {
+    const payload: PlanApprovalRequest = {
+      plan_version: planVersion,
+      action_ids: actionIds ?? null,
+      decision,
+      approved_via: approvedVia,
+    };
+    return request<Plan>(`/plans/${encodeURIComponent(planId)}/approve`, {
       method: "POST",
-      body: JSON.stringify({
-        plan_version: planVersion,
-        selected_option_value: selectedOptionValue ?? null,
-        free_text_value: freeTextValue ?? null,
-      }),
-    }),
-  approvePlan: (planId: string, planVersion: number, actionIds?: string[] | null, decision: "approved" | "rejected" = "approved") =>
-    request<Plan>(`/plans/${planId}/approve`, {
+      body: JSON.stringify(payload),
+    });
+  },
+
+  executePlan: (planId: string, planVersion: number, actionIds?: string[] | null) => {
+    const payload: PlanExecuteRequest = {
+      plan_version: planVersion,
+      action_ids: actionIds ?? null,
+    };
+    return request<Plan>(`/plans/${encodeURIComponent(planId)}/execute`, {
       method: "POST",
-      body: JSON.stringify({ plan_version: planVersion, action_ids: actionIds ?? null, decision, approved_via: "ui" }),
-    }),
-  executePlan: (planId: string, planVersion: number, actionIds?: string[] | null) =>
-    request<Plan>(`/plans/${planId}/execute`, {
+      body: JSON.stringify(payload),
+    });
+  },
+
+  retryAction: (planId: string, actionId: string, planVersion: number) => {
+    const payload: ActionRetryRequest = { plan_version: planVersion };
+    return request<Plan>(
+      `/plans/${encodeURIComponent(planId)}/actions/${encodeURIComponent(actionId)}/retry`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+
+  // --- Contacts ---
+  listContacts: (q?: string | null, signal?: AbortSignal) => {
+    const query = q && q.trim() ? `?q=${encodeURIComponent(q.trim())}` : "";
+    return request<Contact[]>(`/contacts${query}`, { signal });
+  },
+
+  createContact: (payload: ContactCreateRequest) =>
+    request<Contact>("/contacts", {
       method: "POST",
-      body: JSON.stringify({ plan_version: planVersion, action_ids: actionIds ?? null }),
+      body: JSON.stringify(payload),
     }),
-  listContacts: () => request<Contact[]>("/contacts"),
+
+  updateContact: (contactId: string, payload: ContactUpdateRequest) =>
+    request<Contact>(`/contacts/${encodeURIComponent(contactId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  deleteContact: (contactId: string) =>
+    request<void>(`/contacts/${encodeURIComponent(contactId)}`, {
+      method: "DELETE",
+    }),
+
   seedDemoContacts: () => request<Contact[]>("/contacts/seed-demo", { method: "POST" }),
+
+  // --- Calendar, Tasks, Reminders, Drafts ---
+  listCalendarEvents: (limit = 50, signal?: AbortSignal) =>
+    request<CalendarEvent[]>(`/calendar/events?limit=${limit}`, { signal }),
+
+  getCalendarEvent: (eventId: string, signal?: AbortSignal) =>
+    request<CalendarEvent>(`/calendar/events/${encodeURIComponent(eventId)}`, { signal }),
+
+  listTasks: (signal?: AbortSignal) => request<TaskItem[]>("/tasks", { signal }),
+
+  updateTask: (taskId: string, payload: TaskUpdateRequest) =>
+    request<TaskItem>(`/tasks/${encodeURIComponent(taskId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  listReminders: (signal?: AbortSignal) => request<ReminderItem[]>("/reminders", { signal }),
+
+  listDueReminders: (signal?: AbortSignal) => request<ReminderItem[]>("/reminders/due", { signal }),
+
+  acknowledgeReminder: (reminderId: string) =>
+    request<ReminderItem>(`/reminders/${encodeURIComponent(reminderId)}/acknowledge`, {
+      method: "POST",
+    }),
+
+  listDrafts: (signal?: AbortSignal) => request<CommunicationDraft[]>("/drafts", { signal }),
+
+  // --- History & Preferences ---
+  getHistory: (limit = 25, offset = 0, signal?: AbortSignal) =>
+    request<Plan[]>(`/history?limit=${limit}&offset=${offset}`, { signal }),
+
+  clearHistory: () => request<HistoryClearResponse>("/history", { method: "DELETE" }),
+
+  getPreferences: (signal?: AbortSignal) => request<Preferences>("/preferences", { signal }),
+
+  updatePreferences: (payload: PreferencesUpdateRequest) =>
+    request<Preferences>("/preferences", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
 };

@@ -1,0 +1,80 @@
+.group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.groupTitle {
+  margin: 0;
+  font-size: var(--text-card-title);
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.groupDescription {
+  margin: 0;
+  font-size: var(--text-supporting);
+  color: var(--ink-soft);
+}
+
+.optionRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+.optionButton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--target-min);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  border: var(--border-width) solid var(--control-border);
+  background-color: var(--canvas);
+  color: var(--ink);
+  font-size: var(--text-button);
+  font-weight: 500;
+  transition:
+    background-color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.optionButton:hover {
+  background-color: var(--surface-quiet);
+  border-color: var(--border-strong);
+}
+
+.optionButtonActive {
+  background-color: var(--action);
+  color: var(--ink);
+  border-color: var(--border-strong);
+  font-weight: 600;
+}
+
+.optionButtonActive:hover {
+  background-color: var(--action-hover);
+}
+
+.selectField {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  max-width: 360px;
+}
+
+.selectLabel {
+  font-size: var(--text-supporting);
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.select {
+  min-height: var(--target-min);
+  padding: var(--space-3) var(--space-4);
+  border: var(--border-width) solid var(--control-border);
+  border-radius: var(--radius-md);
+  background-color: var(--canvas);
+  color: var(--ink);
+  font-size: var(--text-body);
+}
