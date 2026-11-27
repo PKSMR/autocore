@@ -70,6 +70,12 @@ def test_task_lifecycle_and_ambiguous_time_clarification(client: TestClient):
     ).json()
     assert resolved["pending_clarifications"] == []
     assert resolved["status"] == "awaiting_approval"
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    cal_act = next(a for a in resolved["actions"] if a["action_type"] == "calendar_create_event")
+    local_start = datetime.fromisoformat(cal_act["params"]["start_at_utc"]).astimezone(ZoneInfo("Asia/Kolkata"))
+    assert local_start.hour == 20 and local_start.minute == 0
+    assert "8:00 PM IST" in cal_act["human_description"]
 
     # Task create + complete
     t_plan = client.post("/api/v1/commands/interpret", json={"text": "Add task buy medicines", "force_new_plan": True}).json()["plan"]

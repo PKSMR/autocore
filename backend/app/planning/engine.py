@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -19,7 +19,12 @@ from app.persistence.models import (
     PlanRevision,
     new_id,
 )
-from app.planning.datetime_resolver import get_zoneinfo, resolve_date_expression
+from app.planning.datetime_resolver import (
+    apply_meridiem,
+    get_zoneinfo,
+    resolve_date_expression,
+    resolve_time_expression,
+)
 from app.policy.engine import evaluate_action_policy, invalidate_action_approvals
 from app.schemas.actions import ActionStatus, ActionType, compute_params_hash, validate_action_params
 from app.schemas.intelligence import IntelligenceOutput, ProposedActionSpec, ProposedCorrection
@@ -110,6 +115,36 @@ def _refresh_action_descriptions(action: ActionRecord, params: dict[str, Any], t
         action.human_description = "Generate an iCalendar (.ics) file ready to import."
 
 
+def _format_24h_to_12h(hour24: int, minute: int) -> str:
+    mer = "AM" if hour24 < 12 else "PM"
+    h12 = hour24 % 12 or 12
+    return f"{h12}:{minute:02d} {mer}"
+
+
+def _build_date_time_clarification_options(params: dict[str, Any]) -> list[dict[str, str]]:
+    if params.get("conflict_options"):
+        return list(params["conflict_options"])
+    date_hint = params.get("date_hint")
+    time_hint = params.get("time_hint")
+    if date_hint:
+        return [
+            {"value": f"{date_hint} 9:00 am", "label": f"{date_hint} at 9:00 AM"},
+            {"value": f"{date_hint} 5:00 pm", "label": f"{date_hint} at 5:00 PM"},
+        ]
+    if isinstance(time_hint, str) and ":" in time_hint:
+        hh, mm = (int(x) for x in time_hint.split(":", 1))
+        t_label = _format_24h_to_12h(hh, mm)
+        return [
+            {"value": f"today {t_label.lower()}", "label": f"Today at {t_label}"},
+            {"value": f"tomorrow {t_label.lower()}", "label": f"Tomorrow at {t_label}"},
+        ]
+    return [
+        {"value": "today 9:00 am", "label": "Today at 9:00 AM"},
+        {"value": "tomorrow 10:00 am", "label": "Tomorrow at 10:00 AM"},
+        {"value": "tomorrow 5:00 pm", "label": "Tomorrow at 5:00 PM"},
+    ]
+
+
 def _create_clarification_if_needed(
     db: Session,
     plan: Plan,
@@ -131,10 +166,7 @@ def _create_clarification_if_needed(
                 field_name = "meridiem"
             else:
                 question = note or f"What date and time should '{params.get('title', 'this event')}' be scheduled for?"
-                options = params.get("conflict_options") or [
-                    {"value": "tomorrow_10am", "label": "Tomorrow at 10:00 AM"},
-                    {"value": "tomorrow_5pm", "label": "Tomorrow at 5:00 PM"},
-                ]
+                options = _build_date_time_clarification_options(params)
                 field_name = "start_at_utc"
 
             db.add(
@@ -151,6 +183,8 @@ def _create_clarification_if_needed(
             )
         elif params.get("time_ambiguous"):
             dt = datetime.fromisoformat(str(params["start_at_utc"]))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
             tz = get_zoneinfo(plan.timezone)
             local_dt = dt.astimezone(tz)
             h12 = local_dt.hour % 12 or 12
@@ -173,8 +207,8 @@ def _create_clarification_if_needed(
             )
 
     elif atype == ActionType.REMINDER_CREATE.value:
-        if (not params.get("remind_at_utc") and params.get("offset_minutes") is None) or params.get("time_ambiguous"):
-            if params.get("source_action_ref"):
+        if params.get("source_action_ref"):
+            if not params.get("remind_at_utc") and params.get("offset_minutes") is None:
                 db.add(
                     ClarificationRecord(
                         plan_id=plan.id,
@@ -191,22 +225,37 @@ def _create_clarification_if_needed(
                         status="pending",
                     )
                 )
-            else:
-                db.add(
-                    ClarificationRecord(
-                        plan_id=plan.id,
-                        plan_version=plan.current_version,
-                        action_id=action.id,
-                        field_name="reminder_offset_or_time",
-                        question=f"What date and time should I set '{params.get('title', 'this reminder')}' for?",
-                        options_json=json.dumps([
-                            {"value": "tomorrow_10am", "label": "Tomorrow at 10:00 AM"},
-                            {"value": "tomorrow_5pm", "label": "Tomorrow at 5:00 PM"},
-                        ]),
-                        allowed_format="choice_or_text",
-                        status="pending",
-                    )
+        elif params.get("time_ambiguous") and params.get("hour_hint") is not None:
+            h = int(params["hour_hint"])
+            m = int(params.get("minute_hint") or 0)
+            db.add(
+                ClarificationRecord(
+                    plan_id=plan.id,
+                    plan_version=plan.current_version,
+                    action_id=action.id,
+                    field_name="meridiem",
+                    question=f"Time '{h}:{m:02d}' is ambiguous (AM or PM not specified).",
+                    options_json=json.dumps([
+                        {"value": "am", "label": f"{h}:{m:02d} AM (Morning)"},
+                        {"value": "pm", "label": f"{h}:{m:02d} PM (Evening)"},
+                    ]),
+                    allowed_format="choice_or_text",
+                    status="pending",
                 )
+            )
+        elif not params.get("remind_at_utc") or params.get("time_ambiguous"):
+            db.add(
+                ClarificationRecord(
+                    plan_id=plan.id,
+                    plan_version=plan.current_version,
+                    action_id=action.id,
+                    field_name="reminder_offset_or_time",
+                    question=f"What date and time should I set '{params.get('title', 'this reminder')}' for?",
+                    options_json=json.dumps(_build_date_time_clarification_options(params)),
+                    allowed_format="choice_or_text",
+                    status="pending",
+                )
+            )
 
     if atype in {ActionType.WHATSAPP_PREPARE.value, ActionType.EMAIL_DRAFT.value}:
         query = str(params.get("recipient_query", "")).strip()
@@ -376,6 +425,8 @@ def create_plan_from_intelligence(
         # Strip non-schema temporary hints before Pydantic validation
         hour_hint = params.pop("hour_hint", None)
         minute_hint = params.pop("minute_hint", None)
+        date_hint = params.pop("date_hint", None)
+        time_hint = params.pop("time_hint", None)
         conflict_options = params.pop("conflict_options", None)
         uncertainty_prompt = params.pop("uncertainty_prompt", None)
 
@@ -448,6 +499,10 @@ def create_plan_from_intelligence(
         if hour_hint is not None:
             clar_params["hour_hint"] = hour_hint
             clar_params["minute_hint"] = minute_hint or 0
+        if date_hint is not None:
+            clar_params["date_hint"] = date_hint
+        if time_hint is not None:
+            clar_params["time_hint"] = time_hint
         if conflict_options is not None:
             clar_params["conflict_options"] = conflict_options
         if uncertainty_prompt is not None:
@@ -552,11 +607,24 @@ def _propagate_downstream_dependencies(
                 # Replace time mention if template wasn't preserved
                 field = "message" if act.action_type == ActionType.WHATSAPP_PREPARE.value else "body"
                 if field in p and p[field]:
-                    p[field] = re.sub(
-                        r"\d{1,2}\s+[A-Za-z]{3}\s+\d{4}\s+at\s+\d{1,2}:\d{2}\s+[AP]M\s+[A-Za-z]+",
-                        formatted_dt,
-                        p[field],
-                    )
+                    updated_text = str(p[field])
+                    if "{datetime}" in updated_text or "{time}" in updated_text:
+                        updated_text = updated_text.replace("{datetime}", formatted_dt).replace("{time}", formatted_t)
+                    else:
+                        replaced = re.sub(
+                            r"\d{1,2}\s+[A-Za-z]{3}\s+\d{4}\s+at\s+\d{1,2}:\d{2}\s+[AP]M\s+[A-Za-z0-9_+-]+",
+                            formatted_dt,
+                            updated_text,
+                        )
+                        if replaced == updated_text:
+                            replaced = re.sub(
+                                r"\b\d{1,2}(?::\d{2})?\s*(?:am|pm|o'clock|baje)\b",
+                                formatted_t,
+                                updated_text,
+                                flags=re.IGNORECASE,
+                            )
+                        updated_text = replaced
+                    p[field] = updated_text
                     changed = True
 
         if changed:
@@ -708,11 +776,21 @@ def _apply_single_correction(
             p = json.loads(a.params_json)
             field = "start_at_utc" if a.action_type == ActionType.CALENDAR_CREATE_EVENT.value else "remind_at_utc"
             existing_raw = p.get(field)
-            base_local = (
-                datetime.fromisoformat(str(existing_raw)).astimezone(tz)
-                if existing_raw
-                else reference_now_utc.astimezone(tz) + timedelta(days=1)
-            )
+            if existing_raw:
+                dt_existing = datetime.fromisoformat(str(existing_raw))
+                if dt_existing.tzinfo is None:
+                    dt_existing = dt_existing.replace(tzinfo=timezone.utc)
+                base_local = dt_existing.astimezone(tz)
+            else:
+                orig_date, orig_date_missing, orig_kal_ambig = resolve_date_expression(
+                    plan.source_transcript, reference_now_utc, plan.timezone
+                )
+                if orig_date is None or orig_date_missing or orig_kal_ambig:
+                    raise ValidationDomainError(
+                        "Please clarify or specify the date before updating the time."
+                    )
+                base_local = datetime.combine(orig_date, time(0, 0), tzinfo=tz)
+
             new_hour = corr.new_hour
             if corr.new_meridiem == "pm" and new_hour < 12:
                 new_hour += 12
@@ -723,11 +801,16 @@ def _apply_single_correction(
                 if base_local.hour >= 12 and new_hour < 12:
                     new_hour += 12
 
-            new_local = base_local.replace(hour=new_hour, minute=corr.new_minute or 0, second=0, microsecond=0)
+            new_local = datetime.combine(
+                base_local.date(),
+                time(hour=new_hour, minute=corr.new_minute or 0),
+                tzinfo=tz,
+            )
             new_utc = new_local.astimezone(timezone.utc)
             p[field] = new_utc.isoformat()
             p["time_ambiguous"] = False
             if a.action_type == ActionType.CALENDAR_CREATE_EVENT.value:
+                p["date_missing"] = False
                 dur = int(p.get("duration_minutes") or 60)
                 p["end_at_utc"] = (new_utc + timedelta(minutes=dur)).isoformat()
 
@@ -753,16 +836,33 @@ def _apply_single_correction(
             p = json.loads(a.params_json)
             field = "start_at_utc" if a.action_type == ActionType.CALENDAR_CREATE_EVENT.value else "remind_at_utc"
             existing_raw = p.get(field)
-            base_local = (
-                datetime.fromisoformat(str(existing_raw)).astimezone(tz)
-                if existing_raw
-                else reference_now_utc.astimezone(tz).replace(hour=10, minute=0, second=0, microsecond=0)
-            )
-            new_local = base_local.replace(year=new_date.year, month=new_date.month, day=new_date.day)
+            if existing_raw:
+                dt_existing = datetime.fromisoformat(str(existing_raw))
+                if dt_existing.tzinfo is None:
+                    dt_existing = dt_existing.replace(tzinfo=timezone.utc)
+                base_local = dt_existing.astimezone(tz)
+                new_local = datetime.combine(
+                    new_date,
+                    time(hour=base_local.hour, minute=base_local.minute),
+                    tzinfo=tz,
+                )
+            else:
+                orig_h, orig_m, _orig_mer, orig_ambig = resolve_time_expression(plan.source_transcript)
+                if orig_h is None:
+                    raise ValidationDomainError(
+                        "No time has been set yet; please specify a time along with the new date."
+                    )
+                new_local = datetime.combine(
+                    new_date,
+                    time(hour=orig_h, minute=orig_m or 0),
+                    tzinfo=tz,
+                )
+                if orig_ambig:
+                    p["time_ambiguous"] = True
             new_utc = new_local.astimezone(timezone.utc)
             p[field] = new_utc.isoformat()
-            p["date_missing"] = False
             if a.action_type == ActionType.CALENDAR_CREATE_EVENT.value:
+                p["date_missing"] = False
                 dur = int(p.get("duration_minutes") or 60)
                 p["end_at_utc"] = (new_utc + timedelta(minutes=dur)).isoformat()
 
@@ -862,6 +962,30 @@ def patch_action_params(
         raise ValidationDomainError("Cannot edit an action that has already executed or been cancelled.")
 
     merged = {**json.loads(action.params_json), **new_params}
+    if action.action_type == ActionType.WHATSAPP_PREPARE.value and merged.get("phone_e164"):
+        from app.services.contacts import normalize_phone
+        merged["phone_e164"] = normalize_phone(str(merged["phone_e164"]))
+    if action.action_type == ActionType.EMAIL_DRAFT.value and merged.get("recipient_email"):
+        from app.schemas.api import validate_email_field
+        try:
+            merged["recipient_email"] = validate_email_field(str(merged["recipient_email"]))
+        except ValueError as exc:
+            raise ValidationDomainError("Please enter a valid email address.") from exc
+
+    if (
+        action.action_type == ActionType.REMINDER_CREATE.value
+        and merged.get("source_action_ref")
+        and merged.get("offset_minutes") is not None
+        and not merged.get("remind_at_utc")
+    ):
+        src_act = next((x for x in plan.actions if x.id == merged["source_action_ref"]), None)
+        if src_act:
+            src_p = json.loads(src_act.params_json)
+            if src_p.get("start_at_utc"):
+                src_dt = datetime.fromisoformat(str(src_p["start_at_utc"]))
+                merged["remind_at_utc"] = (src_dt - timedelta(minutes=int(merged["offset_minutes"]))).isoformat()
+                merged["time_ambiguous"] = bool(src_p.get("time_ambiguous", False))
+
     validated = validate_action_params(action.action_type, merged)
     dumped = validated.model_dump(mode="json")
     dumped.pop("action_type", None)
@@ -873,6 +997,43 @@ def patch_action_params(
     action.idempotency_key = f"{plan.id}:{action.id}:v{plan.current_version}"
     _refresh_action_descriptions(action, dumped, plan.timezone)
     invalidate_action_approvals(db, action.id, "Action parameters edited")
+
+    now_utc = datetime.now(timezone.utc)
+    for clr in plan.clarifications:
+        if clr.action_id != action.id or clr.status != "pending":
+            continue
+        if (
+            action.action_type == ActionType.CALENDAR_CREATE_EVENT.value
+            and clr.field_name in {"meridiem", "start_at_utc"}
+            and dumped.get("start_at_utc")
+            and not dumped.get("date_missing")
+            and not dumped.get("time_ambiguous")
+        ):
+            clr.status = "resolved"
+            clr.resolved_at = now_utc
+        elif (
+            action.action_type == ActionType.REMINDER_CREATE.value
+            and clr.field_name in {"meridiem", "reminder_offset_or_time"}
+            and (dumped.get("remind_at_utc") or dumped.get("offset_minutes") is not None)
+            and not dumped.get("time_ambiguous")
+        ):
+            clr.status = "resolved"
+            clr.resolved_at = now_utc
+        elif (
+            action.action_type == ActionType.WHATSAPP_PREPARE.value
+            and clr.field_name in {"contact_id", "recipient_contact_or_address"}
+            and dumped.get("phone_e164")
+        ):
+            clr.status = "resolved"
+            clr.resolved_at = now_utc
+        elif (
+            action.action_type == ActionType.EMAIL_DRAFT.value
+            and clr.field_name in {"contact_id", "recipient_contact_or_address"}
+            and dumped.get("recipient_email")
+        ):
+            clr.status = "resolved"
+            clr.resolved_at = now_utc
+
     _propagate_downstream_dependencies(db, plan, action)
 
     for a in plan.actions:

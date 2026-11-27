@@ -208,10 +208,17 @@ def resolve_time_expression(text: str) -> tuple[int | None, int | None, str | No
         hour = _NUMBER_WORDS[word]
         return _resolve_with_period_hint(hour, 0, period_hint)
 
+    # Pattern 4: Explicit midnight / noon phrases
+    if re.search(r"\b(?:12\s+)?midnight\b|\baadhi\s+raat\b", lower) or "आधी रात" in text:
+        return 0, 0, "am", False
+    if re.search(r"\b(?:12\s+)?noon\b", lower):
+        return 12, 0, "pm", False
+
     return None, None, None, False
 
 
-def _apply_meridiem(hour: int, meridiem: str) -> int:
+def apply_meridiem(hour: int, meridiem: str) -> int:
+    """Convert a 12-hour (or 24-hour) hour and 'am'/'pm' into a 24-hour value."""
     if hour > 23:
         return 23
     if meridiem == "am":
@@ -219,6 +226,10 @@ def _apply_meridiem(hour: int, meridiem: str) -> int:
     if meridiem == "pm":
         return 12 if hour == 12 else (hour + 12 if hour < 12 else hour)
     return hour
+
+
+def _apply_meridiem(hour: int, meridiem: str) -> int:
+    return apply_meridiem(hour, meridiem)
 
 
 def _resolve_with_period_hint(
@@ -243,6 +254,7 @@ def resolve_datetime(
     tz_name: str = "Asia/Kolkata",
     fallback_date: date | None = None,
     fallback_meridiem: str | None = None,
+    fallback_time: tuple[int, int] | None = None,
 ) -> ResolvedDateTime:
     """Resolve full timezone-aware UTC datetime and ambiguity flags."""
     tz = get_zoneinfo(tz_name)
@@ -253,8 +265,12 @@ def resolve_datetime(
 
     hour, minute, meridiem, time_ambiguous = resolve_time_expression(text)
     if hour is not None and time_ambiguous and fallback_meridiem in {"am", "pm"}:
-        hour = _apply_meridiem(hour if hour <= 12 else hour - 12, fallback_meridiem)
+        hour = apply_meridiem(hour if hour <= 12 else hour - 12, fallback_meridiem)
         meridiem = fallback_meridiem
+        time_ambiguous = False
+    elif hour is None and fallback_time is not None:
+        hour, minute = fallback_time
+        meridiem = "am" if hour < 12 else "pm"
         time_ambiguous = False
 
     time_missing = hour is None

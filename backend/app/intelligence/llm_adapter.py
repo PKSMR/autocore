@@ -21,6 +21,7 @@ from app.intelligence.fallback_parser import (
     parse_command_deterministic,
 )
 from app.planning.datetime_resolver import resolve_datetime
+from app.schemas.actions import validate_action_params
 from app.schemas.api import ModelStatusResponse
 from app.schemas.intelligence import IntelligenceOutput, ProposedActionSpec
 
@@ -170,7 +171,20 @@ class LlamaServerProvider:
                 parsed_dict["actions"] = []
                 parsed_dict["corrections"] = []
             out = IntelligenceOutput.model_validate(parsed_dict)
-            return _enrich_dates_deterministically(out, prompt_payload)
+            enriched = _enrich_dates_deterministically(out, prompt_payload)
+            if enriched.kind == "new_plan":
+                hint_keys = {
+                    "hour_hint",
+                    "minute_hint",
+                    "date_hint",
+                    "time_hint",
+                    "conflict_options",
+                    "uncertainty_prompt",
+                }
+                for act in enriched.actions:
+                    candidate = {k: v for k, v in act.params.items() if k not in hint_keys}
+                    validate_action_params(act.action_type, candidate)
+            return enriched
         except Exception as exc:
             logger.info("Local LLM inference unavailable or invalid (%s); falling back cleanly.", type(exc).__name__)
             return None
@@ -205,6 +219,15 @@ def _enrich_dates_deterministically(out: IntelligenceOutput, prompt_payload: dic
                 act.params.pop("end_at_utc", None)
             act.params["date_missing"] = dt_res.date_missing
             act.params["time_ambiguous"] = dt_res.time_ambiguous or dt_res.kal_ambiguous
+            if dt_res.ambiguity_note:
+                act.params["ambiguity_note"] = dt_res.ambiguity_note
+            if dt_res.time_ambiguous and dt_res.hour is not None:
+                act.params["hour_hint"] = dt_res.hour
+                act.params["minute_hint"] = dt_res.minute or 0
+            if dt_res.date_resolved is not None and dt_res.time_missing:
+                act.params["date_hint"] = dt_res.date_resolved.isoformat()
+            if dt_res.date_missing and not dt_res.time_missing and not dt_res.time_ambiguous and dt_res.hour is not None:
+                act.params["time_hint"] = f"{dt_res.hour:02d}:{dt_res.minute or 0:02d}"
         elif act.action_type == "reminder_create":
             act.params.pop("start_at_utc", None)
             act.params.pop("duration_minutes", None)
@@ -213,20 +236,33 @@ def _enrich_dates_deterministically(out: IntelligenceOutput, prompt_payload: dic
             if offset is not None:
                 offset = abs(int(offset))
                 act.params["offset_minutes"] = offset
-            if cal_ref_id and offset is not None and dt_res.start_at_utc is not None:
+            if cal_ref_id and offset is not None:
                 act.params["source_action_ref"] = act.params.get("source_action_ref") or cal_ref_id
                 if cal_ref_id not in act.depends_on_refs:
                     act.depends_on_refs.append(cal_ref_id)
                 if cal_ref_id not in act.data_dependency_refs:
                     act.data_dependency_refs.append(cal_ref_id)
-                act.params["remind_at_utc"] = (dt_res.start_at_utc - timedelta(minutes=offset)).isoformat()
+                if dt_res.start_at_utc is not None:
+                    act.params["remind_at_utc"] = (dt_res.start_at_utc - timedelta(minutes=offset)).isoformat()
+                else:
+                    act.params.pop("remind_at_utc", None)
                 act.params["time_ambiguous"] = dt_res.time_ambiguous or dt_res.kal_ambiguous
-            elif not cal_ref_id and dt_res.start_at_utc is not None:
-                act.params["remind_at_utc"] = dt_res.start_at_utc.isoformat()
+            elif not cal_ref_id:
+                if dt_res.start_at_utc is not None:
+                    act.params["remind_at_utc"] = dt_res.start_at_utc.isoformat()
+                else:
+                    act.params.pop("remind_at_utc", None)
                 act.params["time_ambiguous"] = dt_res.time_ambiguous or dt_res.kal_ambiguous
+                if dt_res.time_ambiguous and dt_res.hour is not None:
+                    act.params["hour_hint"] = dt_res.hour
+                    act.params["minute_hint"] = dt_res.minute or 0
+                if dt_res.date_resolved is not None and dt_res.time_missing:
+                    act.params["date_hint"] = dt_res.date_resolved.isoformat()
+                if dt_res.date_missing and not dt_res.time_missing and not dt_res.time_ambiguous and dt_res.hour is not None:
+                    act.params["time_hint"] = f"{dt_res.hour:02d}:{dt_res.minute or 0:02d}"
         elif act.action_type in ("calendar_export_ics", "whatsapp_prepare", "email_draft") and cal_ref_id:
             if act.params.get("source_action_ref") == cal_ref_id:
-                if cal_ref_id not in act.depends_on_refs:
+                if act.action_type == "calendar_export_ics" and cal_ref_id not in act.depends_on_refs:
                     act.depends_on_refs.append(cal_ref_id)
                 if cal_ref_id not in act.data_dependency_refs:
                     act.data_dependency_refs.append(cal_ref_id)

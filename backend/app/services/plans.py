@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
+import re
+from datetime import datetime, time, timedelta, timezone
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -9,11 +10,12 @@ from sqlalchemy.orm import Session
 from app.core.errors import NotFoundError, StalePlanVersionError, ValidationDomainError
 from app.core.security import sanitize_single_line_text
 from app.persistence.models import (
+    ClarificationRecord,
     Contact,
     Plan,
     PlanRevision,
 )
-from app.planning.datetime_resolver import get_zoneinfo, resolve_datetime
+from app.planning.datetime_resolver import apply_meridiem, get_zoneinfo, resolve_datetime
 from app.planning.engine import (
     _propagate_downstream_dependencies,
     _refresh_action_descriptions,
@@ -163,6 +165,51 @@ def build_active_plan_context(plan: Plan | None) -> dict[str, Any] | None:
     }
 
 
+def _plan_reference_utc(plan: Plan, fallback_now_utc: datetime) -> datetime:
+    ref = plan.created_at or fallback_now_utc
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=timezone.utc)
+    return ref.astimezone(timezone.utc)
+
+
+def _extract_hm_from_clarification(clr: ClarificationRecord, options: list[dict[str, Any]]) -> tuple[int, int] | None:
+    """Extract (hour, minute) hints from clarification options/question (e.g. '8:30 AM (Morning)')."""
+    candidates = [str(opt.get("label") or "") for opt in options] + [str(opt.get("value") or "") for opt in options] + [clr.question or ""]
+    for text in candidates:
+        m = re.search(r"\b(\d{1,2}):(\d{2})\b", text)
+        if m:
+            h, mn = int(m.group(1)), int(m.group(2))
+            if 0 <= h <= 23 and 0 <= mn <= 59:
+                return h, mn
+    return None
+
+
+def _extract_fixed_time_from_clarification(
+    clr: ClarificationRecord,
+    options: list[dict[str, Any]],
+    orig_dt,
+) -> tuple[int, int] | None:
+    hm = _extract_hm_from_clarification(clr, options)
+    if hm is not None:
+        opt_text = " ".join(str(o.get("label") or "") for o in options)
+        if "PM" in opt_text and "AM" not in opt_text:
+            return apply_meridiem(hm[0] % 12 or 12, "pm"), hm[1]
+        if "AM" in opt_text and "PM" not in opt_text:
+            return apply_meridiem(hm[0] % 12 or 12, "am"), hm[1]
+    if orig_dt.hour is not None and not orig_dt.time_ambiguous:
+        return orig_dt.hour, orig_dt.minute or 0
+    return None
+
+
+def _normalize_clarification_expr(raw_answer: str) -> str:
+    cleaned = raw_answer.strip()
+    if cleaned == "tomorrow_10am":
+        return "tomorrow 10 am"
+    if cleaned == "tomorrow_5pm":
+        return "tomorrow 5 pm"
+    return cleaned
+
+
 def resolve_clarification(
     db: Session,
     plan: Plan,
@@ -217,8 +264,10 @@ def resolve_clarification(
     if not raw_answer or not raw_answer.strip():
         raise ValidationDomainError("Please select an option or enter a value to answer the clarification.")
 
-    if clr.allowed_format == "choice" and valid_option_values and raw_answer not in valid_option_values:
-        raise ValidationDomainError("Selected option is not valid for this clarification.")
+    if clr.allowed_format == "choice" and valid_option_values:
+        candidate = raw_answer.strip().lower() if clr.field_name == "meridiem" else raw_answer
+        if candidate not in valid_option_values:
+            raise ValidationDomainError("Selected option is not valid for this clarification.")
 
     if action is None:
         raise NotFoundError("Action", str(clr.action_id))
@@ -261,28 +310,99 @@ def resolve_clarification(
         mer = raw_answer.strip().lower()
         if mer not in {"am", "pm"}:
             raise ValidationDomainError("Please choose either 'am' or 'pm'.")
-        existing_start = params.get("start_at_utc")
+        dt_field = "remind_at_utc" if action.action_type == ActionType.REMINDER_CREATE.value else "start_at_utc"
+        existing_start = params.get(dt_field)
         if existing_start:
-            local_dt = datetime.fromisoformat(str(existing_start)).astimezone(tz)
+            dt_existing = datetime.fromisoformat(str(existing_start))
+            if dt_existing.tzinfo is None:
+                dt_existing = dt_existing.replace(tzinfo=timezone.utc)
+            local_dt = dt_existing.astimezone(tz)
             h12 = local_dt.hour % 12 or 12
-            new_h = 0 if (mer == "am" and h12 == 12) else (h12 if mer == "am" else (12 if h12 == 12 else h12 + 12))
-            new_utc = local_dt.replace(hour=new_h).astimezone(timezone.utc)
+            new_h = apply_meridiem(h12, mer)
+            new_utc = datetime.combine(
+                local_dt.date(),
+                time(hour=new_h, minute=local_dt.minute),
+                tzinfo=tz,
+            ).astimezone(timezone.utc)
+            params[dt_field] = new_utc.isoformat()
+            if action.action_type == ActionType.CALENDAR_CREATE_EVENT.value:
+                params["end_at_utc"] = (new_utc + timedelta(minutes=int(params.get("duration_minutes") or 60))).isoformat()
+                params["date_missing"] = False
+            params["time_ambiguous"] = False
         else:
-            dt_res = resolve_datetime(f"tomorrow 10 {mer}", now_utc, plan.timezone)
-            new_utc = dt_res.start_at_utc or now_utc
-        params["start_at_utc"] = new_utc.isoformat()
-        params["end_at_utc"] = (new_utc + timedelta(minutes=int(params.get("duration_minutes") or 60))).isoformat()
-        params["time_ambiguous"] = False
-        params["date_missing"] = False
+            ref_utc = _plan_reference_utc(plan, now_utc)
+            dt_res = resolve_datetime(plan.source_transcript, ref_utc, plan.timezone, fallback_meridiem=mer)
+            hour_24: int | None = None
+            minute_val: int = 0
+            if dt_res.hour is not None and dt_res.minute is not None:
+                hour_24 = dt_res.hour
+                minute_val = dt_res.minute
+            else:
+                hm = _extract_hm_from_clarification(clr, options)
+                if hm is not None:
+                    h_raw, minute_val = hm
+                    h12 = h_raw % 12 or 12
+                    hour_24 = apply_meridiem(h12, mer)
+
+            if hour_24 is None:
+                raise ValidationDomainError(
+                    "Could not determine the hour to apply AM/PM to. Please edit the action time directly."
+                )
+
+            if dt_res.date_resolved is not None:
+                new_utc = datetime.combine(
+                    dt_res.date_resolved,
+                    time(hour=hour_24, minute=minute_val),
+                    tzinfo=tz,
+                ).astimezone(timezone.utc)
+                params[dt_field] = new_utc.isoformat()
+                if action.action_type == ActionType.CALENDAR_CREATE_EVENT.value:
+                    params["end_at_utc"] = (
+                        new_utc + timedelta(minutes=int(params.get("duration_minutes") or 60))
+                    ).isoformat()
+                    params["date_missing"] = False
+                params["time_ambiguous"] = False
+            else:
+                # Date was omitted in the original instruction: keep time_ambiguous=False and ask for the date explicitly
+                h12_disp = hour_24 % 12 or 12
+                t_label = f"{h12_disp}:{minute_val:02d} {mer.upper()}"
+                follow_up_field = (
+                    "reminder_offset_or_time"
+                    if action.action_type == ActionType.REMINDER_CREATE.value
+                    else "start_at_utc"
+                )
+                params["time_ambiguous"] = False
+                if action.action_type == ActionType.CALENDAR_CREATE_EVENT.value:
+                    params["date_missing"] = True
+                plan.clarifications.append(
+                    ClarificationRecord(
+                        plan_id=plan.id,
+                        plan_version=plan.current_version + 1,
+                        action_id=action.id,
+                        field_name=follow_up_field,
+                        question=f"What date should '{params.get('title', 'this action')}' at {t_label} be scheduled for?",
+                        options_json=json.dumps([
+                            {"value": f"today {t_label.lower()}", "label": f"Today at {t_label}"},
+                            {"value": f"tomorrow {t_label.lower()}", "label": f"Tomorrow at {t_label}"},
+                        ]),
+                        allowed_format="choice_or_text",
+                        status="pending",
+                    )
+                )
 
     elif clr.field_name == "start_at_utc":
-        if raw_answer == "tomorrow_10am":
-            expr = "tomorrow 10 am"
-        elif raw_answer == "tomorrow_5pm":
-            expr = "tomorrow 5 pm"
-        else:
-            expr = raw_answer
-        dt_res = resolve_datetime(expr, now_utc, plan.timezone)
+        ref_utc = _plan_reference_utc(plan, now_utc)
+        orig_dt = resolve_datetime(plan.source_transcript, ref_utc, plan.timezone)
+        fallback_hm = _extract_fixed_time_from_clarification(clr, options, orig_dt)
+
+        expr = _normalize_clarification_expr(raw_answer)
+        dt_res = resolve_datetime(
+            expr,
+            ref_utc,
+            plan.timezone,
+            fallback_date=orig_dt.date_resolved,
+            fallback_time=fallback_hm,
+        )
         if not dt_res.start_at_utc or dt_res.time_ambiguous or dt_res.kal_ambiguous:
             raise ValidationDomainError(
                 dt_res.ambiguity_note or "Please provide a clear date and time (e.g., 'tomorrow 10 AM')."
@@ -309,8 +429,17 @@ def resolve_clarification(
                     params["remind_at_utc"] = (src_dt - timedelta(minutes=offset)).isoformat()
             params["time_ambiguous"] = False
         else:
-            expr = "tomorrow 10 am" if raw_clean == "tomorrow_10am" else ("tomorrow 5 pm" if raw_clean == "tomorrow_5pm" else raw_clean)
-            dt_res = resolve_datetime(expr, now_utc, plan.timezone)
+            ref_utc = _plan_reference_utc(plan, now_utc)
+            orig_dt = resolve_datetime(plan.source_transcript, ref_utc, plan.timezone)
+            fallback_hm = _extract_fixed_time_from_clarification(clr, options, orig_dt)
+            expr = _normalize_clarification_expr(raw_clean)
+            dt_res = resolve_datetime(
+                expr,
+                ref_utc,
+                plan.timezone,
+                fallback_date=orig_dt.date_resolved,
+                fallback_time=fallback_hm,
+            )
             if not dt_res.start_at_utc or dt_res.time_ambiguous or dt_res.kal_ambiguous:
                 raise ValidationDomainError(
                     dt_res.ambiguity_note or "Please provide an offset in minutes (e.g. 30) or a clear date and time."

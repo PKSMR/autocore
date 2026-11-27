@@ -520,6 +520,10 @@ def parse_command_deterministic(
         if dt_res.time_ambiguous and dt_res.hour is not None:
             cal_params["hour_hint"] = dt_res.hour
             cal_params["minute_hint"] = dt_res.minute or 0
+        if not conflict_note and dt_res.date_resolved is not None and dt_res.time_missing:
+            cal_params["date_hint"] = dt_res.date_resolved.isoformat()
+        if not conflict_note and dt_res.date_missing and not dt_res.time_missing and not dt_res.time_ambiguous and dt_res.hour is not None:
+            cal_params["time_hint"] = f"{dt_res.hour:02d}:{dt_res.minute or 0:02d}"
 
         actions.append(
             ProposedActionSpec(
@@ -606,6 +610,13 @@ def parse_command_deterministic(
             data_deps = [cal_ref]
         else:
             rem_params["remind_at_utc"] = dt_res.start_at_utc.isoformat() if dt_res.start_at_utc else None
+            if dt_res.time_ambiguous and dt_res.hour is not None:
+                rem_params["hour_hint"] = dt_res.hour
+                rem_params["minute_hint"] = dt_res.minute or 0
+            if dt_res.date_resolved is not None and dt_res.time_missing:
+                rem_params["date_hint"] = dt_res.date_resolved.isoformat()
+            if dt_res.date_missing and not dt_res.time_missing and not dt_res.time_ambiguous and dt_res.hour is not None:
+                rem_params["time_hint"] = f"{dt_res.hour:02d}:{dt_res.minute or 0:02d}"
 
         actions.append(
             ProposedActionSpec(
