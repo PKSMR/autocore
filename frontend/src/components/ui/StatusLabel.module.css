@@ -1,0 +1,47 @@
+.statusLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: var(--border-width) solid transparent;
+  font-size: var(--text-supporting);
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.success {
+  color: var(--status-success-ink);
+  background-color: var(--status-success-bg);
+  border-color: var(--status-success-border);
+}
+
+.warning {
+  color: var(--status-warning-ink);
+  background-color: var(--status-warning-bg);
+  border-color: var(--status-warning-border);
+}
+
+.error {
+  color: var(--status-error-ink);
+  background-color: var(--status-error-bg);
+  border-color: var(--status-error-border);
+}
+
+.neutral {
+  color: var(--status-neutral-ink);
+  background-color: var(--status-neutral-bg);
+  border-color: var(--status-neutral-border);
+}
+
+.accent {
+  color: var(--ink);
+  background-color: var(--chip);
+  border-color: var(--action-strong);
+}
+
+.icon {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}

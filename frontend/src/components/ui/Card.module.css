@@ -1,0 +1,21 @@
+.card {
+  background-color: var(--canvas);
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-card);
+  padding: var(--card-padding);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.strong {
+  border-color: var(--border-strong);
+}
+
+.quiet {
+  background-color: var(--surface);
+  border-color: var(--border);
+}
+
+.compact {
+  padding: var(--space-4);
+}

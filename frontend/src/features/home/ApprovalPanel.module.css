@@ -1,0 +1,44 @@
+.panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.summaryGrid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.sectionTitle {
+  margin: 0;
+  font-size: var(--text-card-title);
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.explanation {
+  margin: 0;
+  font-size: var(--text-supporting);
+  color: var(--ink-soft);
+}
+
+.runList {
+  margin: var(--space-2) 0 0;
+  padding-left: var(--space-5);
+  font-size: var(--text-supporting);
+  color: var(--ink);
+}
+
+.controlsRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.divider {
+  border: 0;
+  border-top: var(--border-width) solid var(--border);
+  margin: 0;
+}

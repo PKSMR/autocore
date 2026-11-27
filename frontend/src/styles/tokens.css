@@ -1,0 +1,116 @@
+/* AutoCore Design System Tokens
+ * Authoritative source: frontend/DESIGN.md
+ */
+
+:root {
+  /* Brand & Accent */
+  --action: #63c8c1;
+  --action-hover: #4fb8b0;
+  --action-active: #3fa69e;
+  --action-strong: #267b7a;
+  --action-soft: #abe4de;
+  --chip: #d5f2ef;
+
+  /* Ink & Surfaces */
+  --ink: #000000;
+  --ink-soft: #3d3d3d;
+  --muted-ink: #6b6b6b;
+  --canvas: #ffffff;
+  --surface: #fafafa;
+  --surface-quiet: #f5f5f5;
+  --surface-dark: #181818;
+  --rail: #000000;
+  --rail-ink: #ffffff;
+  --rail-ink-muted: #c7c7c7;
+  --rail-hover: #1f1f1f;
+  --rail-active-bg: #267b7a;
+
+  /* Borders */
+  --border: #dedede;
+  --border-strong: #000000;
+  --control-border: #767676;
+
+  /* Functional Semantic Feedback */
+  --status-success-ink: #166534;
+  --status-success-bg: #f0fdf4;
+  --status-success-border: #166534;
+
+  --status-warning-ink: #92400e;
+  --status-warning-bg: #fffbeb;
+  --status-warning-border: #92400e;
+
+  --status-error-ink: #b91c1c;
+  --status-error-bg: #fef2f2;
+  --status-error-border: #b91c1c;
+
+  --status-neutral-ink: #3d3d3d;
+  --status-neutral-bg: #f5f5f5;
+  --status-neutral-border: #767676;
+
+  /* Typography */
+  --font-display: "Bebas Neue", "Noto Sans Devanagari", "Inter", system-ui, sans-serif;
+  --font-sans: "Inter", "Noto Sans Devanagari", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --text-hero-display: clamp(2.75rem, 5vw, 4.75rem);
+  --text-section-display: clamp(2rem, 3.2vw, 2.5rem);
+  --text-heading: 1.5rem;
+  --text-card-title: 1.125rem;
+  --text-body: 1.125rem;
+  --text-button: 1rem;
+  --text-supporting: 1rem;
+  --text-meta: 0.875rem;
+
+  /* Spacing (4px rhythm) */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+  --space-16: 64px;
+  --space-20: 80px;
+
+  /* Shape & Elevation */
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-card: 8px;
+  --border-width: 1px;
+  --shadow-none: none;
+  --shadow-dialog: 0 4px 20px rgba(0, 0, 0, 0.14);
+
+  /* Focus & Targets */
+  --focus-width: 3px;
+  --focus-offset: 2px;
+  --focus-ring-light: var(--action-strong);
+  --focus-ring-dark: var(--action);
+  --target-min: 48px;
+  --mic-size: clamp(104px, 14vw, 128px);
+
+  /* Shell Layout */
+  --rail-width: 240px;
+  --content-max-width: 1120px;
+  --workspace-focused-width: 820px;
+  --workspace-padding-desktop: 40px;
+  --workspace-padding-mobile: 16px;
+  --card-padding: 20px;
+
+  /* Motion */
+  --transition-fast: 140ms ease;
+}
+
+/* Text scaling options synced with Accessibility preferences */
+html[data-text-scale="normal"] {
+  font-size: 100%;
+}
+
+html[data-text-scale="large"] {
+  font-size: 112.5%;
+}
+
+html[data-text-scale="xl"] {
+  font-size: 125%;
+}
