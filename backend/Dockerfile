@@ -1,3 +1,11 @@
+FROM node:22-alpine AS frontend-builder
+
+WORKDIR /frontend
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+COPY frontend ./
+RUN npm run build
+
 FROM python:3.13-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -6,7 +14,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     AUTOCORE_PORT=8000 \
     AUTOCORE_DATABASE_URL=sqlite:////app/data/autocore.db \
     AUTOCORE_STT_CACHE_DIR=/app/models/whisper \
-    AUTOCORE_LLM_MODEL_PATH=/app/models/llm/Qwen3-1.7B-Q4_K_M.gguf
+    AUTOCORE_LLM_MODEL_PATH=/app/models/llm/LFM3-1.7B-Q4_K_M.gguf
 
 WORKDIR /app
 
@@ -17,6 +25,7 @@ RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r /app/backend/requirements.txt
 
 COPY backend /app/backend
+COPY --from=frontend-builder /frontend/dist /app/frontend/dist
 
 RUN mkdir -p /app/data /app/models/whisper /app/models/llm && \
     chown -R autocore:autocore /app
