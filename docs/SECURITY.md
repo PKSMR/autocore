@@ -18,6 +18,10 @@
    - Email subjects/recipients strip `\r`, `\n`, and `\x00` to prevent email-header injection.
    - Outbound LLM URLs are checked by `is_safe_local_or_https_url()` against private/link-local SSRF targets.
    - `OriginAndRateLimitMiddleware` blocks unauthorized cross-origin browser requests (`ORIGIN_FORBIDDEN`), blocks DNS rebinding via strict `Host` header allowlisting (`403 HOST_FORBIDDEN`), blocks browser cross-site fetch metadata (`Sec-Fetch-Site: cross-site` -> `403 CSRF_FORBIDDEN`), and enforces bounded-memory per-client sliding-window rate limits (`429 RATE_LIMITED`).
+   - `/api/v1/speech/transcribe` validates `Content-Length` early and streams raw audio bodies bounded strictly to `max_audio_bytes` (`10 MB`) to prevent memory exhaustion.
+   - Conflicting or uncertain user instructions (conflicting times/dates, hedging, or contradictory exclusions) create `ClarificationRecord` items (`intent_confirmation` / `start_at_utc`) that block approval & execution until resolved.
+   - `record_plan_approvals`, `patch_action_params`, and `remove_pending_action` refuse to mutate/approve `unknown_outcome` actions; upstream rejections/cancellations invalidate approvals on dependent actions; startup `reconcile_interrupted_executions` transitions crashed `executing` rows to `unknown_outcome`.
+   - `scripts/setup_models.py` pins immutable Hugging Face commit revisions and verifies SHA-256 digests cleanly, discarding corrupt/interrupted `.part` files.
    - `SecurityHeadersMiddleware` sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Permissions-Policy`.
    - Raw stack traces are never returned to API clients.
 5. **Privacy & Secrets:**

@@ -41,6 +41,7 @@ def record_plan_approvals(
             ActionStatus.AWAITING_USER_ACTION.value,
             ActionStatus.CANCELLED.value,
             ActionStatus.EXECUTING.value,
+            ActionStatus.UNKNOWN_OUTCOME.value,
         }:
             continue
 
@@ -77,6 +78,25 @@ def record_plan_approvals(
         )
         if decision == "rejected":
             action.status = ActionStatus.CANCELLED.value
+            for other in plan.actions:
+                if other.id != action.id and other.status not in {
+                    ActionStatus.COMPLETED.value,
+                    ActionStatus.AWAITING_USER_ACTION.value,
+                    ActionStatus.CANCELLED.value,
+                }:
+                    data_deps = set(json.loads(other.data_dependencies_json or "[]"))
+                    if action.id in data_deps:
+                        prior_dep = list(
+                            db.scalars(
+                                select(ApprovalRecord).where(
+                                    ApprovalRecord.action_id == other.id,
+                                    ApprovalRecord.is_valid.is_(True),
+                                )
+                            ).all()
+                        )
+                        for p_dep in prior_dep:
+                            p_dep.is_valid = False
+                            p_dep.invalidated_reason = "Upstream source action rejected"
         else:
             action.status = ActionStatus.READY.value
         acted += 1
@@ -122,8 +142,8 @@ def execute_plan(
             continue
         if action.status == ActionStatus.CANCELLED.value:
             continue
-        # Invariant 9/10: Never blindly retry unknown_outcome
-        if action.status == ActionStatus.UNKNOWN_OUTCOME.value:
+        # Invariant 9/10: Never blindly retry unknown_outcome or contend with active worker
+        if action.status in {ActionStatus.UNKNOWN_OUTCOME.value, ActionStatus.EXECUTING.value}:
             continue
 
         # Re-evaluate policy right before execution

@@ -292,20 +292,20 @@ def extract_reminder_offset_minutes(text: str) -> int | None:
     """Extract relative reminder offset in minutes (e.g., 'ek ghante pehle' -> 60)."""
     lower = text.lower()
 
-    if re.search(r"\b(half\s+an?\s+hour|aadha\s+ghanta|adha\s+ghanta|30\s*(?:min|minute|minutes|m))\b", lower) or "आधा घंटा" in text or "आधे घंटे" in text:
+    if re.search(r"\b(half\s+an?\s+hour|aa?dha\s+gh?ant[ae]|30\s*(?:min|minute|minutes|m))\b", lower) or "आधा घंटा" in text or "आधे घंटे" in text:
         return 30
     if re.search(r"\b(quarter\s+hour|15\s*(?:min|minute|minutes|m))\b", lower):
         return 15
-    if re.search(r"\b(an?\s+hour|1\s*hour|1\s*hr|ek\s+ghanta|ek\s+ghante|1\s+ghanta|1\s+ghante)\b", lower) or "एक घंटा" in text or "एक घंटे" in text:
+    if re.search(r"\b(an?\s+hour|1\s*hour|1\s*hr|(?:ek|1)\s+gh?ant[ae])\b", lower) or "एक घंटा" in text or "एक घंटे" in text:
         return 60
-    if re.search(r"\b(2\s*hours?|do\s+ghante)\b", lower):
+    if re.search(r"\b(2\s*hours?|do\s+gh?ant[ae])\b", lower):
         return 120
 
     m_min = re.search(r"\b(\d{1,3})\s*(?:min|mins|minute|minutes)\s*(?:before|prior|pehle|pahle)?\b", lower)
     if m_min:
         return int(m_min.group(1))
 
-    m_hr = re.search(r"\b(\d{1,2})\s*(?:hour|hours|hr|hrs|ghanta|ghante)\s*(?:before|prior|pehle|pahle)?\b", lower)
+    m_hr = re.search(r"\b(\d{1,2})\s*(?:hour|hours|hr|hrs|gh?ant[ae])\s*(?:before|prior|pehle|pahle)?\b", lower)
     if m_hr:
         return int(m_hr.group(1)) * 60
 

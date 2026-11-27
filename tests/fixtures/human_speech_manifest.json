@@ -1,0 +1,45 @@
+{
+  "_comment": "Record genuine human WAV/WebM/MP3/M4A files from Pankaj, Daksh, and Aryan into tests/fixtures/human_audio/ (gitignored if large or keep <1MB test clips local) and run: python scripts/eval_human_speech.py --audio-manifest tests/fixtures/human_speech_manifest.json",
+  "clips": [
+    {
+      "id": "hum_hi_implicit_01",
+      "speaker": "Pankaj",
+      "language": "hi",
+      "condition": "quiet_room",
+      "file": "human_audio/pankaj_hi_implicit.wav",
+      "reference_text": "कल सुबह नौ बजे डॉक्टर के पास जाना है, अमन को व्हाट्सएप पर बता दो",
+      "expected_kind": "new_plan",
+      "expected_actions": ["calendar_create_event", "whatsapp_prepare"]
+    },
+    {
+      "id": "hum_hinglish_compound_02",
+      "speaker": "Daksh",
+      "language": "hinglish",
+      "condition": "normal_office_fan_noise",
+      "file": "human_audio/daksh_hinglish_compound.wav",
+      "reference_text": "Kal subah 10 baje doctor ki appointment calendar mein add kar do, Aman ko WhatsApp par bata do aur ek ghante pehle reminder laga dena",
+      "expected_kind": "new_plan",
+      "expected_actions": ["calendar_create_event", "reminder_create", "whatsapp_prepare"]
+    },
+    {
+      "id": "hum_hinglish_negation_03",
+      "speaker": "Aryan",
+      "language": "hinglish",
+      "condition": "indian_english_accent_fast",
+      "file": "human_audio/aryan_negation.wav",
+      "reference_text": "Kal 10 AM meeting add karo, email mat bhejna, sirf reminder 15 min pehle lagana",
+      "expected_kind": "new_plan",
+      "expected_actions": ["calendar_create_event", "reminder_create"]
+    },
+    {
+      "id": "hum_en_casual_04",
+      "speaker": "Daksh",
+      "language": "en",
+      "condition": "background_music_low",
+      "file": "human_audio/daksh_casual_refusal.wav",
+      "reference_text": "Tell me a Hindi joke",
+      "expected_kind": "unsupported",
+      "expected_actions": []
+    }
+  ]
+}

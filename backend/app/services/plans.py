@@ -195,6 +195,10 @@ def resolve_clarification(
             if a.status not in {ActionStatus.COMPLETED.value, ActionStatus.AWAITING_USER_ACTION.value, ActionStatus.CANCELLED.value}:
                 a.plan_version = plan.current_version
                 a.idempotency_key = f"{plan.id}:{a.id}:v{plan.current_version}"
+                if action is not None:
+                    data_deps = set(json.loads(a.data_dependencies_json or "[]"))
+                    if action.id in data_deps:
+                        invalidate_action_approvals(db, a.id, "Upstream action cancelled during clarification")
         db.add(
             PlanRevision(
                 plan_id=plan.id,
@@ -314,6 +318,44 @@ def resolve_clarification(
             params["remind_at_utc"] = dt_res.start_at_utc.isoformat()
             params["time_ambiguous"] = False
 
+    elif clr.field_name == "intent_confirmation":
+        choice = raw_answer.strip().lower()
+        if choice in {"cancel", "no", "abort", "skip"}:
+            plan.current_version += 1
+            clr.status = "resolved"
+            clr.resolved_value_json = json.dumps(raw_answer)
+            clr.resolved_at = now_utc
+            action.status = ActionStatus.CANCELLED.value
+            action.plan_version = plan.current_version
+            invalidate_action_approvals(db, action.id, "User declined uncertain action")
+            for a in plan.actions:
+                if a.id != action.id and a.status not in {
+                    ActionStatus.COMPLETED.value,
+                    ActionStatus.AWAITING_USER_ACTION.value,
+                    ActionStatus.CANCELLED.value,
+                }:
+                    a.plan_version = plan.current_version
+                    a.idempotency_key = f"{plan.id}:{a.id}:v{plan.current_version}"
+                    if action.id in set(json.loads(a.data_dependencies_json or "[]")):
+                        invalidate_action_approvals(db, a.id, "Upstream uncertain action declined")
+            db.add(
+                PlanRevision(
+                    plan_id=plan.id,
+                    version=plan.current_version,
+                    source_text=f"Clarification declined ({clr.field_name})",
+                    interpretation_mode="clarification",
+                    change_summary=f"Cancelled uncertain action '{action.human_title}'",
+                )
+            )
+            db.flush()
+            recompute_plan_states(db, plan)
+            db.flush()
+            return plan
+        if choice not in {"proceed", "yes", "confirm", "ok"}:
+            raise ValidationDomainError("Please choose whether to proceed or cancel this action.")
+        if action.action_type == ActionType.CALENDAR_CREATE_EVENT.value:
+            params["ambiguity_note"] = None
+
     validated = validate_action_params(action.action_type, params)
     dumped = validated.model_dump(mode="json")
     dumped.pop("action_type", None)
@@ -361,8 +403,13 @@ def remove_pending_action(db: Session, plan: Plan, action_id: str, expected_plan
     action = next((a for a in plan.actions if a.id == action_id), None)
     if action is None:
         raise NotFoundError("Action", action_id)
-    if action.status in {ActionStatus.COMPLETED.value, ActionStatus.AWAITING_USER_ACTION.value, ActionStatus.EXECUTING.value}:
-        raise ValidationDomainError("Already executed actions cannot be removed.")
+    if action.status in {
+        ActionStatus.COMPLETED.value,
+        ActionStatus.AWAITING_USER_ACTION.value,
+        ActionStatus.EXECUTING.value,
+        ActionStatus.UNKNOWN_OUTCOME.value,
+    }:
+        raise ValidationDomainError("Already executed or uncertain actions cannot be removed.")
 
     plan.current_version += 1
     action.status = ActionStatus.CANCELLED.value

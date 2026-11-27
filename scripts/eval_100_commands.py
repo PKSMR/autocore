@@ -23,9 +23,9 @@ import httpx
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 
 from app.core.config import Settings
-from app.intelligence.fallback_parser import parse_command_deterministic
 from app.intelligence.llm_adapter import (
-    _LLM_JSON_SCHEMA,
+    _FULL_JSON_SCHEMA,
+    _NEW_PLAN_JSON_SCHEMA,
     _SYSTEM_PROMPT,
     _THINK_RE,
     IntelligenceService,
@@ -159,18 +159,20 @@ def _get_rss_mb(pid: int) -> float:
     return int(out) / (1024 * 1024)
 
 
-def _raw_llm_call(base_url: str, model_name: str, payload: dict) -> tuple[IntelligenceOutput | None, float, int]:
+def _raw_llm_call(client: httpx.Client, base_url: str, model_name: str, payload: dict) -> tuple[IntelligenceOutput | None, float, int]:
     t0 = time.perf_counter()
+    schema = _FULL_JSON_SCHEMA if payload.get("active_plan") else _NEW_PLAN_JSON_SCHEMA
     body = {
         "model": model_name,
         "temperature": 0.1,
         "top_k": 50,
         "repeat_penalty": 1.1,
         "max_tokens": 512,
+        "cache_prompt": True,
         "chat_template_kwargs": {"enable_thinking": False},
         "response_format": {
             "type": "json_schema",
-            "json_schema": {"name": "IntelligenceOutput", "schema": _LLM_JSON_SCHEMA},
+            "json_schema": {"name": "IntelligenceOutput", "schema": schema},
         },
         "messages": [
             {"role": "system", "content": _SYSTEM_PROMPT},
@@ -178,7 +180,7 @@ def _raw_llm_call(base_url: str, model_name: str, payload: dict) -> tuple[Intell
         ],
     }
     try:
-        r = httpx.post(f"{base_url}/v1/chat/completions", json=body, timeout=30.0)
+        r = client.post(f"{base_url}/v1/chat/completions", json=body, timeout=30.0)
         dt = time.perf_counter() - t0
         if r.status_code != 200:
             return None, dt, 0
@@ -191,6 +193,9 @@ def _raw_llm_call(base_url: str, model_name: str, payload: dict) -> tuple[Intell
             cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.DOTALL).strip()
         parsed = json.loads(cleaned)
         parsed["interpretation_mode"] = "local_llm"
+        if parsed.get("kind") == "unsupported":
+            parsed["actions"] = []
+            parsed["corrections"] = []
         out = IntelligenceOutput.model_validate(parsed)
         out = _enrich_dates_deterministically(out, payload)
         return out, dt, comp_tokens
@@ -211,8 +216,12 @@ def main() -> int:
         "--model", str(model_path),
         "--host", "127.0.0.1",
         "--port", "8090",
-        "--ctx-size", "2048",
+        "--ctx-size", "1024",
+        "--parallel", "1",
         "--threads", "6",
+        "--threads-batch", "8",
+        "--flash-attn", "on",
+        "--cache-reuse", "64",
         "--reasoning-budget", "0",
     ]
     t0 = time.perf_counter()
@@ -233,15 +242,29 @@ def main() -> int:
         if not ready:
             return 1
 
-        svc = IntelligenceService(
+        svc_guarded = IntelligenceService(
             Settings(
                 llm_provider="llama_server",
                 llm_base_url="http://127.0.0.1:8090",
                 llm_model_name="LFM3-1.7B-Q4_K_M.gguf",
                 llm_timeout_seconds=30.0,
                 llm_max_tokens=512,
+                llm_context_size=1024,
+                enable_deterministic_fast_path=False,
             )
         )
+        svc_fast = IntelligenceService(
+            Settings(
+                llm_provider="llama_server",
+                llm_base_url="http://127.0.0.1:8090",
+                llm_model_name="LFM3-1.7B-Q4_K_M.gguf",
+                llm_timeout_seconds=30.0,
+                llm_max_tokens=512,
+                llm_context_size=1024,
+                enable_deterministic_fast_path=True,
+            )
+        )
+        http_client = httpx.Client(timeout=30.0, limits=httpx.Limits(max_keepalive_connections=4, max_connections=8))
         ref_now = datetime(2026, 11, 27, 10, 0, tzinfo=timezone.utc)
         contacts = ["Aman Verma", "Rahul Sharma", "Dr. Meera Nair"]
         active_ctx = {
@@ -257,10 +280,11 @@ def main() -> int:
         }
 
         metrics: dict[str, dict[str, float]] = {
-            "dev": {"total": 0, "raw_valid": 0, "raw_exact": 0, "raw_refusal_err": 0, "raw_false_accept": 0, "hyb_exact": 0, "fallback_used": 0, "param_ok": 0, "complete_ok": 0},
-            "held_out": {"total": 0, "raw_valid": 0, "raw_exact": 0, "raw_refusal_err": 0, "raw_false_accept": 0, "hyb_exact": 0, "fallback_used": 0, "param_ok": 0, "complete_ok": 0},
+            "dev": {"total": 0, "raw_valid": 0, "raw_exact": 0, "raw_refusal_err": 0, "raw_false_accept": 0, "hyb_exact": 0, "hyb_unintended": 0, "hyb_missing": 0, "fast_exact": 0, "fallback_used": 0, "fast_used": 0, "param_ok": 0, "complete_ok": 0},
+            "held_out": {"total": 0, "raw_valid": 0, "raw_exact": 0, "raw_refusal_err": 0, "raw_false_accept": 0, "hyb_exact": 0, "hyb_unintended": 0, "hyb_missing": 0, "fast_exact": 0, "fallback_used": 0, "fast_used": 0, "param_ok": 0, "complete_ok": 0},
         }
-        latencies: list[float] = []
+        raw_latencies: list[float] = []
+        e2e_latencies: list[float] = []
         total_tokens = 0
         total_gen_s = 0.0
         peak_rss = idle_rss
@@ -277,8 +301,8 @@ def main() -> int:
                 "active_plan": ctx,
             }
 
-            raw_out, raw_dt, comp_tokens = _raw_llm_call("http://127.0.0.1:8090", "LFM3-1.7B-Q4_K_M.gguf", payload)
-            latencies.append(raw_dt)
+            raw_out, raw_dt, comp_tokens = _raw_llm_call(http_client, "http://127.0.0.1:8090", "LFM3-1.7B-Q4_K_M.gguf", payload)
+            raw_latencies.append(raw_dt)
             if comp_tokens > 0 and raw_dt > 0:
                 total_tokens += comp_tokens
                 total_gen_s += raw_dt
@@ -293,19 +317,41 @@ def main() -> int:
                 if exp_kind == "unsupported" and raw_out.kind != "unsupported":
                     m["raw_false_accept"] += 1
 
-            # Reuse this case's just-computed live LLM output inside IntelligenceService
-            # so every prompt hits llama-server once (avoiding 2x duplicate HTTP calls).
-            svc.provider.get_status = lambda: type("S", (), {"state": "ready"})()  # type: ignore[method-assign]
-            svc.provider.infer_structured = lambda _p, _o=raw_out: _o  # type: ignore[method-assign]
-            hyb_out = svc.interpret(text, ref_now, "Asia/Kolkata", contacts, ctx)
+            # 1) Measure post-LLM guarded hybrid (NO fast-path shortcutting)
+            svc_guarded.provider.get_status = lambda: type("S", (), {"state": "ready"})()  # type: ignore[method-assign]
+            svc_guarded.provider.infer_structured = lambda _p, _o=raw_out: _o  # type: ignore[method-assign]
+            hyb_out = svc_guarded.interpret(text, ref_now, "Asia/Kolkata", contacts, ctx)
             if hyb_out.interpretation_mode == "deterministic_fallback":
                 m["fallback_used"] += 1
             hyb_sub = [c.operation for c in hyb_out.corrections] if hyb_out.kind == "correction" else [a.action_type for a in hyb_out.actions]
             hyb_ok = (hyb_out.kind == exp_kind) and (sorted(hyb_sub) == sorted(exp_sub))
+            if set(hyb_sub) - set(exp_sub):
+                m["hyb_unintended"] += 1
+            if set(exp_sub) - set(hyb_sub):
+                m["hyb_missing"] += 1
+
+            # 2) Measure full fast-path end-to-end latency + accuracy (fast_path bypasses LLM when high confidence)
+            t_e2e_0 = time.perf_counter()
+            svc_fast.provider.get_status = lambda: type("S", (), {"state": "ready"})()  # type: ignore[method-assign]
+            used_llm_for_fast = False
+            def _fast_infer(_p, _o=raw_out):
+                nonlocal used_llm_for_fast
+                used_llm_for_fast = True
+                return _o
+            svc_fast.provider.infer_structured = _fast_infer  # type: ignore[method-assign]
+            fast_out = svc_fast.interpret(text, ref_now, "Asia/Kolkata", contacts, ctx)
+            dt_e2e = time.perf_counter() - t_e2e_0
+            if used_llm_for_fast:
+                dt_e2e += raw_dt
+            else:
+                m["fast_used"] += 1
+            e2e_latencies.append(dt_e2e)
+            fast_sub = [c.operation for c in fast_out.corrections] if fast_out.kind == "correction" else [a.action_type for a in fast_out.actions]
+            if fast_out.kind == exp_kind and sorted(fast_sub) == sorted(exp_sub):
+                m["fast_exact"] += 1
             if hyb_ok:
                 m["hyb_exact"] += 1
                 m["complete_ok"] += 1
-                # Parameter check for calendar/reminder/drafts
                 param_good = True
                 for a in hyb_out.actions:
                     if a.action_type == "calendar_create_event" and not a.params.get("title"):
@@ -322,9 +368,17 @@ def main() -> int:
                 peak_rss = max(peak_rss, _get_rss_mb(proc.pid))
                 print(f"Progress: {done_cnt}/{len(CASES)} cases complete (peak_rss={peak_rss:.1f} MB)", flush=True)
 
+        http_client.close()
         peak_rss = max(peak_rss, _get_rss_mb(proc.pid))
         tps = total_tokens / total_gen_s if total_gen_s > 0 else 0.0
-        print("\n=== LFM3-1.7B 110-COMMAND EVALUATION SUMMARY ===")
+        raw_sorted = sorted(raw_latencies)
+        e2e_sorted = sorted(e2e_latencies)
+        p50_raw = raw_sorted[len(raw_sorted) // 2]
+        p95_raw = raw_sorted[int(len(raw_sorted) * 0.95)]
+        p50_e2e = e2e_sorted[len(e2e_sorted) // 2]
+        p95_e2e = e2e_sorted[int(len(e2e_sorted) * 0.95)]
+
+        print("\n=== LFM3-1.7B 110-COMMAND SENTINEL EVALUATION SUMMARY ===")
         for split in ("dev", "held_out"):
             m = metrics[split]
             n = int(m["total"])
@@ -332,22 +386,30 @@ def main() -> int:
                 f"[{split:8s}] n={n} | raw_valid={int(m['raw_valid'])}/{n} ({m['raw_valid']*100/n:.1f}%) "
                 f"| raw_semantic={int(m['raw_exact'])}/{n} ({m['raw_exact']*100/n:.1f}%) "
                 f"| raw_false_refusal={int(m['raw_refusal_err'])} | raw_false_accept={int(m['raw_false_accept'])} "
-                f"| fallback_used={int(m['fallback_used'])}/{n} "
-                f"| hybrid_accuracy={int(m['hyb_exact'])}/{n} ({m['hyb_exact']*100/n:.1f}%) "
+                f"| fallback_used={int(m['fallback_used'])}/{n} | fast_path_used={int(m['fast_used'])}/{n} "
+                f"| guarded_hyb={int(m['hyb_exact'])}/{n} ({m['hyb_exact']*100/n:.1f}%) "
+                f"| fast_hyb={int(m['fast_exact'])}/{n} ({m['fast_exact']*100/n:.1f}%) "
+                f"| unintended={int(m['hyb_unintended'])} | missing={int(m['hyb_missing'])} "
                 f"| param_accuracy={int(m['param_ok'])}/{n} ({m['param_ok']*100/n:.1f}%)"
             )
         all_n = len(CASES)
         all_hyb = int(metrics["dev"]["hyb_exact"] + metrics["held_out"]["hyb_exact"])
+        all_fast = int(metrics["dev"]["fast_exact"] + metrics["held_out"]["fast_exact"])
         all_raw_sem = int(metrics["dev"]["raw_exact"] + metrics["held_out"]["raw_exact"])
         all_raw_val = int(metrics["dev"]["raw_valid"] + metrics["held_out"]["raw_valid"])
         print(
             f"[OVERALL ] n={all_n} | raw_valid={all_raw_val}/{all_n} ({all_raw_val*100/all_n:.1f}%) "
             f"| raw_semantic={all_raw_sem}/{all_n} ({all_raw_sem*100/all_n:.1f}%) "
-            f"| hybrid_accuracy={all_hyb}/{all_n} ({all_hyb*100/all_n:.1f}%)"
+            f"| guarded_hybrid={all_hyb}/{all_n} ({all_hyb*100/all_n:.1f}%) "
+            f"| fast_hybrid={all_fast}/{all_n} ({all_fast*100/all_n:.1f}%)"
         )
         print(
-            f"PERF: cold={cold_s:.2f}s | warm_mean={sum(latencies[1:])/len(latencies[1:]):.2f}s "
-            f"| warm_max={max(latencies[1:]):.2f}s | tok_per_sec={tps:.1f} | peak_rss={peak_rss:.1f} MB"
+            f"RAW LLM PERF : cold={cold_s:.2f}s | mean={sum(raw_latencies)/len(raw_latencies):.2f}s "
+            f"| p50={p50_raw:.2f}s | p95={p95_raw:.2f}s | max={max(raw_latencies):.2f}s | tok/s={tps:.1f} | peak_rss={peak_rss:.1f} MB"
+        )
+        print(
+            f"FAST E2E PERF: mean={sum(e2e_latencies)/len(e2e_latencies):.3f}s "
+            f"| p50={p50_e2e:.4f}s | p95={p95_e2e:.2f}s | max={max(e2e_latencies):.2f}s"
         )
         return 0 if all_hyb * 100 / all_n >= 90.0 else 1
     finally:
