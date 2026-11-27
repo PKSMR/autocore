@@ -131,7 +131,7 @@ def _create_clarification_if_needed(
                 field_name = "meridiem"
             else:
                 question = note or f"What date and time should '{params.get('title', 'this event')}' be scheduled for?"
-                options = [
+                options = params.get("conflict_options") or [
                     {"value": "tomorrow_10am", "label": "Tomorrow at 10:00 AM"},
                     {"value": "tomorrow_5pm", "label": "Tomorrow at 5:00 PM"},
                 ]
@@ -268,6 +268,21 @@ def _create_clarification_if_needed(
                     )
                 )
 
+    uncertainty_prompt = params.get("uncertainty_prompt")
+    if isinstance(uncertainty_prompt, dict) and uncertainty_prompt.get("question"):
+        db.add(
+            ClarificationRecord(
+                plan_id=plan.id,
+                plan_version=plan.current_version,
+                action_id=action.id,
+                field_name=str(uncertainty_prompt.get("field_name") or "intent_confirmation"),
+                question=str(uncertainty_prompt["question"])[:500],
+                options_json=json.dumps(uncertainty_prompt.get("options") or []),
+                allowed_format=str(uncertainty_prompt.get("allowed_format") or "choice_or_text"),
+                status="pending",
+            )
+        )
+
 
 def _resolve_contact_fields_for_spec(db: Session, action_type: str, params: dict[str, Any]) -> dict[str, Any]:
     if action_type not in {ActionType.WHATSAPP_PREPARE.value, ActionType.EMAIL_DRAFT.value}:
@@ -361,6 +376,8 @@ def create_plan_from_intelligence(
         # Strip non-schema temporary hints before Pydantic validation
         hour_hint = params.pop("hour_hint", None)
         minute_hint = params.pop("minute_hint", None)
+        conflict_options = params.pop("conflict_options", None)
+        uncertainty_prompt = params.pop("uncertainty_prompt", None)
 
         # Resolve data dependencies from upstream actions (e.g., reminder offset or message time)
         if spec.action_type == ActionType.REMINDER_CREATE.value:
@@ -431,6 +448,10 @@ def create_plan_from_intelligence(
         if hour_hint is not None:
             clar_params["hour_hint"] = hour_hint
             clar_params["minute_hint"] = minute_hint or 0
+        if conflict_options is not None:
+            clar_params["conflict_options"] = conflict_options
+        if uncertainty_prompt is not None:
+            clar_params["uncertainty_prompt"] = uncertainty_prompt
         _create_clarification_if_needed(db, plan, action, clar_params)
 
     session.active_plan_id = plan.id
@@ -836,6 +857,7 @@ def patch_action_params(
         ActionStatus.AWAITING_USER_ACTION.value,
         ActionStatus.CANCELLED.value,
         ActionStatus.EXECUTING.value,
+        ActionStatus.UNKNOWN_OUTCOME.value,
     }:
         raise ValidationDomainError("Cannot edit an action that has already executed or been cancelled.")
 

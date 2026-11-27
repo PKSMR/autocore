@@ -1,0 +1,39 @@
+{
+  "_comment": "Starter template for Aryan's independent unseen QA evaluation set. Add new real-world phrasing NOT copied from scripts/eval_100_commands.py or prompt rules, and run: python scripts/eval_human_speech.py --eval-json tests/fixtures/unseen_eval_template.json",
+  "timezone": "Asia/Kolkata",
+  "known_contacts": ["Aman Verma", "Rahul Sharma", "Dr. Meera Nair"],
+  "cases": [
+    {
+      "id": "qa_sample_01",
+      "author": "Aryan",
+      "text": "Kal dopahar 2 baje eye checkup schedule karo aur Rahul ko WhatsApp message bana do",
+      "is_correction": false,
+      "expected_kind": "new_plan",
+      "expected_actions": ["calendar_create_event", "whatsapp_prepare"]
+    },
+    {
+      "id": "qa_sample_02",
+      "author": "Aryan",
+      "text": "2 nahi 3 baje kar dena",
+      "is_correction": true,
+      "expected_kind": "correction",
+      "expected_actions": ["update_time"]
+    },
+    {
+      "id": "qa_sample_03",
+      "author": "Aryan",
+      "text": "Aman ko WhatsApp par bata do ki aaj sham 6 baje meeting hai",
+      "is_correction": false,
+      "expected_kind": "new_plan",
+      "expected_actions": ["whatsapp_prepare"]
+    },
+    {
+      "id": "qa_sample_04",
+      "author": "Aryan",
+      "text": "Tell me today's cricket score",
+      "is_correction": false,
+      "expected_kind": "unsupported",
+      "expected_actions": []
+    }
+  ]
+}

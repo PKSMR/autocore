@@ -125,6 +125,13 @@ async def transcribe_audio(
     effective_lang = language_hint
 
     if "multipart/form-data" in content_type:
+        cl_raw = request.headers.get("content-length")
+        if cl_raw and cl_raw.isdigit() and int(cl_raw) > settings.max_audio_bytes + 65536:
+            return TranscriptionResponse(
+                status="transcription_failed",
+                text="",
+                message=f"Uploaded audio exceeds {settings.max_audio_bytes // (1024 * 1024)} MB limit.",
+            )
         try:
             form = await request.form()
             file_obj = form.get("file")
@@ -139,8 +146,19 @@ async def transcribe_audio(
                 message="Multipart upload parser (python-multipart) is not installed; send raw audio bytes or install python-multipart.",
             )
     else:
-        raw_body = await request.body()
-        audio_bytes = raw_body[: settings.max_audio_bytes + 1]
+        cl_raw = request.headers.get("content-length")
+        if cl_raw and cl_raw.isdigit() and int(cl_raw) > settings.max_audio_bytes:
+            return TranscriptionResponse(
+                status="transcription_failed",
+                text="",
+                message=f"Uploaded audio exceeds {settings.max_audio_bytes // (1024 * 1024)} MB limit.",
+            )
+        buf = bytearray()
+        async for chunk in request.stream():
+            buf.extend(chunk)
+            if len(buf) > settings.max_audio_bytes:
+                break
+        audio_bytes = bytes(buf[: settings.max_audio_bytes + 1])
 
     if len(audio_bytes) > settings.max_audio_bytes:
         return TranscriptionResponse(

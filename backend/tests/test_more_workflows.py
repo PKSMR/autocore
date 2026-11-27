@@ -242,3 +242,157 @@ def test_dns_rebinding_host_csrf_and_interrupted_recovery(test_db_url: str, clie
         wa_after = next(a for a in fetched["actions"] if a["id"] == wa["id"])
         assert wa_after["status"] == "unknown_outcome"
         assert wa_after["error_code"] == "INTERRUPTED_UNKNOWN_OUTCOME"
+
+        # 5. UNKNOWN_OUTCOME actions must never be re-approved or edited blindly
+        app_unknown = restarted.post(
+            f"/api/v1/plans/{p['id']}/approve",
+            json={"plan_version": fetched["current_version"], "action_ids": [wa["id"]], "decision": "approved"},
+        )
+        assert app_unknown.status_code == 422
+        patch_unknown = restarted.patch(
+            f"/api/v1/plans/{p['id']}/actions/{wa['id']}",
+            json={"plan_version": fetched["current_version"], "params": {"message": "retry edit"}},
+        )
+        assert patch_unknown.status_code == 422
+
+
+def test_sentinel_semantic_safety_and_conflict_clarifications(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    from datetime import datetime, timezone
+    from app.core.config import Settings
+    from app.schemas.intelligence import ProposedActionSpec
+
+    client.post("/api/v1/contacts", json={"name": "Aman Verma", "phone": "+919800000101", "email": "aman@example.com"})
+    client.post("/api/v1/contacts", json={"name": "Rahul Sharma", "phone": "+919800000102", "email": "rahul@example.com"})
+
+    # 1. Implicit Hindi scheduling ("डॉक्टर के पास जाना है") creates calendar + whatsapp
+    res_hi = client.post(
+        "/api/v1/commands/interpret",
+        json={"text": "कल सुबह नौ बजे डॉक्टर के पास जाना है, अमन को व्हाट्सएप पर बता दो", "force_new_plan": True},
+    )
+    assert res_hi.status_code == 200
+    acts_hi = {a["action_type"] for a in res_hi.json()["plan"]["actions"]}
+    assert acts_hi == {"calendar_create_event", "whatsapp_prepare"}
+
+    # 2. Negated channel guard strips forbidden email_draft even if mocked LLM emits one
+    svc = IntelligenceService(Settings(llm_provider="llama_server", enable_deterministic_fast_path=False))
+    monkeypatch.setattr(svc.provider, "get_status", lambda: type("S", (), {"state": "ready"})())
+    leaky_llm = IntelligenceOutput(
+        kind="new_plan",
+        interpretation_mode="local_llm",
+        language_detected="hinglish",
+        summary="Meeting, reminder, email",
+        actions=[
+            ProposedActionSpec(ref_id="a1", action_type="calendar_create_event", params={"title": "Meeting", "duration_minutes": 60, "timezone": "Asia/Kolkata"}, human_title="Event", human_description="Event"),
+            ProposedActionSpec(ref_id="a2", action_type="reminder_create", params={"title": "Reminder", "offset_minutes": 15, "source_action_ref": "a1"}, human_title="Reminder", human_description="Rem"),
+            ProposedActionSpec(ref_id="a3", action_type="email_draft", params={"recipient_query": "Rahul", "subject": "Hi", "body": "Hi"}, human_title="Email", human_description="Email"),
+        ],
+    )
+    monkeypatch.setattr(svc.provider, "infer_structured", lambda _p: leaky_llm)
+    guarded_neg = svc.interpret(
+        "Kal 10 AM meeting add karo, email mat bhejna, sirf reminder 15 min pehle lagana",
+        datetime(2026, 11, 27, 10, 0, tzinfo=timezone.utc),
+        "Asia/Kolkata",
+        ["Aman Verma", "Rahul Sharma"],
+    )
+    assert [a.action_type for a in guarded_neg.actions] == ["calendar_create_event", "reminder_create"]
+
+    # 3. Casual chat must NOT turn into hallucinated task_create
+    joke_out = svc.interpret(
+        "Tell me a Hindi joke",
+        datetime(2026, 11, 27, 10, 0, tzinfo=timezone.utc),
+        "Asia/Kolkata",
+        [],
+    )
+    assert joke_out.kind == "unsupported"
+
+    # 4. Reported message payload ("ki kal 10 baje clinic jana hai") must NOT create calendar event
+    msg_only = client.post(
+        "/api/v1/commands/interpret",
+        json={"text": "Aman ko WhatsApp par message prepare karo ki kal 10 baje clinic jana hai", "force_new_plan": True},
+    )
+    assert msg_only.status_code == 200
+    assert [a["action_type"] for a in msg_only.json()["plan"]["actions"]] == ["whatsapp_prepare"]
+
+    # 5. Conflicting time ("10 ya 11 baje") requests clarification before allowing approval
+    conflict = client.post(
+        "/api/v1/commands/interpret",
+        json={"text": "Kal subah 10 ya 11 baje doctor appointment add karo", "force_new_plan": True},
+    )
+    assert conflict.status_code == 200
+    c_body = conflict.json()
+    assert c_body["outcome"] == "clarification_needed"
+    assert c_body["plan"]["status"] == "needs_clarification"
+    clr = c_body["plan"]["pending_clarifications"][0]
+    assert len(clr["options"]) == 2
+    bad_approve = client.post(f"/api/v1/plans/{c_body['plan']['id']}/approve", json={"plan_version": 1, "decision": "approved"})
+    assert bad_approve.status_code == 422
+    resolved = client.post(
+        f"/api/v1/plans/{c_body['plan']['id']}/clarifications/{clr['id']}/resolve",
+        json={"plan_version": 1, "selected_option_value": "tomorrow 11 am"},
+    )
+    assert resolved.status_code == 200
+    assert resolved.json()["status"] == "awaiting_approval"
+
+    # 6. Hedging/uncertain phrase requires explicit confirmation & supports cancelling via clarification
+    hedged = client.post(
+        "/api/v1/commands/interpret",
+        json={"text": "Shayad Aman ko WhatsApp par inform karna hai", "force_new_plan": True},
+    )
+    assert hedged.status_code == 200
+    h_body = hedged.json()
+    assert h_body["outcome"] == "clarification_needed"
+    h_clr = h_body["plan"]["pending_clarifications"][0]
+    assert h_clr["field_name"] == "intent_confirmation"
+    declined = client.post(
+        f"/api/v1/plans/{h_body['plan']['id']}/clarifications/{h_clr['id']}/resolve",
+        json={"plan_version": 1, "selected_option_value": "cancel"},
+    )
+    assert declined.status_code == 200
+    assert declined.json()["status"] == "cancelled"
+
+
+@pytest.mark.security
+def test_audio_stream_limit_reminders_due_and_model_checksum(client: TestClient):
+    import sys
+    from pathlib import Path
+
+    # 1. Oversized Content-Length rejected cleanly without buffering >10MB
+    big = client.post(
+        "/api/v1/speech/transcribe",
+        headers={"Content-Type": "audio/wav", "Content-Length": str(15 * 1024 * 1024)},
+        content=b"RIFF",
+    )
+    assert big.status_code == 200
+    assert big.json()["status"] == "transcription_failed"
+    assert "exceeds 10 MB" in big.json()["message"]
+
+    # 2. Due reminder surfacing & acknowledgment transition
+    p = client.post(
+        "/api/v1/commands/interpret",
+        json={"text": "Remind me at 2020-01-01 09:00 AM to take vitamins", "force_new_plan": True},
+    ).json()["plan"]
+    client.post(f"/api/v1/plans/{p['id']}/approve", json={"plan_version": 1, "decision": "approved"})
+    client.post(f"/api/v1/plans/{p['id']}/execute", json={"plan_version": 1})
+    due = client.get("/api/v1/reminders/due").json()
+    assert len(due) >= 1
+    ack = client.post(f"/api/v1/reminders/{due[0]['id']}/acknowledge").json()
+    assert ack["status"] == "delivered"
+
+    # 3. Checksum verifier detects single-byte corruption (runs where repo scripts/ is present)
+    scripts_dir = Path(__file__).resolve().parents[2] / "scripts"
+    if (scripts_dir / "setup_models.py").exists():
+        import hashlib
+        import tempfile
+
+        sys.path.insert(0, str(scripts_dir))
+        import setup_models
+
+        with tempfile.NamedTemporaryFile(delete=False) as tf:
+            tf.write(b"autocore-test")
+            p_tmp = Path(tf.name)
+        try:
+            good_hash = hashlib.sha256(b"autocore-test").hexdigest()
+            assert setup_models.verify_file_integrity(p_tmp, 13, good_hash) is True
+            assert setup_models.verify_file_integrity(p_tmp, 13, "0" * 64) is False
+        finally:
+            p_tmp.unlink(missing_ok=True)
