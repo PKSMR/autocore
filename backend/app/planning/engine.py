@@ -558,7 +558,13 @@ def recompute_plan_states(db: Session, plan: Plan) -> None:
     elif statuses <= {ActionStatus.COMPLETED.value, ActionStatus.CANCELLED.value}:
         plan.status = "completed"
     elif ActionStatus.AWAITING_USER_ACTION.value in statuses and not (
-        statuses & {ActionStatus.READY.value, ActionStatus.FAILED.value, ActionStatus.BLOCKED.value}
+        statuses
+        & {
+            ActionStatus.READY.value,
+            ActionStatus.FAILED.value,
+            ActionStatus.BLOCKED.value,
+            ActionStatus.UNKNOWN_OUTCOME.value,
+        }
     ):
         plan.status = "awaiting_user_action"
     elif statuses & {ActionStatus.FAILED.value, ActionStatus.BLOCKED.value, ActionStatus.UNKNOWN_OUTCOME.value}:

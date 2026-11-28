@@ -251,3 +251,46 @@ def test_security_headers_csp_ipv6_host_ssrf_and_multipart_stream_cap(tmp_path: 
     assert is_safe_local_or_https_url("https://[::ffff:127.0.0.1]/") is False
     assert is_safe_local_or_https_url("https://localhost/") is False
     assert is_safe_local_or_https_url("http://localhost:8080/", allow_http_local=True) is True
+
+
+def test_recompute_plan_states_unknown_outcome_with_awaiting_user_action(tmp_path: Path):
+    from app.persistence.database import get_session_factory, transactional_session
+    from app.persistence.models import ConversationSession
+    from app.planning.engine import create_plan_from_intelligence, recompute_plan_states
+    from app.schemas.actions import ActionStatus
+    from app.schemas.intelligence import ProposedActionSpec
+
+    _, _, db_url = _make_app(tmp_path, "mixed_unknown.db")
+    sf = get_session_factory()
+    with sf() as db:
+        with transactional_session(db):
+            sess = ConversationSession(title="Mixed unknown test")
+            db.add(sess)
+            db.flush()
+            intel = IntelligenceOutput(
+                kind="new_plan",
+                interpretation_mode="deterministic_fallback",
+                language_detected="en",
+                summary="Mixed plan",
+                actions=[
+                    ProposedActionSpec(
+                        ref_id="a1",
+                        action_type="task_create",
+                        params={"title": "Task One", "timezone": "Asia/Kolkata"},
+                        human_title="Task One",
+                        human_description="Task One",
+                    ),
+                    ProposedActionSpec(
+                        ref_id="a2",
+                        action_type="whatsapp_prepare",
+                        params={"recipient_query": "Aman", "message": "Hi"},
+                        human_title="WhatsApp",
+                        human_description="WhatsApp",
+                    ),
+                ],
+            )
+            plan = create_plan_from_intelligence(db, sess, "Add task and WhatsApp Aman", "Asia/Kolkata", intel)
+            plan.actions[0].status = ActionStatus.UNKNOWN_OUTCOME.value
+            plan.actions[1].status = ActionStatus.AWAITING_USER_ACTION.value
+            recompute_plan_states(db, plan)
+            assert plan.status == "partially_completed"

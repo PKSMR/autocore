@@ -26,7 +26,7 @@ Open `http://127.0.0.1:8000`. FastAPI serves both `/api/v1/*` and the production
    ```
 3. Verify readiness:
    - `GET http://127.0.0.1:8000/api/v1/ready` -> `{"status":"ready"}`
-   - `GET http://127.0.0.1:8000/api/v1/system/models` -> `llm.state = "ready"`, `stt.state = "ready"` or lazy-loaded on first audio upload.
+   - `GET http://127.0.0.1:8000/api/v1/capabilities` -> `llm.state = "ready"`, `stt.name = "Systran/faster-whisper-small"` (`initializing` until first audio upload).
 
 ---
 
