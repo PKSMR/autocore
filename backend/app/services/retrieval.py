@@ -18,7 +18,7 @@ from app.persistence.models import (
 from app.planning.datetime_resolver import get_zoneinfo
 
 SUPPORTED_QUERY_TYPES = frozenset({"calendar", "tasks", "reminders", "drafts", "history"})
-SUPPORTED_DATE_SCOPES = frozenset({"today", "tomorrow", "this_week", "upcoming", "overdue", "past", "all"})
+SUPPORTED_DATE_SCOPES = frozenset({"today", "tomorrow", "this_week", "upcoming", "overdue", "past", "recent", "all"})
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -65,6 +65,7 @@ def _build_bilingual_summary(
         "upcoming": "upcoming",
         "overdue": "overdue",
         "past": "from the past",
+        "recent": "recent",
         "all": "",
     }.get(date_scope, "")
     scope_hi = {
@@ -74,6 +75,7 @@ def _build_bilingual_summary(
         "upcoming": "आगामी",
         "overdue": "बकाया",
         "past": "पिछले",
+        "recent": "हाल के",
         "all": "",
     }.get(date_scope, "")
 
