@@ -16,13 +16,13 @@
 4. **Web & Input Protections:**
    - Parameterized SQLAlchemy ORM queries prevent SQL injection.
    - Email subjects/recipients strip `\r`, `\n`, and `\x00` to prevent email-header injection.
-   - Outbound LLM URLs are checked by `is_safe_local_or_https_url()` against private/link-local SSRF targets.
-   - `OriginAndRateLimitMiddleware` blocks unauthorized cross-origin browser requests (`ORIGIN_FORBIDDEN`), blocks DNS rebinding via strict `Host` header allowlisting (`403 HOST_FORBIDDEN`), blocks browser cross-site fetch metadata (`Sec-Fetch-Site: cross-site` -> `403 CSRF_FORBIDDEN`), and enforces bounded-memory per-client sliding-window rate limits (`429 RATE_LIMITED`).
-   - `/api/v1/speech/transcribe` validates `Content-Length` early and streams raw audio bodies bounded strictly to `max_audio_bytes` (`10 MB`) to prevent memory exhaustion.
+   - Outbound LLM URLs are checked by `is_safe_local_or_https_url()` against private/link-local SSRF targets, non-decimal IPv4 notations (`0x...`, octal, integer), `[::ffff:127.0.0.1]`, and local DNS resolutions.
+   - `OriginAndRateLimitMiddleware` blocks unauthorized cross-origin browser requests (`ORIGIN_FORBIDDEN`), blocks DNS rebinding via strict `Host` header allowlisting (including IPv6 `[::1]` and configured allowed origin hosts; `403 HOST_FORBIDDEN`), blocks browser cross-site fetch metadata (`Sec-Fetch-Site: cross-site` -> `403 CSRF_FORBIDDEN`), exempts read-only `/api/v1/health` and `/api/v1/ready` probes from user rate buckets, supports opt-in `AUTOCORE_TRUSTED_PROXY_HEADERS=true` behind Cloudflare Tunnel/proxies, and enforces bounded-memory per-client sliding-window rate limits (`429 RATE_LIMITED`).
+   - `/api/v1/speech/transcribe` validates `Content-Length` early, caps chunked `multipart/form-data` streams before `request.form()` parsing, strictly bounds uploads to `max_audio_bytes` (`10 MB`), and rejects UTF-16 BOM (`FF FE` / `FE FF`) magic-byte spoofing.
    - Conflicting or uncertain user instructions (conflicting times/dates, hedging, or contradictory exclusions) create `ClarificationRecord` items (`intent_confirmation` / `start_at_utc`) that block approval & execution until resolved.
    - `record_plan_approvals`, `patch_action_params`, and `remove_pending_action` refuse to mutate/approve `unknown_outcome` actions; upstream rejections/cancellations invalidate approvals on dependent actions; startup `reconcile_interrupted_executions` transitions crashed `executing` rows to `unknown_outcome`.
-   - `scripts/setup_models.py` pins immutable Hugging Face commit revisions and verifies SHA-256 digests cleanly, discarding corrupt/interrupted `.part` files.
-   - `SecurityHeadersMiddleware` sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Permissions-Policy`.
+   - `scripts/setup_models.py` and `backend/Dockerfile.llm` verify immutable SHA-256 digests cleanly, discarding corrupt/interrupted `.part` files.
+   - `SecurityHeadersMiddleware` sets `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Permissions-Policy`.
    - Raw stack traces are never returned to API clients.
 - **Dependency Vulnerability Hygiene:**
   - Frontend production dependencies (`npm audit --omit=dev`): `0` vulnerabilities. Frontend dev toolchain upgraded cleanly from `vitest@3.2.7` to `vitest@4.1.12` to remediate `GHSA-82fw-gwwq-j7x9`, `GHSA-qxg6-89mg-rqv8`, `GHSA-5gmw-xhrv-c9v3`, and `GHSA-85c8-ppgw-ccpr` (`npm audit`: `0` vulnerabilities total).

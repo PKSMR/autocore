@@ -44,6 +44,7 @@ Optional local LLM profile (after downloading weights with `scripts/setup_models
 ```bash
 docker compose --profile local-llm up --build
 ```
+For zero-cost protected hackathon/judge demo paths (Local Docker, guarded Cloudflare Tunnel, and conditional OCI Always Free ARM64), see `docs/DEPLOYMENT.md`. For local development testing tools, install `backend/requirements-dev.txt`.
 
 ## Local Model Setup
 Models are **not** committed to Git. To download `Systran/faster-whisper-small` and `LiquidAI/LFM3-1.7B-GGUF` (`LFM3-1.7B-Q4_K_M.gguf` + `LFM3_LICENSE.txt`) into `./models/`:
