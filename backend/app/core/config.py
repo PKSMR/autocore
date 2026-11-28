@@ -59,11 +59,18 @@ class Settings(BaseSettings):
     # Resource & Security Bounds
     max_audio_bytes: int = 10 * 1024 * 1024  # 10 MB
     max_audio_seconds: int = 60
+    stt_max_concurrent_transcriptions: int = 1
+    stt_timeout_seconds: float = 30.0
+    stt_max_upload_parts: int = 5
+    llm_max_concurrent_interpretations: int = 8
     max_command_chars: int = 1000
     max_actions_per_plan: int = 10
     max_retry_attempts: int = 2
     rate_limit_per_minute: int = 120
+    demo_auth_rate_limit_per_minute: int = 10
+    demo_session_ttl_seconds: int = 8 * 3600
     trusted_proxy_headers: bool = False
+    trusted_proxy_ips: str = ""
     demo_access_token: str = Field(default="", repr=False)
     default_event_duration_minutes: int = 60
 
@@ -74,6 +81,10 @@ class Settings(BaseSettings):
     @property
     def cors_origins(self) -> list[str]:
         return [o.strip() for o in self.allowed_origins.split(",") if o.strip()]
+
+    @property
+    def trusted_proxies(self) -> set[str]:
+        return {p.strip() for p in self.trusted_proxy_ips.split(",") if p.strip()}
 
     @property
     def sqlite_path(self) -> Path | None:

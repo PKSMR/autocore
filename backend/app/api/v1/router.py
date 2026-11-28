@@ -1,16 +1,26 @@
 from __future__ import annotations
 
+from collections.abc import AsyncGenerator
 from datetime import datetime, timezone
+import hmac
 
 from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi.responses import JSONResponse
 from sqlalchemy import desc, select, text
 from sqlalchemy.orm import Session
+from starlette.formparsers import MultiPartException, MultiPartParser
 
 from app.connectors.local_calendar import generate_ics_content
 from app.connectors.registry import get_connector_registry
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.core.errors import NotFoundError, PolicyRejectionError, StalePlanVersionError, ValidationDomainError
-from app.core.security import sanitize_single_line_text
+from app.core.security import (
+    DEMO_SESSION_COOKIE_NAME,
+    DemoSessionManager,
+    is_https_request,
+    is_request_authenticated,
+    sanitize_single_line_text,
+)
 from app.intelligence.llm_adapter import get_intelligence_service
 from app.orchestration.engine import execute_plan, record_plan_approvals, retry_failed_action
 from app.persistence.database import get_db, transactional_session
@@ -28,6 +38,8 @@ from app.planning.engine import apply_corrections_to_plan, create_plan_from_inte
 from app.schemas.api import (
     ActionPatchRequest,
     ActionRetryRequest,
+    AuthSessionCreateRequest,
+    AuthSessionResponse,
     CalendarEventResponse,
     CapabilitiesResponse,
     ClarificationResolveRequest,
@@ -61,9 +73,33 @@ from app.services.plans import (
     resolve_clarification,
     serialize_plan,
 )
-from app.speech.engine import get_speech_service
+from app.speech.engine import SpeechBusyError, SpeechTimeoutError, get_speech_service
 
 router = APIRouter(prefix="/api/v1")
+
+
+class _UploadTooLargeError(Exception):
+    pass
+
+
+def _app_settings(request: Request) -> Settings:
+    return getattr(request.app.state, "custom_settings", None) or get_settings()
+
+
+def _demo_auth(request: Request) -> DemoSessionManager | None:
+    return getattr(request.app.state, "demo_auth", None)
+
+
+async def _bounded_byte_stream(
+    stream: AsyncGenerator[bytes, None],
+    max_bytes: int,
+) -> AsyncGenerator[bytes, None]:
+    total = 0
+    async for chunk in stream:
+        total += len(chunk)
+        if total > max_bytes:
+            raise _UploadTooLargeError()
+        yield chunk
 
 
 def _get_or_create_preferences(db: Session) -> InstallationPreference:
@@ -74,6 +110,81 @@ def _get_or_create_preferences(db: Session) -> InstallationPreference:
         db.add(pref)
         db.flush()
     return pref
+
+
+# --- Demo Auth Session ---
+
+
+@router.get("/auth/session", response_model=AuthSessionResponse)
+def get_auth_session(request: Request) -> AuthSessionResponse:
+    settings = _app_settings(request)
+    if not settings.demo_access_token:
+        return AuthSessionResponse(auth_required=False, authenticated=True, mode="open")
+    authenticated = is_request_authenticated(request, settings, _demo_auth(request))
+    return AuthSessionResponse(auth_required=True, authenticated=authenticated, mode="demo_protected")
+
+
+@router.post("/auth/session", response_model=AuthSessionResponse)
+def create_auth_session(
+    req: AuthSessionCreateRequest,
+    request: Request,
+    response: Response,
+) -> AuthSessionResponse | JSONResponse:
+    settings = _app_settings(request)
+    if not settings.demo_access_token:
+        return AuthSessionResponse(auth_required=False, authenticated=True, mode="open")
+
+    if not hmac.compare_digest(req.token, settings.demo_access_token):
+        return JSONResponse(
+            status_code=401,
+            content={
+                "error": {
+                    "code": "UNAUTHENTICATED",
+                    "message": "Invalid demo access token.",
+                    "details": {},
+                    "recoverable": True,
+                }
+            },
+        )
+
+    demo_auth = _demo_auth(request) or DemoSessionManager(
+        settings.demo_access_token,
+        ttl_seconds=settings.demo_session_ttl_seconds,
+    )
+    cookie_val, _, _ = demo_auth.create_session_cookie()
+    response.set_cookie(
+        key=DEMO_SESSION_COOKIE_NAME,
+        value=cookie_val,
+        max_age=settings.demo_session_ttl_seconds,
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=is_https_request(request, settings),
+    )
+    return AuthSessionResponse(auth_required=True, authenticated=True, mode="demo_protected")
+
+
+@router.post("/auth/logout", response_model=AuthSessionResponse)
+def logout_auth_session(request: Request, response: Response) -> AuthSessionResponse:
+    settings = _app_settings(request)
+    demo_auth = _demo_auth(request)
+    cookie_val = (request.cookies.get(DEMO_SESSION_COOKIE_NAME) or "").strip()
+    if cookie_val and demo_auth is not None:
+        demo_auth.revoke_session_cookie(cookie_val)
+
+    response.delete_cookie(
+        key=DEMO_SESSION_COOKIE_NAME,
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=is_https_request(request, settings),
+    )
+    auth_required = bool(settings.demo_access_token)
+    return AuthSessionResponse(
+        auth_required=auth_required,
+        authenticated=not auth_required,
+        mode="demo_protected" if auth_required else "open",
+    )
 
 
 # --- Health, Readiness & Capabilities ---
@@ -92,8 +203,8 @@ def ready(db: Session = Depends(get_db)) -> dict:
 
 
 @router.get("/capabilities", response_model=CapabilitiesResponse)
-def capabilities() -> CapabilitiesResponse:
-    settings = get_settings()
+def capabilities(request: Request) -> CapabilitiesResponse:
+    settings = _app_settings(request)
     speech = get_speech_service()
     intel = get_intelligence_service()
     registry = get_connector_registry()
@@ -118,76 +229,123 @@ def capabilities() -> CapabilitiesResponse:
 async def transcribe_audio(
     request: Request,
     language_hint: str | None = Query(default=None, max_length=16),
-) -> TranscriptionResponse:
-    settings = get_settings()
+) -> TranscriptionResponse | JSONResponse:
+    settings = _app_settings(request)
     content_type = (request.headers.get("content-type") or "").lower()
     audio_bytes = b""
     effective_lang = language_hint
+    size_err = TranscriptionResponse(
+        status="transcription_failed",
+        text="",
+        message=f"Uploaded audio exceeds {settings.max_audio_bytes // (1024 * 1024)} MB limit.",
+    )
 
     if "multipart/form-data" in content_type:
         max_multipart = settings.max_audio_bytes + 65536
         cl_raw = request.headers.get("content-length")
         if cl_raw and cl_raw.isdigit() and int(cl_raw) > max_multipart:
-            return TranscriptionResponse(
-                status="transcription_failed",
-                text="",
-                message=f"Uploaded audio exceeds {settings.max_audio_bytes // (1024 * 1024)} MB limit.",
-            )
-        # Pre-stream chunked body with hard byte cap before multipart parser allocates buffers
-        raw_buf = bytearray()
-        async for chunk in request.stream():
-            raw_buf.extend(chunk)
-            if len(raw_buf) > max_multipart:
-                return TranscriptionResponse(
-                    status="transcription_failed",
-                    text="",
-                    message=f"Uploaded audio exceeds {settings.max_audio_bytes // (1024 * 1024)} MB limit.",
-                )
-        request._body = bytes(raw_buf)
+            return size_err
+        form = None
+        file_obj = None
         try:
-            form = await request.form()
+            parser = MultiPartParser(
+                request.headers,
+                _bounded_byte_stream(request.stream(), max_multipart),
+                max_files=1,
+                max_fields=settings.stt_max_upload_parts,
+                max_part_size=65536,
+            )
+            form = await parser.parse()
             file_obj = form.get("file")
             if not effective_lang and isinstance(form.get("language_hint"), str):
                 effective_lang = str(form.get("language_hint"))
             if file_obj is not None and hasattr(file_obj, "read"):
                 audio_bytes = await file_obj.read(settings.max_audio_bytes + 1)
+        except _UploadTooLargeError:
+            return size_err
+        except MultiPartException as exc:
+            return TranscriptionResponse(
+                status="transcription_failed",
+                text="",
+                message=f"Invalid multipart audio upload: {str(exc)[:120]}",
+            )
         except AssertionError:
             return TranscriptionResponse(
                 status="transcription_failed",
                 text="",
                 message="Multipart upload parser (python-multipart) is not installed; send raw audio bytes or install python-multipart.",
             )
+        finally:
+            if file_obj is not None and hasattr(file_obj, "close"):
+                try:
+                    await file_obj.close()
+                except Exception:
+                    pass
+            if form is not None:
+                try:
+                    await form.close()
+                except Exception:
+                    pass
     else:
         cl_raw = request.headers.get("content-length")
         if cl_raw and cl_raw.isdigit() and int(cl_raw) > settings.max_audio_bytes:
-            return TranscriptionResponse(
-                status="transcription_failed",
-                text="",
-                message=f"Uploaded audio exceeds {settings.max_audio_bytes // (1024 * 1024)} MB limit.",
-            )
+            return size_err
         buf = bytearray()
         async for chunk in request.stream():
+            if len(buf) + len(chunk) > settings.max_audio_bytes:
+                return size_err
             buf.extend(chunk)
-            if len(buf) > settings.max_audio_bytes:
-                break
-        audio_bytes = bytes(buf[: settings.max_audio_bytes + 1])
+        audio_bytes = bytes(buf)
+        del buf
 
     if len(audio_bytes) > settings.max_audio_bytes:
-        return TranscriptionResponse(
-            status="transcription_failed",
-            text="",
-            message=f"Uploaded audio exceeds {settings.max_audio_bytes // (1024 * 1024)} MB limit.",
-        )
+        return size_err
+
     speech = get_speech_service()
-    return speech.transcribe_bytes(audio_bytes, language_hint=effective_lang)
+    try:
+        return await speech.transcribe_bytes_async(
+            audio_bytes,
+            language_hint=effective_lang,
+            settings_override=settings,
+        )
+    except SpeechBusyError:
+        return JSONResponse(
+            status_code=503,
+            headers={"Retry-After": "2"},
+            content={
+                "error": {
+                    "code": "STT_BUSY",
+                    "message": "Speech recognition is busy processing another recording. Please retry in a moment.",
+                    "details": {},
+                    "recoverable": True,
+                }
+            },
+        )
+    except SpeechTimeoutError:
+        return JSONResponse(
+            status_code=503,
+            headers={"Retry-After": "2"},
+            content={
+                "error": {
+                    "code": "STT_TIMEOUT",
+                    "message": "Speech recognition timed out. Please try a shorter recording or type your command.",
+                    "details": {},
+                    "recoverable": True,
+                }
+            },
+        )
 
 
 # --- Intent Interpretation & Contextual Corrections ---
 
 
 @router.post("/commands/interpret", response_model=InterpretResponse)
-def interpret_command(req: InterpretRequest, db: Session = Depends(get_db)) -> InterpretResponse:
-    settings = get_settings()
+def interpret_command(
+    req: InterpretRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> InterpretResponse | JSONResponse:
+    settings = _app_settings(request)
     clean_text = sanitize_single_line_text(req.text, settings.max_command_chars)
     if not clean_text:
         raise ValidationDomainError("Command text cannot be empty.")
@@ -211,14 +369,32 @@ def interpret_command(req: InterpretRequest, db: Session = Depends(get_db)) -> I
     db.rollback()
 
     # Phase 2 (stateless/HTTP LLM or deterministic parsing outside ANY DB write transaction)
-    intel_service = get_intelligence_service()
-    intel = intel_service.interpret(
-        text=clean_text,
-        reference_now_utc=now_utc,
-        tz_name=tz_name,
-        known_contact_names=known_names,
-        active_plan_summary=active_context,
-    )
+    interpret_sem = getattr(request.app.state, "interpret_sem", None)
+    if interpret_sem is not None and not interpret_sem.acquire(blocking=False):
+        return JSONResponse(
+            status_code=503,
+            headers={"Retry-After": "2"},
+            content={
+                "error": {
+                    "code": "LLM_BUSY",
+                    "message": "Command interpretation is currently busy. Please retry in a moment.",
+                    "details": {},
+                    "recoverable": True,
+                }
+            },
+        )
+    try:
+        intel_service = get_intelligence_service()
+        intel = intel_service.interpret(
+            text=clean_text,
+            reference_now_utc=now_utc,
+            tz_name=tz_name,
+            known_contact_names=known_names,
+            active_plan_summary=active_context,
+        )
+    finally:
+        if interpret_sem is not None:
+            interpret_sem.release()
 
     if intel.kind == "unsupported":
         raise PolicyRejectionError(
@@ -387,17 +563,18 @@ def approve_plan(plan_id: str, req: PlanApprovalRequest, db: Session = Depends(g
 
 @router.post("/plans/{plan_id}/execute", response_model=PlanResponse)
 def run_plan(plan_id: str, req: PlanExecuteRequest, db: Session = Depends(get_db)) -> PlanResponse:
-    with transactional_session(db):
-        plan = db.get(Plan, plan_id)
-        if plan is None:
-            raise NotFoundError("Plan", plan_id)
-        updated = execute_plan(
-            db=db,
-            plan=plan,
-            expected_plan_version=req.plan_version,
-            action_ids=req.action_ids,
-        )
-        return serialize_plan(updated)
+    plan = db.get(Plan, plan_id)
+    if plan is None:
+        raise NotFoundError("Plan", plan_id)
+    updated = execute_plan(
+        db=db,
+        plan=plan,
+        expected_plan_version=req.plan_version,
+        action_ids=req.action_ids,
+    )
+    if db.in_transaction():
+        db.commit()
+    return serialize_plan(updated)
 
 
 @router.post("/plans/{plan_id}/actions/{action_id}/retry", response_model=PlanResponse)

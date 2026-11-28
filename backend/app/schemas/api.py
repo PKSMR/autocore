@@ -29,6 +29,19 @@ class StrictAPIModel(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
 
+# --- Demo Auth ---
+
+
+class AuthSessionCreateRequest(StrictAPIModel):
+    token: str = Field(min_length=1, max_length=512)
+
+
+class AuthSessionResponse(BaseModel):
+    auth_required: bool
+    authenticated: bool
+    mode: Literal["open", "demo_protected"]
+
+
 # --- Health & Capabilities ---
 
 
