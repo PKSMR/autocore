@@ -401,11 +401,13 @@ export function SettingsView({ onBackHome }: { onBackHome: () => void }) {
   };
 
   const handleApplyImport = async () => {
-    if (!importPayload || applyingImport) return;
+    if (!importPayload || !importPreview || applyingImport) return;
     setApplyingImport(true);
     setImportError(null);
     try {
-      const res = await autoCoreApi.applyImport(importPayload, replaceExisting);
+      const res = await autoCoreApi.applyImport(importPayload, Boolean(replaceExisting), {
+        expectedPreviewHash: importPreview.preview_hash ?? null,
+      });
       setImportResult(res);
       setConfirmImportOpen(false);
       setImportPreview(null);

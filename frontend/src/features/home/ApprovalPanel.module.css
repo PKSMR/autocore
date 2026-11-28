@@ -73,3 +73,32 @@
   flex-wrap: wrap;
   gap: var(--space-2);
 }
+
+.proposalBody {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.proposalCard {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  background-color: var(--canvas);
+  border: var(--border-width) solid var(--border-strong);
+  border-radius: var(--radius-sm);
+}
+
+.proposalMetaRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.proposalMetaText {
+  font-family: var(--font-mono);
+  font-size: var(--text-meta);
+  color: var(--ink-soft);
+}

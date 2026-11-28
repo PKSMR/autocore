@@ -9,6 +9,9 @@ import type {
   Capabilities,
   ClarificationResolveRequest,
   CommunicationDraft,
+  ConfirmationActionResponse,
+  ConfirmationConfirmRequest,
+  ConfirmationProposalResponse,
   Contact,
   ContactCreateRequest,
   ContactUpdateRequest,
@@ -467,6 +470,39 @@ export const autoCoreApi = {
       signal,
     }),
 
+  // --- Server-Controlled Confirmation Proposals ---
+  confirmProposal: (
+    proposalId: string,
+    body?: ConfirmationConfirmRequest,
+    signal?: AbortSignal,
+  ) =>
+    request<ConfirmationActionResponse>(
+      `/confirmations/${encodeURIComponent(proposalId)}/confirm`,
+      {
+        method: "POST",
+        body: JSON.stringify(body ?? {}),
+        signal,
+      },
+    ),
+
+  cancelProposal: (proposalId: string, signal?: AbortSignal) =>
+    request<ConfirmationProposalResponse>(
+      `/confirmations/${encodeURIComponent(proposalId)}/cancel`,
+      {
+        method: "POST",
+        signal,
+      },
+    ),
+
+  renewProposal: (proposalId: string, signal?: AbortSignal) =>
+    request<ConfirmationProposalResponse>(
+      `/confirmations/${encodeURIComponent(proposalId)}/renew`,
+      {
+        method: "POST",
+        signal,
+      },
+    ),
+
   // --- Daily Briefing ---
   getDailyBriefing: (options?: DailyBriefingOptions) => {
     const params = new URLSearchParams();
@@ -568,15 +604,45 @@ export const autoCoreApi = {
       signal,
     }),
 
-  applyImport: (payload: unknown, replaceExisting = false, signal?: AbortSignal) =>
-    request<ImportApplyResponse>(
-      `/import/apply?replace_existing=${replaceExisting ? "true" : "false"}`,
+  applyImport: (
+    payload: unknown,
+    replaceExisting = false,
+    optionsOrSignal?: AbortSignal | { expectedPreviewHash?: string | null; signal?: AbortSignal },
+  ) => {
+    const strictReplace = replaceExisting === true;
+    const isSignal =
+      typeof optionsOrSignal === "object" &&
+      optionsOrSignal !== null &&
+      "aborted" in optionsOrSignal;
+    const signal = isSignal
+      ? (optionsOrSignal as AbortSignal)
+      : (optionsOrSignal as { signal?: AbortSignal } | undefined)?.signal;
+    const hasOptionsObj = typeof optionsOrSignal === "object" && optionsOrSignal !== null && !isSignal;
+    const expectedPreviewHash = hasOptionsObj
+      ? (optionsOrSignal as { expectedPreviewHash?: string | null }).expectedPreviewHash
+      : undefined;
+
+    if (hasOptionsObj) {
+      return request<ImportApplyResponse>("/import/apply", {
+        method: "POST",
+        body: JSON.stringify({
+          bundle: payload,
+          replace_existing: strictReplace,
+          ...(expectedPreviewHash ? { expected_preview_hash: expectedPreviewHash } : {}),
+        }),
+        signal,
+      });
+    }
+
+    return request<ImportApplyResponse>(
+      `/import/apply?replace_existing=${strictReplace ? "true" : "false"}`,
       {
         method: "POST",
         body: JSON.stringify(payload),
         signal,
       },
-    ),
+    );
+  },
 
   // --- Plans, Clarifications, Edits, Approvals, Execution, Retries ---
   listPlans: (limit = 20, offset = 0, signal?: AbortSignal) =>

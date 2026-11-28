@@ -164,6 +164,19 @@ export const hi: TranslationCatalog = {
   "route.voiceAuthPrompt": "वॉइस अनुमति के लिए आपकी स्पष्ट स्वीकृति या रद्दीकरण की प्रतीक्षा है।",
   "route.voiceAuthRejected": "सुरक्षा के लिए वॉइस अनुमति अस्वीकार की गई।",
 
+  // --- 2-Step Confirmation Proposals ---
+  "voiceConfirm.proposalTitle": "लंबित आवाज़ निर्णय की पुष्टि करें",
+  "voiceConfirm.transcriptLabel": "बोला / दर्ज किया गया पाठ",
+  "voiceConfirm.boundPlanMeta": "योजना {planId} (v{version}) से संबद्ध",
+  "voiceConfirm.expiresAt": "{time} पर समाप्त होगा",
+  "voiceConfirm.expiredNotice": "यह पुष्टि अनुरोध समाप्त हो गया है। समय बढ़ाने के लिए नवीनीकृत करें या रद्द करें।",
+  "voiceConfirm.statusPending": "पुष्टि की प्रतीक्षा",
+  "voiceConfirm.statusExpired": "समाप्त",
+  "voiceConfirm.confirmProposalBtn": "निर्णय की पुष्टि करें",
+  "voiceConfirm.renewProposalBtn": "समय नवीनीकृत करें",
+  "voiceConfirm.cancelProposalBtn": "प्रस्ताव रद्द करें",
+  "voiceConfirm.neverAutoExecutes": "पुष्टि करने से पहले ऊपर संबद्ध योजना संस्करण और कार्य सारांश जांचें। ट्रांसक्रिप्ट से कभी स्वतः स्वीकृति या निष्पादन नहीं होता।",
+
   // --- Plans, Clarifications, Approvals, Execution, Conflicts, Explanations ---
   "plan.sectionTitle": "कार्य योजना",
   "plan.versionBadge": "योजना v{version}",

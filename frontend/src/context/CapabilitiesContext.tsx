@@ -174,9 +174,7 @@ export function CapabilitiesProvider({ children }: { children: ReactNode }) {
         setAuthMode(session.mode);
 
         if (session.auth_required && !session.authenticated) {
-          setCapabilities(null);
-          setBackendStatus("unavailable");
-          setError(null);
+          enterLockedState(null);
           return;
         }
       }
@@ -257,9 +255,7 @@ export function CapabilitiesProvider({ children }: { children: ReactNode }) {
         setAuthenticated(res.auth_required ? res.authenticated : true);
         setAuthMode(res.mode);
         if (res.auth_required && !res.authenticated) {
-          setCapabilities(null);
-          setBackendStatus("unavailable");
-          setAuthNotice("You have signed out of protected demo mode.");
+          enterLockedState(null, "You have signed out of protected demo mode.");
           return;
         }
       }
@@ -336,6 +332,10 @@ export function CapabilitiesProvider({ children }: { children: ReactNode }) {
   );
 
   return <CapabilitiesContext.Provider value={value}>{children}</CapabilitiesContext.Provider>;
+}
+
+export function useOptionalCapabilities(): CapabilitiesContextValue | null {
+  return useContext(CapabilitiesContext);
 }
 
 export function useCapabilities(): CapabilitiesContextValue {

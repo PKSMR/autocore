@@ -1,7 +1,9 @@
 import { useState } from "react";
 import { CheckCheck, Mic, Play, Square, X, XCircle } from "lucide-react";
 import { Alert, Button, Card, Dialog, LoadingState, StatusLabel, TextField } from "../../components/ui";
+import { useOptionalPlanWorkflowContext } from "../../context/PlanWorkflowContext";
 import type { PendingMutationType, VoiceAuthFeedbackState } from "../../hooks/usePlanWorkflow";
+import { formatDateTime } from "../../i18n";
 import type { Plan } from "../../types/autocore";
 import { useHomeText } from "./homeLabels";
 import styles from "./ApprovalPanel.module.css";
@@ -20,6 +22,9 @@ export interface ApprovalPanelProps {
   onStopVoiceConfirmMic?: () => void;
   onCancelVoiceConfirmMic?: () => void;
   onSubmitVoiceConfirm?: (text: string) => void;
+  onConfirmProposal?: () => void;
+  onCancelProposal?: () => void;
+  onRenewProposal?: () => void;
   onApprove: (decision: "approved" | "rejected", actionIds?: string[] | null) => void;
   onExecute: (actionIds?: string[] | null) => void;
 }
@@ -38,18 +43,35 @@ export function ApprovalPanel({
   onStopVoiceConfirmMic,
   onCancelVoiceConfirmMic,
   onSubmitVoiceConfirm,
+  onConfirmProposal,
+  onCancelProposal,
+  onRenewProposal,
   onApprove,
   onExecute,
 }: ApprovalPanelProps) {
-  const { t, tx } = useHomeText();
+  const { t, tx, uiLanguage } = useHomeText();
+  const optionalWorkflow = useOptionalPlanWorkflowContext();
   const [confirmRejectAllOpen, setConfirmRejectAllOpen] = useState(false);
   const [voiceConfirmOpen, setVoiceConfirmOpen] = useState(false);
+
+  const handleConfirmProposal =
+    onConfirmProposal ??
+    (optionalWorkflow ? () => void optionalWorkflow.confirmPendingProposal() : undefined);
+  const handleCancelProposal =
+    onCancelProposal ??
+    (optionalWorkflow ? () => void optionalWorkflow.cancelPendingProposal() : undefined);
+  const handleRenewProposal =
+    onRenewProposal ??
+    (optionalWorkflow ? () => void optionalWorkflow.renewPendingProposal() : undefined);
 
   const isMutating = pendingMutation !== null;
   const isApproving = pendingMutation === "approving";
   const isRejecting = pendingMutation === "rejecting";
   const isExecuting = pendingMutation === "executing";
   const isVoiceConfirming = pendingMutation === "voice_confirming";
+  const isConfirmingProposal = pendingMutation === "confirming_proposal";
+  const isCancellingProposal = pendingMutation === "cancelling_proposal";
+  const isRenewingProposal = pendingMutation === "renewing_proposal";
 
   const hasClarifications = plan.pending_clarifications.length > 0;
 
@@ -65,12 +87,13 @@ export function ApprovalPanel({
     .filter((a) => selectedActionIds.includes(a.id))
     .map((a) => a.id);
 
-  // If no pending actions and no ready actions remain (e.g. plan already finished or all cancelled), hide approval/execute bar
+  // If no pending actions and no ready actions remain (e.g. plan already finished or all cancelled), hide approval/execute bar unless voiceAuthState is visible
   if (
     awaitingApprovalActions.length === 0 &&
     readyActions.length === 0 &&
     !hasClarifications &&
-    !isExecuting
+    !isExecuting &&
+    !voiceAuthState
   ) {
     return null;
   }
@@ -188,7 +211,7 @@ export function ApprovalPanel({
       )}
 
       {/* Voice-guided confirmation (explicit_confirmation_context: true) */}
-      {onSubmitVoiceConfirm &&
+      {(onSubmitVoiceConfirm || Boolean(voiceAuthState)) &&
         !hasClarifications &&
         (voiceConfirmOpen || Boolean(voiceAuthState)) && (
           <div className={styles.voiceConfirmBox}>
@@ -240,71 +263,170 @@ export function ApprovalPanel({
 
             {isVoiceConfirmTranscribing && <LoadingState label={t("voice.transcribing")} />}
 
-            <form
-              className={styles.panel}
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (!voiceConfirmTranscript.trim() || isMutating) return;
-                onSubmitVoiceConfirm(voiceConfirmTranscript.trim());
-              }}
-            >
-              <TextField
-                label={tx("extra.voiceConfirmTranscriptLabel")}
-                value={voiceConfirmTranscript}
-                placeholder={tx("extra.voiceConfirmTranscriptPlaceholder")}
-                disabled={isMutating}
-                onChange={(e) => onVoiceConfirmTranscriptChange?.(e.target.value)}
-              />
-              <div className={styles.controlsRow}>
-                <Button
-                  type="submit"
-                  variant="primary"
-                  loading={isVoiceConfirming}
-                  disabled={isMutating || !voiceConfirmTranscript.trim()}
-                >
-                  {tx("extra.voiceConfirmSubmitBtn")}
-                </Button>
-              </div>
-            </form>
+            {onSubmitVoiceConfirm && (
+              <form
+                className={styles.panel}
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!voiceConfirmTranscript.trim() || isMutating) return;
+                  onSubmitVoiceConfirm(voiceConfirmTranscript.trim());
+                }}
+              >
+                <TextField
+                  label={tx("extra.voiceConfirmTranscriptLabel")}
+                  value={voiceConfirmTranscript}
+                  placeholder={tx("extra.voiceConfirmTranscriptPlaceholder")}
+                  disabled={isMutating}
+                  onChange={(e) => onVoiceConfirmTranscriptChange?.(e.target.value)}
+                />
+                <div className={styles.controlsRow}>
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    loading={isVoiceConfirming}
+                    disabled={isMutating || !voiceConfirmTranscript.trim()}
+                  >
+                    {tx("extra.voiceConfirmSubmitBtn")}
+                  </Button>
+                </div>
+              </form>
+            )}
 
             {voiceAuthState && (
               <Alert
-                variant={voiceAuthState.rejectedReason ? "warning" : "info"}
+                variant={
+                  voiceAuthState.rejectedReason ||
+                  voiceAuthState.pendingProposal?.status === "expired"
+                    ? "warning"
+                    : "info"
+                }
                 title={
                   voiceAuthState.rejectedReason
                     ? t("route.voiceAuthRejected")
-                    : tx("extra.voiceConfirmTitle")
+                    : voiceAuthState.pendingProposal
+                      ? t("voiceConfirm.proposalTitle")
+                      : tx("extra.voiceConfirmTitle")
                 }
               >
-                <div>
-                  <strong>{voiceAuthState.transcript}:</strong>{" "}
-                  {voiceAuthState.rejectedReason || voiceAuthState.message}
-                </div>
-                {voiceAuthState.payload?.needs_disambiguation &&
-                  voiceAuthState.payload.candidates.length > 0 && (
-                    <div>
-                      <p className={styles.explanation}>{tx("extra.voiceConfirmDisambiguate")}</p>
-                      <div className={styles.candidatesRow}>
-                        {voiceAuthState.payload.candidates.map((cand) => (
+                <div className={styles.proposalBody}>
+                  <div>
+                    <strong>{t("voiceConfirm.transcriptLabel")}:</strong>{" "}
+                    <span>{voiceAuthState.transcript}</span>
+                  </div>
+                  <div>
+                    {voiceAuthState.rejectedReason ||
+                      (voiceAuthState.pendingProposal
+                        ? uiLanguage === "hi"
+                          ? voiceAuthState.pendingProposal.summary_hi ||
+                            voiceAuthState.pendingProposal.summary_en ||
+                            voiceAuthState.message
+                          : voiceAuthState.pendingProposal.summary_en ||
+                            voiceAuthState.pendingProposal.summary_hi ||
+                            voiceAuthState.message
+                        : voiceAuthState.message)}
+                  </div>
+
+                  {voiceAuthState.pendingProposal && (
+                    <div className={styles.proposalCard}>
+                      <div className={styles.proposalMetaRow}>
+                        <StatusLabel
+                          variant={
+                            voiceAuthState.pendingProposal.status === "expired"
+                              ? "warning"
+                              : "accent"
+                          }
+                        >
+                          {voiceAuthState.pendingProposal.status === "expired"
+                            ? t("voiceConfirm.statusExpired")
+                            : t("voiceConfirm.statusPending")}
+                        </StatusLabel>
+                        <span className={styles.proposalMetaText}>
+                          {t("voiceConfirm.boundPlanMeta", {
+                            planId: voiceAuthState.pendingProposal.plan_id ?? plan.id,
+                            version:
+                              voiceAuthState.pendingProposal.plan_version ?? plan.current_version,
+                          })}
+                        </span>
+                        <span className={styles.proposalMetaText}>
+                          {t("voiceConfirm.expiresAt", {
+                            time: formatDateTime(
+                              voiceAuthState.pendingProposal.expires_at_utc,
+                              uiLanguage,
+                              plan.timezone,
+                            ),
+                          })}
+                        </span>
+                      </div>
+
+                      <p className={styles.explanation}>
+                        {voiceAuthState.pendingProposal.status === "expired"
+                          ? t("voiceConfirm.expiredNotice")
+                          : t("voiceConfirm.neverAutoExecutes")}
+                      </p>
+
+                      <div className={styles.controlsRow}>
+                        {handleConfirmProposal && (
                           <Button
-                            key={cand.action_id}
-                            variant="secondary"
-                            disabled={isMutating}
-                            onClick={() =>
-                              onApprove(
-                                voiceAuthState.payload?.decision === "reject_action"
-                                  ? "rejected"
-                                  : "approved",
-                                [cand.action_id],
-                              )
+                            variant="primary"
+                            loading={isConfirmingProposal}
+                            disabled={
+                              isMutating || voiceAuthState.pendingProposal.status === "expired"
                             }
+                            onClick={handleConfirmProposal}
                           >
-                            {cand.title}
+                            {t("voiceConfirm.confirmProposalBtn")}
                           </Button>
-                        ))}
+                        )}
+                        {handleRenewProposal && (
+                          <Button
+                            variant="secondary"
+                            loading={isRenewingProposal}
+                            disabled={isMutating}
+                            onClick={handleRenewProposal}
+                          >
+                            {t("voiceConfirm.renewProposalBtn")}
+                          </Button>
+                        )}
+                        {handleCancelProposal && (
+                          <Button
+                            variant="quiet"
+                            loading={isCancellingProposal}
+                            disabled={isMutating}
+                            onClick={handleCancelProposal}
+                          >
+                            {t("voiceConfirm.cancelProposalBtn")}
+                          </Button>
+                        )}
                       </div>
                     </div>
                   )}
+
+                  {voiceAuthState.payload?.needs_disambiguation &&
+                    voiceAuthState.payload.candidates.length > 0 && (
+                      <div>
+                        <p className={styles.explanation}>{tx("extra.voiceConfirmDisambiguate")}</p>
+                        <div className={styles.candidatesRow}>
+                          {voiceAuthState.payload.candidates.map((cand) => (
+                            <Button
+                              key={cand.action_id}
+                              variant="secondary"
+                              disabled={isMutating}
+                              onClick={() =>
+                                onApprove(
+                                  voiceAuthState.payload?.decision === "reject_action"
+                                    ? "rejected"
+                                    : "approved",
+                                  [cand.action_id],
+                                )
+                              }
+                            >
+                              {cand.title}
+                            </Button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                </div>
               </Alert>
             )}
           </div>

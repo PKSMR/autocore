@@ -167,17 +167,45 @@ test.describe("Operation Omega Stage B/C Browser Acceptance", () => {
       await expect(page.getByRole("heading", { name: "Welcome to AutoCore" })).toBeVisible();
       await runAxeAudit(page, "Home Onboarding (1440x900)");
 
-      // Check service worker registration when supported by the browser context
-      const swRegistered = await page.evaluate(async () => {
-        if (!("serviceWorker" in navigator)) return "unsupported";
-        try {
-          const reg = await navigator.serviceWorker.getRegistration("/");
-          return reg ? "registered" : "pending";
-        } catch {
-          return "error";
+      // Check service worker registration & Cache Storage privacy (never caches /api/ or private records)
+      const cacheInspection = await page.evaluate(async () => {
+        let swState = "unsupported";
+        if ("serviceWorker" in navigator) {
+          try {
+            const reg = await navigator.serviceWorker.getRegistration("/");
+            swState = reg ? (reg.active ? "activated" : "registered") : "pending";
+          } catch {
+            swState = "error";
+          }
         }
+        const cachedUrls: string[] = [];
+        const cacheNames: string[] = [];
+        if ("caches" in window) {
+          try {
+            const keys = await caches.keys();
+            cacheNames.push(...keys);
+            for (const key of keys) {
+              const cache = await caches.open(key);
+              const reqs = await cache.keys();
+              for (const req of reqs) {
+                cachedUrls.push(req.url);
+              }
+            }
+          } catch {
+            // Ignore private-mode cache restriction
+          }
+        }
+        return { swState, cacheNames, cachedUrls };
       });
-      expect(["registered", "pending", "unsupported"]).toContain(swRegistered);
+      expect(["activated", "registered", "pending", "unsupported"]).toContain(
+        cacheInspection.swState,
+      );
+      for (const cachedUrl of cacheInspection.cachedUrls) {
+        const u = new URL(cachedUrl);
+        expect(u.pathname.startsWith("/api/")).toBe(false);
+        expect(u.pathname.toLowerCase().endsWith(".ics")).toBe(false);
+        expect(u.pathname.toLowerCase()).not.toContain("/export/");
+      }
 
       await page.getByRole("button", { name: "Start using AutoCore" }).click();
       await expect(page.getByRole("heading", { name: "Welcome to AutoCore" })).toHaveCount(0);
@@ -242,6 +270,36 @@ test.describe("Operation Omega Stage B/C Browser Acceptance", () => {
       await expect(page.getByText(/Saved in AutoCore's local calendar/i)).toBeVisible();
       await page.getByRole("button", { name: /Start new command/i }).click();
 
+      // 5b. 2-Step Server Confirmation Proposal via Voice Confirm (renew, cancel, then confirm without auto-executing)
+      await page.getByLabel("Your instruction").fill("Add task verify Aegis confirmation flow");
+      await page.getByRole("button", { name: /Review my plan/i }).click();
+      await expect(page.getByRole("button", { name: /Approve all pending \(1\)/i })).toBeVisible();
+
+      await page.getByRole("button", { name: /Voice Confirm/i }).click();
+      await page.getByLabel(/Recognized confirmation transcript/i).fill("Approve all");
+      await page.getByRole("button", { name: /Submit voice decision/i }).click();
+
+      await expect(page.getByText("Confirm pending voice decision")).toBeVisible();
+      await expect(page.getByText(/Bound to plan /i)).toBeVisible();
+      await expect(page.getByText(/Expires at /i)).toBeVisible();
+      await expect(page.getByRole("button", { name: /Approve all pending \(1\)/i })).toBeEnabled();
+
+      await page.getByRole("button", { name: /Renew timer/i }).click();
+      await expect(page.getByText("Confirm pending voice decision")).toBeVisible();
+      await page.getByRole("button", { name: /Cancel proposal/i }).click();
+      await expect(page.getByText("Confirm pending voice decision")).toHaveCount(0);
+      await expect(page.getByRole("button", { name: /Approve all pending \(1\)/i })).toBeEnabled();
+
+      await page.getByLabel(/Recognized confirmation transcript/i).fill("Approve all");
+      await page.getByRole("button", { name: /Submit voice decision/i }).click();
+      await expect(page.getByText("Confirm pending voice decision")).toBeVisible();
+      await page.getByRole("button", { name: /Confirm decision/i }).click();
+      await expect(page.getByRole("button", { name: /Run approved actions \(1\)/i })).toBeVisible();
+      await expect(page.getByRole("heading", { name: "Results" })).toHaveCount(0);
+
+      await page.getByRole("button", { name: /Start new command/i }).click();
+      await page.getByRole("button", { name: /Discard and start new/i }).click();
+
       // 6. Templates CRUD + invoke into fresh reviewable plan with Calendar Conflict warning
       await page.getByRole("button", { name: "New template" }).click();
       const tplDialog = page.getByRole("dialog", { name: "New template" });
@@ -262,6 +320,36 @@ test.describe("Operation Omega Stage B/C Browser Acceptance", () => {
 
       // Discard the unexecuted conflicting plan
       await page.getByRole("button", { name: /Start new command/i }).click();
+
+      // 5b. 2-Step Server Confirmation Proposal via Voice Confirm (renew, cancel, then confirm without auto-executing)
+      await page.getByLabel("Your instruction").fill("Add task verify Aegis confirmation flow");
+      await page.getByRole("button", { name: /Review my plan/i }).click();
+      await expect(page.getByRole("button", { name: /Approve all pending \(1\)/i })).toBeVisible();
+
+      await page.getByRole("button", { name: /Voice Confirm/i }).click();
+      await page.getByLabel(/Recognized confirmation transcript/i).fill("Approve all");
+      await page.getByRole("button", { name: /Submit voice decision/i }).click();
+
+      await expect(page.getByText("Confirm pending voice decision")).toBeVisible();
+      await expect(page.getByText(/Bound to plan /i)).toBeVisible();
+      await expect(page.getByText(/Expires at /i)).toBeVisible();
+      await expect(page.getByRole("button", { name: /Approve all pending \(1\)/i })).toBeEnabled();
+
+      await page.getByRole("button", { name: /Renew timer/i }).click();
+      await expect(page.getByText("Confirm pending voice decision")).toBeVisible();
+      await page.getByRole("button", { name: /Cancel proposal/i }).click();
+      await expect(page.getByText("Confirm pending voice decision")).toHaveCount(0);
+      await expect(page.getByRole("button", { name: /Approve all pending \(1\)/i })).toBeEnabled();
+
+      await page.getByLabel(/Recognized confirmation transcript/i).fill("Approve all");
+      await page.getByRole("button", { name: /Submit voice decision/i }).click();
+      await expect(page.getByText("Confirm pending voice decision")).toBeVisible();
+      await page.getByRole("button", { name: /Confirm decision/i }).click();
+      await expect(page.getByRole("button", { name: /Run approved actions \(1\)/i })).toBeVisible();
+      await expect(page.getByRole("heading", { name: "Results" })).toHaveCount(0);
+
+      await page.getByRole("button", { name: /Start new command/i }).click();
+      await page.getByRole("button", { name: /Discard and start new/i }).click();
       await page.getByRole("button", { name: /Discard and start new/i }).click();
 
       // 7. Read-only Retrieval query
@@ -357,6 +445,22 @@ test.describe("Operation Omega Stage B/C Browser Acceptance", () => {
         await assertNoHorizontalOverflow(page, `hi-${routeHash}-320x720`);
       }
 
+      // Verify Cache Storage still has zero /api/ or private entries after all interactions
+      const finalCachedUrls = await page.evaluate(async () => {
+        if (!("caches" in window)) return [];
+        const urls: string[] = [];
+        for (const key of await caches.keys()) {
+          const cache = await caches.open(key);
+          for (const req of await cache.keys()) {
+            urls.push(req.url);
+          }
+        }
+        return urls;
+      });
+      for (const cachedUrl of finalCachedUrls) {
+        expect(new URL(cachedUrl).pathname.startsWith("/api/")).toBe(false);
+      }
+
       expect(consoleErrors).toEqual([]);
       expect(pageErrors).toEqual([]);
       expect(unexpectedServerErrors).toEqual([]);
@@ -366,7 +470,7 @@ test.describe("Operation Omega Stage B/C Browser Acceptance", () => {
     }
   });
 
-  test("Protected Demo Auth: non-dismissible modal, invalid token rejection, HttpOnly session unlock, reload persistence, sign out, and Axe WCAG 2.2 AA", async ({
+  test("Protected Demo Auth: unauthenticated PWA 200 vs API 401, non-dismissible modal, invalid token rejection, HttpOnly session unlock, reload persistence, sign out clears state, and Axe WCAG 2.2 AA", async ({
     page,
     request,
   }) => {
@@ -378,6 +482,16 @@ test.describe("Operation Omega Stage B/C Browser Acceptance", () => {
       !session.auth_required || !demoToken,
       "Protected Demo Auth E2E runs only when AUTOCORE_DEMO_ACCESS_TOKEN and PLAYWRIGHT_DEMO_TOKEN are configured.",
     );
+
+    // Unauthenticated visit: PWA shell assets return 200 while private API endpoints return 401
+    for (const pwaPath of ["/manifest.webmanifest", "/sw.js", "/icons/icon-192.png"]) {
+      const pwaRes = await request.get(pwaPath);
+      expect(pwaRes.status(), `Expected 200 for ${pwaPath} in protected mode`).toBe(200);
+    }
+    for (const apiPath of ["/api/v1/contacts", "/api/v1/tasks", "/api/v1/plans"]) {
+      const apiRes = await request.get(apiPath);
+      expect(apiRes.status(), `Expected 401 for unauthenticated ${apiPath}`).toBe(401);
+    }
 
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto("/#/home");
@@ -407,12 +521,52 @@ test.describe("Operation Omega Stage B/C Browser Acceptance", () => {
     const localStorageDump = await page.evaluate(() => JSON.stringify(window.localStorage));
     expect(localStorageDump).not.toContain(demoToken);
 
+    // Create in-memory plan before sign out, then verify sign out locks browser and clears sensitive state
+    await page.getByLabel("Your instruction").fill("Add task verify protected signout cleanup");
+    await page.getByRole("button", { name: /Review my plan/i }).click();
+    await expect(page.getByRole("button", { name: /Approve all pending/i })).toBeVisible();
+
     // Reload preserves HttpOnly session cookie
     await page.reload();
     await expect(page.getByRole("dialog", { name: "Demo access required" })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
 
-    // Sign out locks browser again
+    // Create another in-memory plan and sign out -> locks browser & clears in-memory plan/draft
+    await page.getByLabel("Your instruction").fill("Add task verify signout reset");
+    await page.getByRole("button", { name: /Review my plan/i }).click();
+    await expect(page.getByRole("button", { name: /Approve all pending/i })).toBeVisible();
+
+    await page.getByRole("button", { name: "Sign out" }).click();
+    const relockDialog = page.getByRole("dialog", { name: "Demo access required" });
+    await expect(relockDialog).toBeVisible();
+
+    // Unlock again and confirm previous in-memory plan/draft was cleared
+    await relockDialog.getByLabel("Demo access token").fill(demoToken);
+    await relockDialog.getByRole("button", { name: "Unlock AutoCore" }).click();
+    await expect(relockDialog).toHaveCount(0);
+    await expect(page.getByRole("button", { name: /Approve all pending/i })).toHaveCount(0);
+    await expect(page.getByLabel("Your instruction")).toHaveValue("");
+
+    // Verify Cache Storage has zero /api/ entries
+    const cachedUrls = await page.evaluate(async () => {
+      if (!("caches" in window)) return [];
+      const urls: string[] = [];
+      for (const key of await caches.keys()) {
+        const cache = await caches.open(key);
+        for (const req of await cache.keys()) {
+          urls.push(req.url);
+        }
+      }
+      return urls;
+    });
+    for (const cachedUrl of cachedUrls) {
+      expect(new URL(cachedUrl).pathname.startsWith("/api/")).toBe(false);
+    }
+
+    // Clean up test history in protected mode
+    await request.delete("/api/v1/history", {
+      headers: { Authorization: `Bearer ${demoToken}` },
+    });
     await page.getByRole("button", { name: "Sign out" }).click();
     await expect(page.getByRole("dialog", { name: "Demo access required" })).toBeVisible();
   });

@@ -251,6 +251,7 @@ describe("Stage B Routes, Localization, Undo, Aliases & Data Portability", () =>
     const previewImportSpy = vi.spyOn(autoCoreApi, "previewImport").mockResolvedValue({
       schema_version: "1.0",
       valid: true,
+      preview_hash: "preview_hash_stage_b",
       counts: {
         contacts: { total: 2, new: 1, duplicates: 1 },
         tasks: { total: 1, new: 1, duplicates: 0 },
@@ -360,7 +361,9 @@ describe("Stage B Routes, Localization, Undo, Aliases & Data Portability", () =>
     const confirmImportDialog = await screen.findByRole("dialog", { name: /Apply import/i });
     await user.click(within(confirmImportDialog).getByRole("button", { name: /^Confirm$/i }));
 
-    expect(applyImportSpy).toHaveBeenCalledWith(bundleData, true);
+    expect(applyImportSpy).toHaveBeenCalledWith(bundleData, true, {
+      expectedPreviewHash: "preview_hash_stage_b",
+    });
     expect(await screen.findByText(/Import completed successfully/i)).toBeInTheDocument();
 
     anchorClickSpy.mockRestore();

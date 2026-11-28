@@ -800,4 +800,100 @@ describe("Stage B Home Features: Routing, Guided Mode, Voice Auth, Briefing, Con
     expect(await screen.findByText("Add calendar event: Dentist")).toBeInTheDocument();
     expect(execSpy).not.toHaveBeenCalled();
   });
+
+  it("displays 2-step ConfirmationProposal controls for affirmative Voice Confirm without auto-approving or auto-executing", async () => {
+    const plan = makePlanWithConflictAndExplanation({ conflicts: [] });
+    const approvedPlan: Plan = {
+      ...plan,
+      status: "ready",
+      status_label: "Ready to run",
+      actions: [{ ...plan.actions[0], status: "ready", status_label: "Ready to run" }],
+    };
+
+    const proposal = {
+      id: "prop_stage_b_1",
+      operation_type: "approve_all" as const,
+      decision: "approved",
+      plan_id: plan.id,
+      plan_version: 1,
+      target_action_ids: ["act_cal_1"],
+      target_record_id: null,
+      cancel_linked_reminders: false,
+      summary_en: "Approve all eligible actions in this plan.",
+      summary_hi: "इस योजना की सभी योग्य कार्रवाइयों को मंज़ूरी दें।",
+      status: "pending" as const,
+      created_at_utc: "2026-11-28T10:00:00Z",
+      expires_at_utc: "2026-11-28T10:05:00Z",
+      consumed_at_utc: null,
+    };
+
+    vi.spyOn(autoCoreApi, "routeAssistant")
+      .mockResolvedValueOnce({
+        route_type: "plan_or_correction",
+        language_detected: "en",
+        is_read_only: false,
+        requires_confirmation: true,
+        message: "Plan ready",
+        spoken_feedback: "Plan ready",
+        undo_candidates: [],
+        plan,
+      })
+      .mockResolvedValueOnce({
+        route_type: "voice_auth",
+        language_detected: "en",
+        is_read_only: true,
+        requires_confirmation: true,
+        message: "Approve all eligible actions in this plan.",
+        spoken_feedback: "Please confirm approval.",
+        voice_auth: {
+          decision: "approve_all",
+          plan_id: plan.id,
+          target_action_ids: [],
+          needs_disambiguation: false,
+          candidates: [],
+          approve_execute_separated: true,
+        },
+        undo_candidates: [],
+        plan,
+        confirmation_proposal: proposal,
+      });
+
+    const confirmSpy = vi.spyOn(autoCoreApi, "confirmProposal").mockResolvedValueOnce({
+      proposal: { ...proposal, status: "consumed", consumed_at_utc: "2026-11-28T10:01:00Z" },
+      plan: approvedPlan,
+      undo_result: null,
+      message: "Approved",
+    });
+    const approveSpy = vi.spyOn(autoCoreApi, "approvePlan");
+    const execSpy = vi.spyOn(autoCoreApi, "executePlan");
+
+    const user = userEvent.setup();
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /Review my plan/i })).toBeEnabled(),
+    );
+
+    await user.type(screen.getByLabelText(/Your instruction/i), "Dentist tomorrow 10 AM");
+    await user.click(screen.getByRole("button", { name: /Review my plan/i }));
+
+    await user.click(await screen.findByRole("button", { name: /Voice Confirm/i }));
+    await user.type(
+      screen.getByLabelText(/Recognized confirmation transcript/i),
+      "Yes approve all",
+    );
+    await user.click(screen.getByRole("button", { name: /Submit voice decision/i }));
+
+    expect(await screen.findByText(/Confirm pending voice decision/i)).toBeInTheDocument();
+    expect(screen.getByText("Yes approve all")).toBeInTheDocument();
+    expect(screen.getByText(/Bound to plan plan_stage_b \(v1\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Expires at/i)).toBeInTheDocument();
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(approveSpy).not.toHaveBeenCalled();
+    expect(execSpy).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: /Confirm decision/i }));
+    expect(confirmSpy).toHaveBeenCalledWith("prop_stage_b_1", undefined);
+    expect(await screen.findByRole("button", { name: /Run approved actions/i })).toBeEnabled();
+    expect(execSpy).not.toHaveBeenCalled();
+  });
 });

@@ -1,9 +1,12 @@
-import { useCallback, useMemo, useRef, useState } from "react";
-import { ApiError, autoCoreApi } from "../api/client";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ApiError, autoCoreApi, subscribeUnauthenticated } from "../api/client";
 import type {
   AssistantRetrievalPayload,
   AssistantRouteResponse,
   AssistantVoiceAuthPayload,
+  ConfirmationActionResponse,
+  ConfirmationConfirmRequest,
+  ConfirmationProposalResponse,
   DailyBriefingResponse,
   InputSource,
   InterpretResponse,
@@ -26,11 +29,15 @@ export type PendingMutationType =
   | "refreshing"
   | "invoking_template"
   | "undoing"
-  | "voice_confirming";
+  | "voice_confirming"
+  | "confirming_proposal"
+  | "cancelling_proposal"
+  | "renewing_proposal";
 
 export interface VoiceAuthFeedbackState {
   transcript: string;
   payload: AssistantVoiceAuthPayload | null;
+  pendingProposal: ConfirmationProposalResponse | null;
   message: string;
   rejectedReason: string | null;
   spokenFeedback: string;
@@ -113,6 +120,8 @@ export function usePlanWorkflow() {
   const startupBriefingAttemptedRef = useRef<boolean>(false);
   const activePlanRef = useRef<Plan | null>(null);
   activePlanRef.current = activePlan;
+  const voiceAuthStateRef = useRef<VoiceAuthFeedbackState | null>(null);
+  voiceAuthStateRef.current = voiceAuthState;
 
   const applyAuthoritativePlan = useCallback((nextPlan: Plan) => {
     const prev = activePlanRef.current;
@@ -120,6 +129,10 @@ export function usePlanWorkflow() {
       setPreviousPlanSnapshot(prev);
     } else if (!prev || prev.id !== nextPlan.id) {
       setPreviousPlanSnapshot(null);
+    }
+    if (!prev || prev.id !== nextPlan.id || prev.current_version !== nextPlan.current_version) {
+      voiceAuthStateRef.current = null;
+      setVoiceAuthState(null);
     }
     activePlanRef.current = nextPlan;
     setActivePlan(nextPlan);
@@ -136,6 +149,8 @@ export function usePlanWorkflow() {
 
   const handleStalePlanConflict = useCallback(
     async (planId: string, seq: number): Promise<boolean> => {
+      voiceAuthStateRef.current = null;
+      setVoiceAuthState(null);
       try {
         const latest = await autoCoreApi.getPlan(planId);
         if (seq !== seqRef.current) return false;
@@ -256,6 +271,8 @@ export function usePlanWorkflow() {
           setNavigationNotice(null);
 
           if (routeRes.route_type === "navigate") {
+            voiceAuthStateRef.current = null;
+            setVoiceAuthState(null);
             const target = routeRes.navigate?.target;
             if (target && typeof window !== "undefined") {
               const targetHash = `#/${target}`;
@@ -308,18 +325,22 @@ export function usePlanWorkflow() {
           }
 
           if (routeRes.route_type === "voice_auth") {
-            setVoiceAuthState({
-              transcript: params.text,
-              payload: routeRes.voice_auth ?? null,
-              message: routeRes.message,
-              rejectedReason: routeRes.rejection_reason ?? null,
-              spokenFeedback: routeRes.spoken_feedback,
-            });
+            // Do not assume the plan was mutated yet: store server confirmation_proposal for explicit 2-step confirm.
             if (routeRes.plan) {
               applyAuthoritativePlan(routeRes.plan);
             }
+            const nextVoiceState: VoiceAuthFeedbackState = {
+              transcript: params.text,
+              payload: routeRes.voice_auth ?? null,
+              pendingProposal: routeRes.confirmation_proposal ?? null,
+              message: routeRes.message,
+              rejectedReason: routeRes.rejection_reason ?? null,
+              spokenFeedback: routeRes.spoken_feedback,
+            };
+            voiceAuthStateRef.current = nextVoiceState;
+            setVoiceAuthState(nextVoiceState);
             return {
-              outcome: "approval_recorded",
+              outcome: routeRes.confirmation_proposal || routeRes.rejection_reason ? "plan_updated" : "approval_recorded",
               message: routeRes.message,
               spoken_feedback: routeRes.spoken_feedback,
               plan: routeRes.plan ?? null,
@@ -348,10 +369,14 @@ export function usePlanWorkflow() {
           setLastInterpretResponse(synthInterpret);
           if (synthInterpret.plan) {
             applyAuthoritativePlan(synthInterpret.plan);
+            voiceAuthStateRef.current = null;
+            setVoiceAuthState(null);
           } else if (synthInterpret.outcome === "plan_cancelled") {
             setPreviousPlanSnapshot(null);
             setActivePlan(null);
             setSelectedActionIds([]);
+            voiceAuthStateRef.current = null;
+            setVoiceAuthState(null);
           }
           return synthInterpret;
         } catch (err) {
@@ -380,6 +405,18 @@ export function usePlanWorkflow() {
       timezone: string;
       inputSource?: InputSource;
     }): Promise<AssistantRouteResponse | null> => {
+      if (
+        typeof window !== "undefined" &&
+        "speechSynthesis" in window &&
+        typeof window.speechSynthesis?.cancel === "function"
+      ) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // Ignore speech synthesis cancellation failures
+        }
+      }
+
       const currentPlan = activePlanRef.current;
       if (!currentPlan) return null;
       const planId = currentPlan.id;
@@ -400,18 +437,20 @@ export function usePlanWorkflow() {
           if (seq !== seqRef.current) return null;
 
           setLastRouteResponse(routeRes);
-          setVoiceAuthState({
-            transcript: params.text,
-            payload: routeRes.voice_auth ?? null,
-            message: routeRes.message,
-            rejectedReason: routeRes.rejection_reason ?? null,
-            spokenFeedback: routeRes.spoken_feedback,
-          });
-
           if (routeRes.plan) {
             setLastInterpretResponse(null);
             applyAuthoritativePlan(routeRes.plan);
           }
+          const nextVoiceState: VoiceAuthFeedbackState = {
+            transcript: params.text,
+            payload: routeRes.voice_auth ?? null,
+            pendingProposal: routeRes.confirmation_proposal ?? null,
+            message: routeRes.message,
+            rejectedReason: routeRes.rejection_reason ?? null,
+            spokenFeedback: routeRes.spoken_feedback,
+          };
+          voiceAuthStateRef.current = nextVoiceState;
+          setVoiceAuthState(nextVoiceState);
           return routeRes;
         } catch (err) {
           if (seq !== seqRef.current) return null;
@@ -436,6 +475,189 @@ export function usePlanWorkflow() {
     [applyAuthoritativePlan, handleStalePlanConflict, runSerializedMutation],
   );
 
+  const confirmPendingProposal = useCallback(
+    async (body?: ConfirmationConfirmRequest): Promise<ConfirmationActionResponse | null> => {
+      const proposal = voiceAuthStateRef.current?.pendingProposal;
+      if (!proposal) return null;
+
+      return runSerializedMutation("confirming_proposal", proposal.id, async (seq) => {
+        try {
+          const res = await autoCoreApi.confirmProposal(proposal.id, body);
+          if (seq !== seqRef.current) return null;
+
+          voiceAuthStateRef.current = null;
+          setVoiceAuthState(null);
+
+          if (res.plan) {
+            setLastInterpretResponse(null);
+            applyAuthoritativePlan(res.plan);
+            if (
+              res.proposal.operation_type === "approve_all" ||
+              res.proposal.operation_type === "approve_action" ||
+              res.proposal.operation_type === "execute_plan" ||
+              res.proposal.operation_type === "cancel_plan"
+            ) {
+              setSelectedActionIds([]);
+            }
+          }
+
+          if (res.undo_result) {
+            const targetId = res.undo_result.action_id;
+            if (res.undo_result.status === "completed") {
+              setRevertedActionIds((prev) =>
+                prev.includes(targetId) ? prev : [...prev, targetId],
+              );
+              setUndoCandidatesPrompt((prev) =>
+                prev.filter((item) => item.action_id !== targetId),
+              );
+              setUndoResultNotice({
+                variant: "success",
+                message:
+                  res.undo_result.summary || res.undo_result.explanation || res.message,
+              });
+            } else if (res.undo_result.status === "already_reverted") {
+              setRevertedActionIds((prev) =>
+                prev.includes(targetId) ? prev : [...prev, targetId],
+              );
+              setUndoResultNotice({
+                variant: "info",
+                message: res.undo_result.explanation || res.message,
+              });
+            } else {
+              setUndoResultNotice({
+                variant: "warning",
+                message:
+                  res.undo_result.explanation ||
+                  res.undo_result.reason_code ||
+                  res.message,
+              });
+            }
+          }
+
+          return res;
+        } catch (err) {
+          if (seq !== seqRef.current) return null;
+          if (err instanceof ApiError && err.isStalePlanVersion && activePlanRef.current) {
+            await handleStalePlanConflict(activePlanRef.current.id, seq);
+            return null;
+          }
+          if (err instanceof ApiError && err.code === "CONFIRMATION_EXPIRED") {
+            setVoiceAuthState((prev) =>
+              prev?.pendingProposal
+                ? {
+                    ...prev,
+                    pendingProposal: { ...prev.pendingProposal, status: "expired" },
+                  }
+                : prev,
+            );
+          } else if (
+            err instanceof ApiError &&
+            (err.code === "CONFIRMATION_NOT_PENDING" ||
+              err.code === "CONFIRMATION_PARAMS_CHANGED" ||
+              err.code === "CONFIRMATION_TARGET_MISSING" ||
+              err.code === "CONFIRMATION_TARGET_MISMATCH")
+          ) {
+            setVoiceAuthState((prev) =>
+              prev ? { ...prev, pendingProposal: null } : null,
+            );
+          }
+          setError(
+            err instanceof ApiError
+              ? err
+              : new ApiError({
+                  status: 0,
+                  code: "CONFIRM_PROPOSAL_FAILED",
+                  message: "Could not confirm this pending decision.",
+                  recoverable: true,
+                }),
+          );
+          return null;
+        }
+      });
+    },
+    [applyAuthoritativePlan, handleStalePlanConflict, runSerializedMutation],
+  );
+
+  const cancelPendingProposal = useCallback(async (): Promise<ConfirmationProposalResponse | null> => {
+    const proposal = voiceAuthStateRef.current?.pendingProposal;
+    if (!proposal) {
+      voiceAuthStateRef.current = null;
+      setVoiceAuthState(null);
+      return null;
+    }
+
+    return runSerializedMutation("cancelling_proposal", proposal.id, async (seq) => {
+      try {
+        const cancelled = await autoCoreApi.cancelProposal(proposal.id);
+        if (seq !== seqRef.current) return null;
+        voiceAuthStateRef.current = null;
+        setVoiceAuthState(null);
+        return cancelled;
+      } catch (err) {
+        if (seq !== seqRef.current) return null;
+        if (err instanceof ApiError && err.code === "CONFIRMATION_ALREADY_CONSUMED") {
+          voiceAuthStateRef.current = null;
+          setVoiceAuthState(null);
+        }
+        setError(
+          err instanceof ApiError
+            ? err
+            : new ApiError({
+                status: 0,
+                code: "CANCEL_PROPOSAL_FAILED",
+                message: "Could not cancel this pending confirmation.",
+                recoverable: true,
+              }),
+        );
+        return null;
+      }
+    });
+  }, [runSerializedMutation]);
+
+  const renewPendingProposal = useCallback(async (): Promise<ConfirmationProposalResponse | null> => {
+    const proposal = voiceAuthStateRef.current?.pendingProposal;
+    if (!proposal) return null;
+
+    return runSerializedMutation("renewing_proposal", proposal.id, async (seq) => {
+      try {
+        const renewed = await autoCoreApi.renewProposal(proposal.id);
+        if (seq !== seqRef.current) return null;
+        setVoiceAuthState((prev) =>
+          prev
+            ? {
+                ...prev,
+                pendingProposal: renewed,
+                rejectedReason: null,
+              }
+            : null,
+        );
+        return renewed;
+      } catch (err) {
+        if (seq !== seqRef.current) return null;
+        if (err instanceof ApiError && err.isStalePlanVersion && activePlanRef.current) {
+          await handleStalePlanConflict(activePlanRef.current.id, seq);
+          return null;
+        }
+        if (err instanceof ApiError && err.code === "CONFIRMATION_NOT_RENEWABLE") {
+          setVoiceAuthState((prev) =>
+            prev ? { ...prev, pendingProposal: null } : null,
+          );
+        }
+        setError(
+          err instanceof ApiError
+            ? err
+            : new ApiError({
+                status: 0,
+                code: "RENEW_PROPOSAL_FAILED",
+                message: "Could not renew this confirmation proposal.",
+                recoverable: true,
+              }),
+        );
+        return null;
+      }
+    });
+  }, [handleStalePlanConflict, runSerializedMutation]);
+
   const invokeTemplate = useCallback(
     async (templateId: string, timezone: string): Promise<InterpretResponse | null> => {
       const sessionToSend = activePlanRef.current?.session_id ?? null;
@@ -449,6 +671,8 @@ export function usePlanWorkflow() {
           setLastRouteResponse(null);
           setLastInterpretResponse(response);
           setLastErrorOrigin(null);
+          voiceAuthStateRef.current = null;
+          setVoiceAuthState(null);
           if (response.plan) {
             applyAuthoritativePlan(response.plan);
           }
@@ -519,6 +743,8 @@ export function usePlanWorkflow() {
           if (seq !== seqRef.current) return null;
 
           if (res.status === "completed") {
+            voiceAuthStateRef.current = null;
+            setVoiceAuthState(null);
             setRevertedActionIds((prev) =>
               prev.includes(params.actionId) ? prev : [...prev, params.actionId],
             );
@@ -627,6 +853,8 @@ export function usePlanWorkflow() {
           );
           if (seq !== seqRef.current) return null;
           setLastInterpretResponse(null);
+          voiceAuthStateRef.current = null;
+          setVoiceAuthState(null);
           applyAuthoritativePlan(updated);
           return updated;
         } catch (err) {
@@ -662,6 +890,8 @@ export function usePlanWorkflow() {
           const updated = await autoCoreApi.editAction(planId, actionId, planVersion, params);
           if (seq !== seqRef.current) return null;
           setLastInterpretResponse(null);
+          voiceAuthStateRef.current = null;
+          setVoiceAuthState(null);
           applyAuthoritativePlan(updated);
           return updated;
         } catch (err) {
@@ -697,6 +927,8 @@ export function usePlanWorkflow() {
           const updated = await autoCoreApi.removeAction(planId, actionId, planVersion);
           if (seq !== seqRef.current) return null;
           setLastInterpretResponse(null);
+          voiceAuthStateRef.current = null;
+          setVoiceAuthState(null);
           applyAuthoritativePlan(updated);
           return updated;
         } catch (err) {
@@ -743,6 +975,8 @@ export function usePlanWorkflow() {
           );
           if (seq !== seqRef.current) return null;
           setLastInterpretResponse(null);
+          voiceAuthStateRef.current = null;
+          setVoiceAuthState(null);
           applyAuthoritativePlan(updated);
           if (decision === "approved") {
             setSelectedActionIds([]);
@@ -781,6 +1015,8 @@ export function usePlanWorkflow() {
           const updated = await autoCoreApi.executePlan(planId, planVersion, actionIds ?? null);
           if (seq !== seqRef.current) return null;
           setLastInterpretResponse(null);
+          voiceAuthStateRef.current = null;
+          setVoiceAuthState(null);
           applyAuthoritativePlan(updated);
           setSelectedActionIds([]);
           return updated;
@@ -842,6 +1078,8 @@ export function usePlanWorkflow() {
           const updated = await autoCoreApi.retryAction(planId, actionId, planVersion);
           if (seq !== seqRef.current) return null;
           setLastInterpretResponse(null);
+          voiceAuthStateRef.current = null;
+          setVoiceAuthState(null);
           applyAuthoritativePlan(updated);
           return updated;
         } catch (err) {
@@ -892,12 +1130,17 @@ export function usePlanWorkflow() {
     setUndoCandidatesPrompt([]);
     setUndoPromptMessage(null);
   }, []);
-  const clearVoiceAuthState = useCallback(() => setVoiceAuthState(null), []);
+  const clearVoiceAuthState = useCallback(() => {
+    voiceAuthStateRef.current = null;
+    setVoiceAuthState(null);
+  }, []);
 
   const resetWorkflow = useCallback(() => {
     seqRef.current += 1;
     lockRef.current = false;
     lastSpokenKeyRef.current = null;
+    activePlanRef.current = null;
+    voiceAuthStateRef.current = null;
     setActivePlan(null);
     setPreviousPlanSnapshot(null);
     setLastInterpretResponse(null);
@@ -914,6 +1157,25 @@ export function usePlanWorkflow() {
     setInstructionDraft("");
     setTextOrigin("manual_text");
   }, []);
+
+  const clearSensitiveState = useCallback(() => {
+    resetWorkflow();
+    startupBriefingAttemptedRef.current = false;
+    setRetrievalResult(null);
+    setBriefingData(null);
+    setBriefingError(null);
+    setUndoCandidatesPrompt([]);
+    setUndoPromptMessage(null);
+    setUndoResultNotice(null);
+    setRevertedActionIds([]);
+    setUsingWisprFlow(false);
+  }, [resetWorkflow]);
+
+  useEffect(() => {
+    return subscribeUnauthenticated(() => {
+      clearSensitiveState();
+    });
+  }, [clearSensitiveState]);
 
   const diffSummary = useMemo(
     () => (activePlan ? computePlanDiff(previousPlanSnapshot, activePlan) : null),
@@ -955,6 +1217,9 @@ export function usePlanWorkflow() {
     setUsingWisprFlow,
     interpret,
     submitVoiceConfirmation,
+    confirmPendingProposal,
+    cancelPendingProposal,
+    renewPendingProposal,
     invokeTemplate,
     fetchDailyBriefing,
     performUndo,
@@ -973,6 +1238,7 @@ export function usePlanWorkflow() {
     clearUndoPrompt,
     clearVoiceAuthState,
     resetWorkflow,
+    clearSensitiveState,
   };
 }
 

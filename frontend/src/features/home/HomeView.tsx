@@ -78,7 +78,26 @@ export function HomeView() {
   instructionDraftRef.current = instructionDraft;
   const transcribeControllerRef = useRef<AbortController | null>(null);
   const recordTargetRef = useRef<"composer" | "voice_confirm">("composer");
+  const prevVoiceAuthRef = useRef<boolean>(false);
   const wisprCheckboxId = useId();
+
+  useEffect(() => {
+    if (needsUnlock) {
+      setVoiceConfirmTranscript("");
+      setPendingTranscript(null);
+      setTranscriptionAlert(null);
+      setFieldError(null);
+      setGuidedEditingInstruction(false);
+    }
+  }, [needsUnlock]);
+
+  useEffect(() => {
+    const hasVoiceAuth = Boolean(workflow.voiceAuthState);
+    if (prevVoiceAuthRef.current && !hasVoiceAuth) {
+      setVoiceConfirmTranscript("");
+    }
+    prevVoiceAuthRef.current = hasVoiceAuth;
+  }, [workflow.voiceAuthState]);
 
   const planKey = activePlan
     ? `${activePlan.id}:${activePlan.current_version}:${activePlan.status}`

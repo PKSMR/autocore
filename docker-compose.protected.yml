@@ -1,0 +1,35 @@
+# Protected single-user demo deployment override.
+# Usage:
+#   AUTOCORE_DEMO_ACCESS_TOKEN=<strong-random-token> docker compose -f docker-compose.yml -f docker-compose.protected.yml up --build -d
+
+services:
+  backend:
+    environment:
+      AUTOCORE_ENV: production
+      AUTOCORE_PROTECTED_DEMO_MODE: "true"
+      AUTOCORE_EXPOSE_DIAGNOSTICS: "false"
+      AUTOCORE_DEMO_ACCESS_TOKEN: "${AUTOCORE_DEMO_ACCESS_TOKEN:?AUTOCORE_DEMO_ACCESS_TOKEN must be set}"
+      AUTOCORE_DEMO_SESSION_TTL_SECONDS: "${AUTOCORE_DEMO_SESSION_TTL_SECONDS:-28800}"
+      AUTOCORE_CONFIRMATION_TTL_SECONDS: "${AUTOCORE_CONFIRMATION_TTL_SECONDS:-300}"
+      AUTOCORE_ALLOWED_ORIGINS: "${AUTOCORE_ALLOWED_ORIGINS:-http://127.0.0.1:8000,http://localhost:8000}"
+      AUTOCORE_ALLOWED_HOSTS: "${AUTOCORE_ALLOWED_HOSTS:-127.0.0.1,localhost}"
+      AUTOCORE_TRUSTED_PROXY_HEADERS: "${AUTOCORE_TRUSTED_PROXY_HEADERS:-false}"
+      AUTOCORE_TRUSTED_PROXY_IPS: "${AUTOCORE_TRUSTED_PROXY_IPS:-}"
+    volumes:
+      - autocore_demo_data:/app/data
+      - ./models:/app/models:ro
+    networks:
+      - autocore_edge
+      - autocore_internal
+
+  llm:
+    networks:
+      - autocore_internal
+
+networks:
+  autocore_edge:
+  autocore_internal:
+    internal: true
+
+volumes:
+  autocore_demo_data:

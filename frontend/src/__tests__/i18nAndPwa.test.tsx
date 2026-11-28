@@ -310,8 +310,12 @@ describe("Stage B i18n, AccessibilityContext, Speech Synthesis & PWA Shell", () 
     expect(svgText).toContain("<svg");
   });
 
-  it("enforces sw.js skip rules: caches static shell/assets only and never caches /api/*, .ics, or POST mutations", async () => {
+  it("enforces sw.js skip rules: caches static shell/assets only, preserves unrelated caches, skips redirected responses, and never caches /api/*, .ics, or POST mutations", async () => {
     const swSource = fs.readFileSync(path.join(FRONTEND_ROOT, "public", "sw.js"), "utf8");
+    expect(swSource).toContain('const CACHE_PREFIX = "autocore-shell-";');
+    expect(swSource).toContain('const CACHE_NAME = "autocore-shell-v2";');
+    expect(swSource).toContain("!response.redirected");
+
     const listeners = new Map<string, (event: unknown) => void>();
     const cachePut = vi.fn(async () => {});
     const cacheAddAll = vi.fn(async () => {});
@@ -333,15 +337,32 @@ describe("Stage B i18n, AccessibilityContext, Speech Synthesis & PWA Shell", () 
         match: cacheMatch,
         put: cachePut,
       })),
-      keys: vi.fn(async () => ["autocore-shell-v0", "autocore-shell-v1"]),
+      keys: vi.fn(async () => [
+        "autocore-shell-v0",
+        "autocore-shell-v1",
+        "autocore-shell-v2",
+        "unrelated-origin-cache",
+        "workbox-precache-v2",
+      ]),
       delete: cachesDelete,
     };
 
-    const sandboxFetch = vi.fn(async () => ({
-      ok: true,
-      type: "basic",
-      clone: () => ({ ok: true }),
-    }));
+    const sandboxFetch = vi.fn(async (req: { url?: string }) => {
+      if (req?.url?.includes("redirected")) {
+        return {
+          ok: true,
+          redirected: true,
+          type: "basic",
+          clone: () => ({ ok: true }),
+        };
+      }
+      return {
+        ok: true,
+        redirected: false,
+        type: "basic",
+        clone: () => ({ ok: true }),
+      };
+    });
 
     vm.runInNewContext(swSource, {
       self: sandboxSelf,
@@ -362,14 +383,17 @@ describe("Stage B i18n, AccessibilityContext, Speech Synthesis & PWA Shell", () 
       expect.arrayContaining(["/", "/index.html", "/manifest.webmanifest", "/icons/icon-192.png"]),
     );
 
-    // Activate deletes stale caches
+    // Activate deletes ONLY stale autocore-shell-* caches and preserves current + unrelated caches
     const activatePromises: Promise<unknown>[] = [];
     listeners.get("activate")?.({
       waitUntil: (p: Promise<unknown>) => activatePromises.push(p),
     });
     await Promise.all(activatePromises);
     expect(cachesDelete).toHaveBeenCalledWith("autocore-shell-v0");
-    expect(cachesDelete).not.toHaveBeenCalledWith("autocore-shell-v1");
+    expect(cachesDelete).toHaveBeenCalledWith("autocore-shell-v1");
+    expect(cachesDelete).not.toHaveBeenCalledWith("autocore-shell-v2");
+    expect(cachesDelete).not.toHaveBeenCalledWith("unrelated-origin-cache");
+    expect(cachesDelete).not.toHaveBeenCalledWith("workbox-precache-v2");
 
     const fetchHandler = listeners.get("fetch")!;
 
@@ -389,6 +413,18 @@ describe("Stage B i18n, AccessibilityContext, Speech Synthesis & PWA Shell", () 
       fetchHandler({ request: entry, respondWith });
       expect(respondWith).not.toHaveBeenCalled();
     }
+
+    // Must NOT cache redirected asset responses
+    let redirectedAssetPromise: Promise<unknown> | null = null;
+    fetchHandler({
+      request: { url: "http://localhost:5173/assets/redirected-abc.js", method: "GET" },
+      respondWith: (p: Promise<unknown>) => {
+        redirectedAssetPromise = p;
+      },
+    });
+    expect(redirectedAssetPromise).not.toBeNull();
+    await redirectedAssetPromise;
+    expect(cachePut).not.toHaveBeenCalled();
 
     // Must handle versioned static asset GET
     let assetResponsePromise: Promise<unknown> | null = null;

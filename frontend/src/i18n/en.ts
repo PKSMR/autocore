@@ -162,6 +162,19 @@ export const en = {
   "route.voiceAuthPrompt": "Voice authorization awaits your explicit approval or cancellation.",
   "route.voiceAuthRejected": "Voice authorization rejected for safety.",
 
+  // --- 2-Step Confirmation Proposals ---
+  "voiceConfirm.proposalTitle": "Confirm pending voice decision",
+  "voiceConfirm.transcriptLabel": "Spoken / entered transcript",
+  "voiceConfirm.boundPlanMeta": "Bound to plan {planId} (v{version})",
+  "voiceConfirm.expiresAt": "Expires at {time}",
+  "voiceConfirm.expiredNotice": "This confirmation prompt has expired. Renew the timer or cancel.",
+  "voiceConfirm.statusPending": "Awaiting confirmation",
+  "voiceConfirm.statusExpired": "Expired",
+  "voiceConfirm.confirmProposalBtn": "Confirm decision",
+  "voiceConfirm.renewProposalBtn": "Renew timer",
+  "voiceConfirm.cancelProposalBtn": "Cancel proposal",
+  "voiceConfirm.neverAutoExecutes": "Review the bound plan version and action summary above before confirming. Transcripts never auto-approve or auto-execute.",
+
   // --- Plans, Clarifications, Approvals, Execution, Conflicts, Explanations ---
   "plan.sectionTitle": "Action plan",
   "plan.versionBadge": "Plan v{version}",

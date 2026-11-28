@@ -764,6 +764,43 @@ export interface AssistantRetrievalPayload {
   [key: string]: unknown;
 }
 
+export type ConfirmationOperationType =
+  | "approve_all"
+  | "approve_action"
+  | "reject_action"
+  | "cancel_plan"
+  | "execute_plan"
+  | "undo";
+
+export interface ConfirmationProposalResponse {
+  id: string;
+  operation_type: ConfirmationOperationType;
+  decision: string;
+  plan_id?: string | null;
+  plan_version?: number | null;
+  target_action_ids: string[];
+  target_record_id?: string | null;
+  cancel_linked_reminders: boolean;
+  summary_en: string;
+  summary_hi: string;
+  status: "pending" | "consumed" | "cancelled" | "expired" | "invalidated" | (string & {});
+  created_at_utc: string;
+  expires_at_utc: string;
+  consumed_at_utc?: string | null;
+}
+
+export interface ConfirmationConfirmRequest {
+  action_ids?: string[] | null;
+  cancel_linked_reminders?: boolean | null;
+}
+
+export interface ConfirmationActionResponse {
+  proposal: ConfirmationProposalResponse;
+  plan?: PlanResponse | null;
+  undo_result?: UndoExecuteResponse | null;
+  message: string;
+}
+
 export interface AssistantRouteResponse {
   route_type: AssistantRouteType;
   language_detected: string;
@@ -781,6 +818,7 @@ export interface AssistantRouteResponse {
   record_edit?: Record<string, unknown> | null;
   interpret?: InterpretResponse | null;
   plan?: PlanResponse | null;
+  confirmation_proposal?: ConfirmationProposalResponse | null;
 }
 
 export interface BriefingAppointmentItem {
@@ -933,12 +971,14 @@ export interface CsvExportResult {
 export interface ImportPreviewResponse {
   schema_version: string;
   valid: boolean;
+  preview_hash?: string | null;
   counts: Record<string, unknown>;
   duplicates: Record<string, unknown>;
 }
 
 export interface ImportApplyResponse {
   schema_version: string;
+  preview_hash?: string | null;
   replace_existing: boolean;
   created: Record<string, number>;
   updated: Record<string, number>;
