@@ -362,6 +362,42 @@ class AssistantRouteRequest(StrictAPIModel):
     explicit_confirmation_context: bool = False
 
 
+class ConfirmationProposalResponse(BaseModel):
+    id: str
+    operation_type: Literal[
+        "approve_all",
+        "approve_action",
+        "reject_action",
+        "cancel_plan",
+        "execute_plan",
+        "undo",
+    ]
+    decision: str
+    plan_id: str | None = None
+    plan_version: int | None = None
+    target_action_ids: list[str] = Field(default_factory=list)
+    target_record_id: str | None = None
+    cancel_linked_reminders: bool = False
+    summary_en: str = ""
+    summary_hi: str = ""
+    status: str
+    created_at_utc: UTCDatetime
+    expires_at_utc: UTCDatetime
+    consumed_at_utc: UTCDatetime | None = None
+
+
+class ConfirmationConfirmRequest(StrictAPIModel):
+    action_ids: list[str] | None = None
+    cancel_linked_reminders: bool | None = None
+
+
+class ConfirmationActionResponse(BaseModel):
+    proposal: ConfirmationProposalResponse
+    plan: PlanResponse | None = None
+    undo_result: "UndoExecuteResponse | None" = None
+    message: str
+
+
 class AssistantRouteResponse(BaseModel):
     route_type: Literal[
         "navigate",
@@ -387,6 +423,7 @@ class AssistantRouteResponse(BaseModel):
     record_edit: dict[str, Any] | None = None
     interpret: InterpretResponse | None = None
     plan: PlanResponse | None = None
+    confirmation_proposal: ConfirmationProposalResponse | None = None
 
 
 class DailyBriefingResponse(BaseModel):
@@ -482,12 +519,14 @@ class UndoExecuteResponse(BaseModel):
 class ImportPreviewResponse(BaseModel):
     schema_version: str
     valid: bool
+    preview_hash: str | None = None
     counts: dict[str, Any]
     duplicates: dict[str, Any]
 
 
 class ImportApplyResponse(BaseModel):
     schema_version: str
+    preview_hash: str | None = None
     replace_existing: bool
     created: dict[str, int]
     updated: dict[str, int]

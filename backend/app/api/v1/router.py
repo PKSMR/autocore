@@ -16,21 +16,30 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 from app.connectors.local_calendar import find_calendar_conflicts, generate_ics_content
 from app.connectors.registry import get_connector_registry
 from app.core.config import Settings, get_settings
-from app.core.errors import NotFoundError, PolicyRejectionError, StalePlanVersionError, ValidationDomainError
+from app.core.errors import (
+    AutoCoreError,
+    NotFoundError,
+    PolicyRejectionError,
+    StalePlanVersionError,
+    ValidationDomainError,
+)
 from app.core.security import (
     DEMO_SESSION_COOKIE_NAME,
     DemoSessionManager,
     is_https_request,
     is_request_authenticated,
+    resolve_session_scope,
     sanitize_single_line_text,
 )
 from app.intelligence.llm_adapter import get_intelligence_service
 from app.orchestration.engine import execute_plan, record_plan_approvals, retry_failed_action
 from app.persistence.database import get_db, transactional_session
 from app.persistence.models import (
+    ActionRecord,
     CalendarEvent,
     CommandTemplate,
     CommunicationDraft,
+    ConfirmationProposalRecord,
     Contact,
     ConversationSession,
     InstallationPreference,
@@ -53,6 +62,9 @@ from app.schemas.api import (
     CapabilitiesResponse,
     ClarificationResolveRequest,
     CommunicationDraftResponse,
+    ConfirmationActionResponse,
+    ConfirmationConfirmRequest,
+    ConfirmationProposalResponse,
     ContactCreateRequest,
     ContactResponse,
     ContactUpdateRequest,
@@ -81,6 +93,14 @@ from app.schemas.api import (
 )
 from app.schemas.intelligence import IntelligenceOutput, ProposedCorrection
 from app.services.briefing import build_daily_briefing
+from app.services.confirmations import (
+    _load_target_action_ids,
+    cancel_confirmation_proposal,
+    consume_confirmation_proposal_atomic,
+    create_confirmation_proposal,
+    invalidate_proposals_for_plan,
+    renew_confirmation_proposal,
+)
 from app.services.contacts import (
     create_contact,
     delete_contact,
@@ -100,6 +120,7 @@ from app.services.portability import (
     apply_import_json,
     export_entities_csv,
     export_user_data_json,
+    parse_strict_bool,
     preview_import_json,
 )
 from app.services.retrieval import query_personal_data
@@ -478,6 +499,7 @@ def interpret_and_plan(
                 intel=intel,
                 reference_now_utc=now_utc,
             )
+            invalidate_proposals_for_plan(db, updated_plan.id)
             serialized = serialize_plan(updated_plan)
             outcome = (
                 "plan_cancelled"
@@ -533,6 +555,53 @@ def _validate_timezone_strict(tz_name: str) -> ZoneInfo:
         raise ValidationDomainError(f"Invalid timezone: {tz_name!r}.") from exc
 
 
+def _serialize_confirmation_proposal(prop: ConfirmationProposalRecord) -> ConfirmationProposalResponse:
+    return ConfirmationProposalResponse(
+        id=prop.id,
+        operation_type=prop.operation_type,  # type: ignore[arg-type]
+        decision=prop.decision,
+        plan_id=prop.plan_id,
+        plan_version=prop.plan_version,
+        target_action_ids=_load_target_action_ids(prop),
+        target_record_id=prop.target_record_id,
+        cancel_linked_reminders=prop.cancel_linked_reminders,
+        summary_en=prop.summary_en,
+        summary_hi=prop.summary_hi,
+        status=prop.status,
+        created_at_utc=prop.created_at_utc,
+        expires_at_utc=prop.expires_at_utc,
+        consumed_at_utc=prop.consumed_at_utc,
+    )
+
+
+def _voice_auth_proposal_summaries(decision: str, target_action_type: str | None) -> tuple[str, str]:
+    if decision == "approve_all":
+        return (
+            "Approve all eligible actions in this plan.",
+            "इस योजना की सभी योग्य कार्रवाइयों को मंज़ूरी दें।",
+        )
+    if decision == "cancel_plan":
+        return (
+            "Cancel this active plan.",
+            "इस सक्रिय योजना को रद्द करें।",
+        )
+    if decision == "execute_plan":
+        return (
+            "Execute approved actions in this plan.",
+            "इस योजना की स्वीकृत कार्रवाइयों को चलाएं।",
+        )
+    label = (target_action_type or "action").replace("_", " ")
+    if decision == "approve_action":
+        return (
+            f"Approve {label} in this plan.",
+            f"इस योजना में {label} को मंज़ूरी दें।",
+        )
+    return (
+        f"Reject {label} in this plan.",
+        f"इस योजना में {label} को अस्वीकार करें।",
+    )
+
+
 @router.post("/assistant/route", response_model=AssistantRouteResponse)
 def route_assistant_command(
     req: AssistantRouteRequest,
@@ -564,13 +633,14 @@ def route_assistant_command(
     active_context = build_active_plan_context(snap_plan) if has_active_plan else None
     now_utc = datetime.now(timezone.utc)
 
+    # Never trust client-supplied explicit_confirmation_context as authorization
     intel_service = get_intelligence_service()
     route_res = intel_service.route(
         clean_text,
         has_active_plan=has_active_plan,
         active_plan_id=active_plan_id,
         active_plan_summary=active_context,
-        explicit_confirmation_context=req.explicit_confirmation_context,
+        explicit_confirmation_context=False,
         reference_now_utc=now_utc,
         tz_name=tz_name,
     )
@@ -597,14 +667,9 @@ def route_assistant_command(
             search_text=route_res.retrieve.entity_query,
             timezone_name=tz_name,
             reference_now_utc=now_utc,
+            status_filter=route_res.retrieve.status_filter,
+            channel_filter=route_res.retrieve.channel_filter,
         )
-        items = list(ret["items"])
-        if route_res.retrieve.channel_filter:
-            items = [i for i in items if i.get("channel") == route_res.retrieve.channel_filter]
-        if route_res.retrieve.status_filter and route_res.retrieve.status_filter != "overdue":
-            items = [i for i in items if i.get("status") == route_res.retrieve.status_filter]
-        ret["items"] = items
-        ret["total_count"] = len(items)
         db.rollback()
         msg = ret["summary_hi"] if route_res.language_detected == "hi" else ret["summary_en"]
         return AssistantRouteResponse(
@@ -637,39 +702,89 @@ def route_assistant_command(
         )
 
     if route_res.route_type == "undo" and route_res.undo is not None:
-        eligible = list_eligible_undo_targets(db)
-        if route_res.undo.target_type != "last_action":
-            filtered = [e for e in eligible if e.get("target_type") == route_res.undo.target_type]
-            if filtered:
-                eligible = filtered
-        if route_res.undo.entity_query:
-            ql = route_res.undo.entity_query.lower()
-            q_filtered = [
-                e
-                for e in eligible
-                if ql in str(e.get("target_title") or "").lower()
-                or ql in str(e.get("human_title") or "").lower()
-            ]
-            if q_filtered:
-                eligible = q_filtered
-        db.rollback()
+        eligible = list_eligible_undo_targets(
+            db,
+            target_type=route_res.undo.target_type,
+            entity_query=route_res.undo.entity_query,
+        )
+        proposal_resp: ConfirmationProposalResponse | None = None
+        if eligible:
+            top = eligible[0]
+            top_action = db.get(ActionRecord, top["action_id"])
+            expected_rev = (
+                (
+                    top_action.updated_at.replace(tzinfo=timezone.utc)
+                    if top_action.updated_at.tzinfo is None
+                    else top_action.updated_at.astimezone(timezone.utc)
+                ).isoformat()
+                if top_action is not None
+                else None
+            )
+            session_scope = resolve_session_scope(request, settings, _demo_auth(request))
+            db.rollback()
+            with transactional_session(db):
+                prop = create_confirmation_proposal(
+                    db,
+                    session_scope=session_scope,
+                    operation_type="undo",
+                    decision="undo",
+                    target_record_id=top["action_id"],
+                    expected_record_revision=expected_rev,
+                    summary_en=f"Undo {top.get('human_title') or top['target_type']}.",
+                    summary_hi=f"{top.get('human_title') or top['target_type']} को वापस लें।",
+                    ttl_seconds=settings.confirmation_ttl_seconds,
+                    now_utc=now_utc,
+                )
+                proposal_resp = _serialize_confirmation_proposal(prop)
+        else:
+            db.rollback()
         msg = (
-            f"Found {len(eligible)} eligible action(s) to undo. Confirm the target to execute undo."
+            f"Found {len(eligible)} eligible action(s) to undo. Confirm the proposal to execute undo."
             if eligible
-            else "No recent completed actions are currently eligible for bounded undo."
+            else "No matching recent completed actions are currently eligible for bounded undo."
         )
         return AssistantRouteResponse(
             route_type="undo",
             language_detected=route_res.language_detected,
             is_read_only=True,
-            requires_confirmation=True,
+            requires_confirmation=bool(eligible),
             message=msg,
             spoken_feedback=msg,
             undo=route_res.undo.model_dump(),
             undo_candidates=eligible,
+            confirmation_proposal=proposal_resp,
         )
 
     if route_res.route_type == "voice_auth" and route_res.voice_auth is not None:
+        va = route_res.voice_auth
+        va_dict = va.model_dump()
+        if va.decision == "rejected":
+            serialized_ro: PlanResponse | None = None
+            if req.active_plan_id:
+                bound_plan = db.get(Plan, req.active_plan_id)
+                if bound_plan is None:
+                    raise NotFoundError("Plan", req.active_plan_id)
+                if (
+                    req.active_plan_version is not None
+                    and bound_plan.current_version != req.active_plan_version
+                ):
+                    raise StalePlanVersionError(req.active_plan_version, bound_plan.current_version)
+                serialized_ro = serialize_plan(bound_plan)
+            db.rollback()
+            msg = va.rejected_reason or route_res.rejection_reason or "Voice authorization rejected."
+            return AssistantRouteResponse(
+                route_type="voice_auth",
+                language_detected=route_res.language_detected,
+                is_read_only=True,
+                requires_confirmation=False,
+                message=msg,
+                spoken_feedback=msg,
+                rejection_reason=msg,
+                voice_auth=va_dict,
+                plan=serialized_ro,
+                confirmation_proposal=None,
+            )
+
         if not req.active_plan_id or req.active_plan_version is None:
             raise ValidationDomainError(
                 "Voice authorization requires explicit active_plan_id and active_plan_version."
@@ -680,25 +795,8 @@ def route_assistant_command(
         if bound_plan.current_version != req.active_plan_version:
             raise StalePlanVersionError(req.active_plan_version, bound_plan.current_version)
 
-        va = route_res.voice_auth
-        va_dict = va.model_dump()
-        if va.decision == "rejected":
-            serialized_ro = serialize_plan(bound_plan)
-            db.rollback()
-            msg = va.rejected_reason or route_res.rejection_reason or "Voice authorization rejected."
-            return AssistantRouteResponse(
-                route_type="voice_auth",
-                language_detected=route_res.language_detected,
-                is_read_only=True,
-                requires_confirmation=True,
-                message=msg,
-                spoken_feedback=msg,
-                rejection_reason=msg,
-                voice_auth=va_dict,
-                plan=serialized_ro,
-            )
+        serialized_ro = serialize_plan(bound_plan)
         if va.decision in {"read_again", "defer_execute"} or va.needs_disambiguation:
-            serialized_ro = serialize_plan(bound_plan)
             spoken = (
                 serialized_ro.spoken_summary
                 if va.decision == "read_again"
@@ -709,87 +807,67 @@ def route_assistant_command(
                 route_type="voice_auth",
                 language_detected=route_res.language_detected,
                 is_read_only=True,
-                requires_confirmation=va.decision != "read_again",
+                requires_confirmation=False,
                 message=spoken,
                 spoken_feedback=spoken,
                 voice_auth=va_dict,
                 plan=serialized_ro,
+                confirmation_proposal=None,
             )
 
+        # Affirmative voice_auth NEVER mutates directly; issue a server ConfirmationProposalRecord instead.
+        if va.decision == "cancel_plan":
+            target_ids: list[str] | None = [
+                a.id for a in bound_plan.actions if a.status != "cancelled"
+            ]
+            decision_val = "cancel"
+        elif va.decision == "approve_all":
+            target_ids = None
+            decision_val = "approved"
+        elif va.decision == "execute_plan":
+            target_ids = None
+            decision_val = "execute"
+        elif va.decision == "approve_action":
+            target_ids = list(va.target_action_ids)
+            decision_val = "approved"
+        else:
+            target_ids = list(va.target_action_ids)
+            decision_val = "rejected"
+
+        sum_en, sum_hi = _voice_auth_proposal_summaries(va.decision, va.target_action_type)
+        session_scope = resolve_session_scope(request, settings, _demo_auth(request))
+        plan_id_bound = bound_plan.id
+        plan_ver_bound = bound_plan.current_version
         db.rollback()
-        if va.decision == "execute_plan":
-            plan_exec = db.get(Plan, req.active_plan_id)
-            if plan_exec is None:
-                raise NotFoundError("Plan", req.active_plan_id)
-            updated = execute_plan(
-                db=db,
-                plan=plan_exec,
-                expected_plan_version=req.active_plan_version,
-            )
-            if db.in_transaction():
-                db.commit()
-            serialized_after = serialize_plan(updated)
-            return AssistantRouteResponse(
-                route_type="voice_auth",
-                language_detected=route_res.language_detected,
-                is_read_only=False,
-                requires_confirmation=False,
-                message=serialized_after.spoken_summary,
-                spoken_feedback=serialized_after.spoken_summary,
-                voice_auth=va_dict,
-                plan=serialized_after,
-            )
 
         with transactional_session(db):
-            plan_mut = db.get(Plan, req.active_plan_id)
-            if plan_mut is None:
-                raise NotFoundError("Plan", req.active_plan_id)
-            if va.decision == "cancel_plan":
-                cancel_intel = IntelligenceOutput(
-                    kind="correction",
-                    interpretation_mode="deterministic_fallback",
-                    language_detected=route_res.language_detected,  # type: ignore[arg-type]
-                    summary="Cancel the pending plan.",
-                    corrections=[ProposedCorrection(operation="cancel_plan", target_hint="all")],
-                )
-                updated, _ = apply_corrections_to_plan(
-                    db=db,
-                    plan=plan_mut,
-                    source_text=clean_text,
-                    intel=cancel_intel,
-                    reference_now_utc=now_utc,
-                )
-            elif va.decision == "approve_all":
-                updated = record_plan_approvals(
-                    db=db,
-                    plan=plan_mut,
-                    expected_plan_version=req.active_plan_version,
-                    action_ids=None,
-                    decision="approved",
-                    approved_via="voice_in_context",
-                )
-            else:
-                decision_val = "approved" if va.decision == "approve_action" else "rejected"
-                updated = record_plan_approvals(
-                    db=db,
-                    plan=plan_mut,
-                    expected_plan_version=req.active_plan_version,
-                    action_ids=va.target_action_ids,
-                    decision=decision_val,
-                    approved_via="voice_in_context",
-                )
-            serialized_after = serialize_plan(updated)
-            spoken_after = route_res.spoken_feedback or serialized_after.spoken_summary
-            return AssistantRouteResponse(
-                route_type="voice_auth",
-                language_detected=route_res.language_detected,
-                is_read_only=False,
-                requires_confirmation=True,
-                message=spoken_after,
-                spoken_feedback=spoken_after,
-                voice_auth=va_dict,
-                plan=serialized_after,
+            prop = create_confirmation_proposal(
+                db,
+                session_scope=session_scope,
+                operation_type=va.decision,
+                decision=decision_val,
+                plan_id=plan_id_bound,
+                plan_version=plan_ver_bound,
+                target_action_ids=target_ids,
+                summary_en=sum_en,
+                summary_hi=sum_hi,
+                ttl_seconds=settings.confirmation_ttl_seconds,
+                now_utc=now_utc,
             )
+            prop_resp = _serialize_confirmation_proposal(prop)
+
+        spoken_prop = route_res.spoken_feedback or sum_en
+        return AssistantRouteResponse(
+            route_type="voice_auth",
+            language_detected=route_res.language_detected,
+            is_read_only=True,
+            requires_confirmation=True,
+            message=spoken_prop,
+            spoken_feedback=spoken_prop,
+            voice_auth=va_dict,
+            plan=serialized_ro,
+            confirmation_proposal=prop_resp,
+        )
 
     # Rejection guard for bare affirmations outside explicit confirmation context or missing active plan
     if route_res.rejection_reason:
@@ -828,6 +906,162 @@ def route_assistant_command(
         interpret=plan_result,
         plan=plan_result.plan,
     )
+
+
+# --- Server-Controlled Confirmation Proposals ---
+
+
+@router.post("/confirmations/{proposal_id}/confirm", response_model=ConfirmationActionResponse)
+def confirm_proposal_endpoint(
+    proposal_id: str,
+    request: Request,
+    req: ConfirmationConfirmRequest = Body(default_factory=ConfirmationConfirmRequest),
+    db: Session = Depends(get_db),
+) -> ConfirmationActionResponse:
+    settings = _app_settings(request)
+    session_scope = resolve_session_scope(request, settings, _demo_auth(request))
+    now_utc = datetime.now(timezone.utc)
+
+    with transactional_session(db):
+        consumed = consume_confirmation_proposal_atomic(
+            db,
+            proposal_id,
+            session_scope,
+            now_utc=now_utc,
+            expected_action_ids=req.action_ids,
+        )
+        op = consumed.operation_type
+        bound_action_ids = _load_target_action_ids(consumed)
+        plan_id = consumed.plan_id
+        plan_version = consumed.plan_version
+        target_record_id = consumed.target_record_id
+        cancel_linked = (
+            req.cancel_linked_reminders
+            if req.cancel_linked_reminders is not None
+            else consumed.cancel_linked_reminders
+        )
+
+        if op == "undo":
+            if not target_record_id:
+                raise ValidationDomainError("Undo confirmation proposal is missing target_record_id.")
+            undo_res = execute_compensating_undo(
+                db,
+                action_id=target_record_id,
+                cancel_linked_reminders=cancel_linked,
+            )
+            prop_resp = _serialize_confirmation_proposal(consumed)
+            return ConfirmationActionResponse(
+                proposal=prop_resp,
+                undo_result=UndoExecuteResponse(**undo_res),
+                message=undo_res.get("summary") or undo_res.get("explanation") or "Undo processed.",
+            )
+
+        if op != "execute_plan":
+            if not plan_id or plan_version is None:
+                raise ValidationDomainError("Confirmation proposal is missing plan binding.")
+            plan_mut = db.get(Plan, plan_id)
+            if plan_mut is None:
+                raise NotFoundError("Plan", plan_id)
+            if op == "cancel_plan":
+                if plan_mut.current_version != plan_version:
+                    raise StalePlanVersionError(plan_version, plan_mut.current_version)
+                cancel_intel = IntelligenceOutput(
+                    kind="correction",
+                    interpretation_mode="deterministic_fallback",
+                    language_detected="en",
+                    summary="Cancel the pending plan.",
+                    corrections=[ProposedCorrection(operation="cancel_plan", target_hint="all")],
+                )
+                updated, _ = apply_corrections_to_plan(
+                    db=db,
+                    plan=plan_mut,
+                    source_text="Cancel plan (confirmed)",
+                    intel=cancel_intel,
+                    reference_now_utc=now_utc,
+                )
+            elif op == "approve_all":
+                updated = record_plan_approvals(
+                    db=db,
+                    plan=plan_mut,
+                    expected_plan_version=plan_version,
+                    action_ids=bound_action_ids or None,
+                    decision="approved",
+                    approved_via="voice_in_context",
+                )
+            else:
+                decision_val = "approved" if op == "approve_action" else "rejected"
+                updated = record_plan_approvals(
+                    db=db,
+                    plan=plan_mut,
+                    expected_plan_version=plan_version,
+                    action_ids=bound_action_ids,
+                    decision=decision_val,
+                    approved_via="voice_in_context",
+                )
+            invalidate_proposals_for_plan(db, updated.id)
+            serialized_plan = serialize_plan(updated)
+            prop_resp = _serialize_confirmation_proposal(consumed)
+            return ConfirmationActionResponse(
+                proposal=prop_resp,
+                plan=serialized_plan,
+                message=serialized_plan.spoken_summary,
+            )
+
+    # execute_plan runs 2-phase commits after proposal consumption is durably committed
+    if not plan_id or plan_version is None:
+        raise ValidationDomainError("Execute confirmation proposal is missing plan binding.")
+    plan_exec = db.get(Plan, plan_id)
+    if plan_exec is None:
+        raise NotFoundError("Plan", plan_id)
+    updated_exec = execute_plan(
+        db=db,
+        plan=plan_exec,
+        expected_plan_version=plan_version,
+        action_ids=bound_action_ids or None,
+    )
+    if db.in_transaction():
+        db.commit()
+    with transactional_session(db):
+        invalidate_proposals_for_plan(db, updated_exec.id)
+        refreshed_prop = db.get(ConfirmationProposalRecord, proposal_id)
+        prop_resp = _serialize_confirmation_proposal(refreshed_prop or consumed)
+    serialized_exec = serialize_plan(updated_exec)
+    return ConfirmationActionResponse(
+        proposal=prop_resp,
+        plan=serialized_exec,
+        message=serialized_exec.spoken_summary,
+    )
+
+
+@router.post("/confirmations/{proposal_id}/cancel", response_model=ConfirmationProposalResponse)
+def cancel_proposal_endpoint(
+    proposal_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> ConfirmationProposalResponse:
+    settings = _app_settings(request)
+    session_scope = resolve_session_scope(request, settings, _demo_auth(request))
+    with transactional_session(db):
+        cancelled = cancel_confirmation_proposal(db, proposal_id, session_scope)
+        return _serialize_confirmation_proposal(cancelled)
+
+
+@router.post("/confirmations/{proposal_id}/renew", response_model=ConfirmationProposalResponse)
+def renew_proposal_endpoint(
+    proposal_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> ConfirmationProposalResponse:
+    settings = _app_settings(request)
+    session_scope = resolve_session_scope(request, settings, _demo_auth(request))
+    with transactional_session(db):
+        renewed = renew_confirmation_proposal(
+            db,
+            proposal_id,
+            session_scope,
+            ttl_seconds=settings.confirmation_ttl_seconds,
+        )
+        return _serialize_confirmation_proposal(renewed)
 
 
 # --- Plan Management, Clarifications, Approvals & Execution ---
@@ -873,6 +1107,7 @@ def resolve_plan_clarification(
             free_text_value=req.free_text_value,
             cancel_clarification=req.cancel_clarification,
         )
+        invalidate_proposals_for_plan(db, updated.id)
         return serialize_plan(updated)
 
 
@@ -891,6 +1126,7 @@ def edit_plan_action(
         if action is None:
             raise NotFoundError("Action", action_id)
         patch_action_params(db, plan, action, req.plan_version, req.params)
+        invalidate_proposals_for_plan(db, plan.id)
         return serialize_plan(plan)
 
 
@@ -906,6 +1142,7 @@ def delete_plan_action(
         if plan is None:
             raise NotFoundError("Plan", plan_id)
         updated = remove_pending_action(db, plan, action_id, plan_version)
+        invalidate_proposals_for_plan(db, updated.id)
         return serialize_plan(updated)
 
 
@@ -923,6 +1160,7 @@ def approve_plan(plan_id: str, req: PlanApprovalRequest, db: Session = Depends(g
             decision=req.decision,
             approved_via=req.approved_via,
         )
+        invalidate_proposals_for_plan(db, updated.id)
         return serialize_plan(updated)
 
 
@@ -939,6 +1177,8 @@ def run_plan(plan_id: str, req: PlanExecuteRequest, db: Session = Depends(get_db
     )
     if db.in_transaction():
         db.commit()
+    with transactional_session(db):
+        invalidate_proposals_for_plan(db, updated.id)
     return serialize_plan(updated)
 
 
@@ -954,6 +1194,7 @@ def retry_action(
         if plan is None:
             raise NotFoundError("Plan", plan_id)
         updated = retry_failed_action(db, plan, action_id, req.plan_version)
+        invalidate_proposals_for_plan(db, updated.id)
         return serialize_plan(updated)
 
 
@@ -1591,20 +1832,62 @@ def export_csv_endpoint(entity_type: str, db: Session = Depends(get_db)) -> Resp
     )
 
 
-async def _read_import_body(request: Request) -> tuple[Any, bool | None]:
-    raw_body = await request.body()
-    if not raw_body:
+def _payload_too_large_error() -> AutoCoreError:
+    return AutoCoreError(
+        code="PAYLOAD_TOO_LARGE",
+        message=f"Import payload exceeds maximum size of {MAX_IMPORT_BYTES} bytes.",
+        status_code=413,
+        recoverable=False,
+    )
+
+
+async def _read_import_body(request: Request) -> tuple[Any, bool | None, str | None]:
+    cl_raw = request.headers.get("content-length")
+    if cl_raw is not None:
+        cl_clean = cl_raw.strip()
+        if not cl_clean.isdigit():
+            raise ValidationDomainError("Invalid Content-Length header.")
+        if int(cl_clean) > MAX_IMPORT_BYTES:
+            raise _payload_too_large_error()
+
+    buf = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        if len(buf) + len(chunk) > MAX_IMPORT_BYTES:
+            del buf
+            raise _payload_too_large_error()
+        buf.extend(chunk)
+
+    if not buf:
         raise ValidationDomainError("Import payload cannot be empty.")
-    if len(raw_body) > MAX_IMPORT_BYTES:
-        raise ValidationDomainError(f"Import payload exceeds maximum size of {MAX_IMPORT_BYTES} bytes.")
+
     try:
-        parsed = json.loads(raw_body.decode("utf-8"))
+        parsed = json.loads(bytes(buf).decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValidationDomainError("Invalid UTF-8 JSON import payload.") from exc
+    finally:
+        del buf
+
     if isinstance(parsed, dict) and "bundle" in parsed and "schema_version" not in parsed:
-        replace_opt = bool(parsed["replace_existing"]) if "replace_existing" in parsed else None
-        return parsed["bundle"], replace_opt
-    return parsed, None
+        unknown_keys = set(parsed.keys()) - {"bundle", "replace_existing", "expected_preview_hash"}
+        if unknown_keys:
+            raise ValidationDomainError(
+                f"Unexpected import wrapper field(s): {', '.join(sorted(unknown_keys))}."
+            )
+        replace_opt = (
+            parse_strict_bool(parsed["replace_existing"], "replace_existing")
+            if "replace_existing" in parsed
+            else None
+        )
+        hash_opt: str | None = None
+        if "expected_preview_hash" in parsed and parsed["expected_preview_hash"] is not None:
+            raw_hash = parsed["expected_preview_hash"]
+            if not isinstance(raw_hash, str) or not raw_hash.strip():
+                raise ValidationDomainError("Field 'expected_preview_hash' must be a non-empty string.")
+            hash_opt = raw_hash.strip()
+        return parsed["bundle"], replace_opt, hash_opt
+    return parsed, None, None
 
 
 @router.post("/import/preview", response_model=ImportPreviewResponse)
@@ -1612,7 +1895,7 @@ async def preview_import_endpoint(
     request: Request,
     db: Session = Depends(get_db),
 ) -> ImportPreviewResponse:
-    payload, _ = await _read_import_body(request)
+    payload, _, _ = await _read_import_body(request)
     res = preview_import_json(db, payload)
     return ImportPreviewResponse(**res)
 
@@ -1620,12 +1903,28 @@ async def preview_import_endpoint(
 @router.post("/import/apply", response_model=ImportApplyResponse)
 async def apply_import_endpoint(
     request: Request,
-    replace_existing: bool = Query(default=False),
+    replace_existing: str | None = Query(default=None),
+    expected_preview_hash: str | None = Query(default=None, max_length=128),
     db: Session = Depends(get_db),
 ) -> ImportApplyResponse:
-    payload, body_replace = await _read_import_body(request)
-    replace_flag = body_replace if body_replace is not None else replace_existing
+    query_replace: bool | None = None
+    if replace_existing is not None:
+        if replace_existing == "true":
+            query_replace = True
+        elif replace_existing == "false":
+            query_replace = False
+        else:
+            parse_strict_bool(replace_existing, "replace_existing")
+
+    payload, body_replace, body_hash = await _read_import_body(request)
+    replace_flag = body_replace if body_replace is not None else (query_replace if query_replace is not None else False)
+    eff_hash = body_hash if body_hash is not None else (expected_preview_hash.strip() if expected_preview_hash else None)
     if db.in_transaction():
         db.rollback()
-    res = apply_import_json(db, payload, replace_existing=replace_flag)
+    res = apply_import_json(
+        db,
+        payload,
+        replace_existing=replace_flag,
+        expected_preview_hash=eff_hash,
+    )
     return ImportApplyResponse(**res)

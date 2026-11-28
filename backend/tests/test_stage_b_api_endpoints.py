@@ -261,7 +261,7 @@ def test_stage_b_assistant_route_read_only_and_voice_auth_binding(client: TestCl
     assert r_stale.status_code == 409
     assert r_stale.json()["error"]["code"] == "STALE_PLAN_VERSION"
 
-    # Explicit approve_all bound to exact plan_id + version
+    # Explicit approve_all bound to exact plan_id + version (non-mutating; issues ConfirmationProposal)
     r_app = client.post(
         "/api/v1/assistant/route",
         json={
@@ -273,20 +273,40 @@ def test_stage_b_assistant_route_read_only_and_voice_auth_binding(client: TestCl
     assert r_app.status_code == 200
     app_body = r_app.json()
     assert app_body["route_type"] == "voice_auth"
+    assert app_body["is_read_only"] is True
+    assert app_body["requires_confirmation"] is True
     assert app_body["voice_auth"]["decision"] == "approve_all"
-    assert app_body["plan"]["status"] == "ready"  # approve & execute strictly separated
+    assert app_body["plan"]["status"] == "awaiting_approval"
+    assert app_body["confirmation_proposal"] is not None
 
-    # Explicit execute_plan bound to exact plan_id + version
+    c_app = client.post(
+        f"/api/v1/confirmations/{app_body['confirmation_proposal']['id']}/confirm",
+        json={},
+    )
+    assert c_app.status_code == 200
+    assert c_app.json()["plan"]["status"] == "ready"  # approve & execute strictly separated
+
+    # Explicit execute_plan bound to exact plan_id + version (non-mutating; issues ConfirmationProposal)
     r_exec = client.post(
         "/api/v1/assistant/route",
         json={
             "text": "Execute approved actions",
             "active_plan_id": plan["id"],
-            "active_plan_version": app_body["plan"]["current_version"],
+            "active_plan_version": c_app.json()["plan"]["current_version"],
         },
     )
     assert r_exec.status_code == 200
-    assert r_exec.json()["plan"]["status"] == "completed"
+    exec_body = r_exec.json()
+    assert exec_body["is_read_only"] is True
+    assert exec_body["plan"]["status"] == "ready"
+    assert exec_body["confirmation_proposal"] is not None
+
+    c_exec = client.post(
+        f"/api/v1/confirmations/{exec_body['confirmation_proposal']['id']}/confirm",
+        json={},
+    )
+    assert c_exec.status_code == 200
+    assert c_exec.json()["plan"]["status"] == "completed"
 
     # Undo route returns eligible candidate without mutating
     r_undo = client.post("/api/v1/assistant/route", json={"text": "undo last task"})

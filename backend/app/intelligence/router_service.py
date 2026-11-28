@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from datetime import datetime
 from typing import Any
 
@@ -31,6 +32,8 @@ from app.schemas.intelligence import (
 _CREATE_WRAPPER_RE = re.compile(
     r"^\s*(?:please\s+)?(?:"
     r"(?:message|whatsapp|wp|email|e-?mail|mail|text|dm|ping|notify)\s+[A-Za-z\u0900-\u097F]|"
+    r"tell\s+(?!me\b)[A-Za-z\u0900-\u097F]|"
+    r"(?:draft|compose|write|prepare)\s+(?:a\s+|an\s+|new\s+)?(?:message|msg|whatsapp|wp|e-?mail|mail)\b|"
     r"(?:create|add|make|note|write)\s+(?:a\s+|new\s+)?(?:task|to-?do|event|meeting|appointment|reminder)|"
     r"remind\s+me\s+to\b|"
     r"schedule\s+(?:a\s+|an\s+|my\s+)?"
@@ -38,61 +41,170 @@ _CREATE_WRAPPER_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Bare affirmations that MUST NOT trigger approval/execution outside explicit confirmation context
+def _nfkc(pattern: str) -> str:
+    return unicodedata.normalize("NFKC", pattern)
+
+
+_MAX_VOICE_AUTH_CHARS = 120
+
+# Bare affirmations that MUST NOT trigger approval/execution without a server ConfirmationProposal
 _GENERIC_AFFIRMATION_RE = re.compile(
-    r"^\s*(?:yes|yeah|yep|yup|haan|han|hanji|haan\s*ji|ji|ok|okay|sure|theek\s+hai|thik\s+hai|"
-    r"kar\s+do|chalo|done|right|correct|हाँ|हां|जी|ठीक\s+है|ओके)\s*[.!?]*\s*$",
+    _nfkc(
+        r"^(?:yes|yeah|yep|yup|haan|han|hanji|haan\s*ji|ji|ok|okay|sure|theek\s+hai|thik\s+hai|"
+        r"kar\s+do|kardo|chalo|done|right|correct|हाँ|हां|जी|ठीक\s+है|ओके|कर\s+दो)[.!?।]*$"
+    ),
     re.IGNORECASE,
 )
 
-# Voice auth patterns (checked ONLY on unquoted text)
-_DEFER_EXECUTE_RE = re.compile(
-    r"\b(?:abhi\s+(?:execute|run|chalao)\s+mat\s+kar(?:o|na)?|"
-    r"execute\s+mat\s+kar(?:o|na)?|"
-    r"(?:don'?t|do\s+not|never)\s+execute(?:\s+(?:yet|now))?|"
-    r"execute\s+later|baad\s+mein\s+execute|hold\s+execution|abhi\s+mat\s+chalao)\b|"
-    r"अभी\s+(?:एक्जीक्यूट|रन)\s+मत\s+करो",
+# Safe non-mutating read-only voice auth commands (complete utterance ^...$ only)
+_READ_AGAIN_STRICT_RE = re.compile(
+    _nfkc(
+        r"^(?:plan\s+(?:phir\s+se|dobara)\s+(?:padho|sunao|batao)|"
+        r"(?:phir\s+se|dobara)\s+(?:padho|sunao)|"
+        r"read\s+(?:the\s+)?plan\s+again|read\s+again|repeat\s+(?:the\s+)?plan|repeat\s+that|"
+        r"(?:प्लान\s+)?(?:फिर\s+से|दोबारा)\s+(?:पढ़ो|सुनाओ))$"
+    ),
     re.IGNORECASE,
 )
-_EXECUTE_PLAN_RE = re.compile(
-    r"\b(?:execute\s+(?:approved\s+actions?|all\s+approved|the\s+plan|plan|actions?)|"
-    r"run\s+(?:approved\s+actions?|the\s+plan)|"
-    r"approved\s+actions?\s+(?:execute|run|chalao)\s*(?:karo|kar\s+do)?|"
-    r"plan\s+execute\s+kar(?:o|do))\b|"
-    r"(?:अप्रूव्ड\s+एक्शन|प्लान)\s*(?:एक्जीक्यूट|रन|चलाओ)",
+_DEFER_EXECUTE_STRICT_RE = re.compile(
+    _nfkc(
+        r"^(?:abhi\s+(?:execute|run|chalao)\s+mat\s+karo|"
+        r"execute\s+mat\s+karo|"
+        r"abhi\s+mat\s+chalao|"
+        r"execute\s+later|baad\s+mein\s+execute(?:\s+karo)?|hold\s+execution|"
+        r"अभी\s+(?:एक्जीक्यूट|रन)\s+मत\s+करो)$"
+    ),
     re.IGNORECASE,
 )
-_READ_AGAIN_RE = re.compile(
-    r"\b(?:plan\s+(?:phir\s+se|dobara)\s+(?:padho|sunao|batao)|"
-    r"(?:phir\s+se|dobara)\s+(?:padho|sunao)|"
-    r"read\s+(?:the\s+)?plan\s+again|read\s+again|repeat\s+(?:the\s+)?plan|repeat\s+that)\b|"
-    r"(?:प्लान\s+)?(?:फिर\s+से|दोबारा)\s+(?:पढ़ो|सुनाओ)",
+
+# Mutating affirmative voice auth commands (complete utterance ^...$ only)
+_CANCEL_PLAN_STRICT_RE = re.compile(
+    _nfkc(
+        r"^(?:plan\s+cancel\s+kar(?:o|do)|"
+        r"is\s+plan\s+ko\s+cancel\s+kar(?:o|do)|"
+        r"cancel\s+(?:this\s+|the\s+|entire\s+|current\s+)?plan|"
+        r"nahi\s*,?\s*ruk\s+jao|ruk\s+jao|"
+        r"(?:इस\s+)?प्लान\s+(?:को\s+)?(?:कैंसल|रद्द)\s+(?:करो|कर\s+दो)|"
+        r"नहीं\s*,?\s*रुक\s+जाओ|रुक\s+जाओ)$"
+    ),
     re.IGNORECASE,
 )
-_CANCEL_PLAN_VOICE_RE = re.compile(
-    r"\b(?:plan\s+cancel\s+kar(?:o|do)|cancel\s+(?:this\s+|the\s+|entire\s+|current\s+)?plan|"
-    r"nahi\s*,?\s*ruk\s+jao|ruk\s+jao)\b|"
-    r"प्लान\s+(?:कैंसल|रद्द)\s+करो|नहीं\s*,?\s*रुक\s+जाओ|रुक\s+जाओ",
+_EXECUTE_PLAN_STRICT_RE = re.compile(
+    _nfkc(
+        r"^(?:execute\s+(?:all\s+)?(?:the\s+)?approved\s+actions?|"
+        r"execute\s+(?:the\s+)?plan|execute\s+(?:all\s+|these\s+)?actions?|"
+        r"run\s+(?:all\s+)?(?:the\s+)?approved\s+actions?|run\s+(?:the\s+)?plan|"
+        r"approved\s+actions?\s+(?:execute|run|chalao)\s*(?:karo|kar\s+do)?|"
+        r"plan\s+execute\s+kar(?:o|do)|"
+        r"(?:अप्रूव्ड\s+एक्शन|स्वीकृत\s+कार्रवाइयाँ|प्लान)\s*(?:एक्जीक्यूट|रन|चलाओ|निष्पादित)\s*(?:करो)?)$"
+    ),
     re.IGNORECASE,
 )
-_APPROVE_ALL_RE = re.compile(
-    r"\b(?:plan\s+approve\s+kar(?:o|do)|"
-    r"sab(?:hi)?\s+(?:actions?\s+)?approve\s+kar(?:o|do)|"
-    r"saare\s+actions?\s+approve\s+kar(?:o|do)|"
-    r"approve\s+(?:the\s+)?plan|"
-    r"approve\s+all(?:\s+actions?)?|"
-    r"approve\s+everything|"
-    r"(?:yes|haan)\s*,?\s*(?:plan\s+)?approve\s+kar(?:o|do)|"
-    r"(?:yes|haan)\s*,?\s*approve\s+(?:the\s+)?(?:plan|all))\b|"
-    r"(?:प्लान|सब|सभी)\s+अप्रूव\s+करो",
+_APPROVE_ALL_STRICT_RE = re.compile(
+    _nfkc(
+        r"^(?:plan\s+approve\s+kar(?:o|do)|"
+        r"sab(?:hi)?\s+(?:actions?\s+)?approve\s+kar(?:o|do)|"
+        r"saare\s+actions?\s+approve\s+kar(?:o|do)|"
+        r"approve\s+(?:the\s+)?(?:entire\s+|current\s+)?plan|"
+        r"approve\s+all(?:\s+(?:pending\s+)?actions?)?|"
+        r"approve\s+everything|"
+        r"(?:प्लान|सब|सभी)\s+(?:को\s+)?(?:अप्रूव|मंज़ूरी|मंजूरी)\s+(?:करो|दो)|"
+        r"सभी\s+(?:कार्रवाइयों|एक्शन)\s+को\s+(?:मंज़ूरी|मंजूरी)\s+(?:दो|करो)|"
+        r"(?:प्लान|योजना)\s+को\s+(?:मंज़ूरी|मंजूरी)\s+(?:दो|करो))$"
+    ),
     re.IGNORECASE,
 )
-_ACTION_REJECT_VERB_RE = re.compile(
-    r"\b(?:reject|decline|skip|hatao|hata\s+do)\b|रिजेक्ट",
+
+_TARGET_NOUN_PATTERN = _nfkc(
+    r"(?P<target>"
+    r"reminder|रिमाइंडर|"
+    r"(?:calendar\s+)?event|calendar|meeting|appointment|कैलेंडर|इवेंट|मीटिंग|अपॉइंटमेंट|"
+    r"(?:calendar\s+)?(?:ics|export)(?:\s+file)?|आईसीएस|"
+    r"whatsapp(?:\s+(?:draft|message|msg))?|message|msg|wp|व्हाट्सएप|मैसेज|"
+    r"e-?mail(?:\s+draft)?|mail(?:\s+draft)?|ईमेल|"
+    r"task|टास्क|"
+    r"(?:this|that)\s+action|(?:is|ye|yeh)\s+action|action|यह\s+एक्शन|इस\s+एक्शन"
+    r")"
+)
+_ACTION_AUTH_EN_STRICT_RE = re.compile(
+    _nfkc(
+        rf"^(?P<verb>approve|accept|reject|decline|skip)\s+(?:the\s+|this\s+|that\s+)?{_TARGET_NOUN_PATTERN}$"
+    ),
     re.IGNORECASE,
 )
-_ACTION_APPROVE_VERB_RE = re.compile(
-    r"\b(?:approve|accept)\b|अप्रूव",
+_ACTION_AUTH_HI_STRICT_RE = re.compile(
+    _nfkc(
+        rf"^(?:is|ye|yeh|iss|इस|यह)?\s*{_TARGET_NOUN_PATTERN}\s*(?:ko\s+|को\s+)?"
+        r"(?P<verb>approve|accept|reject|decline|skip|hatao|hata\s+do|अप्रूव|मंज़ूर|मंजूर|रिजेक्ट|हटाओ)\s*"
+        r"(?:karo|kar\s+do|kardo|करो|कर\s+दो|दो)?$"
+    ),
+    re.IGNORECASE,
+)
+
+# Voice-auth domain cues & fail-closed adversarial rejection guards (checked only on unquoted text)
+_AUTH_CUE_RE = re.compile(
+    _nfkc(
+        r"\b(?:approve|approval|approving|reject|rejection|rejecting|decline|declining|execute|executing|execution)\b|"
+        r"\bcancel\s+(?:this\s+|the\s+|my\s+|entire\s+|current\s+|a\s+)?plan\b|\bplan\s+cancel\b|"
+        r"\bcancel\s+(?:the\s+|this\s+|that\s+)?(?:reminder|appointment|event|meeting|task|message|draft|action)\b|"
+        r"मंज़ूरी|मंजूरी|मंज़ूर|मंजूर|अप्रूव|रिजेक्ट|एक्जीक्यूट|रद्द|कैंसल"
+    ),
+    re.IGNORECASE,
+)
+_STRICT_AUTH_CUE_RE = re.compile(
+    _nfkc(
+        r"\b(?:approve|approval|approving|reject|rejection|rejecting|decline|declining|execute|executing|execution)\b|"
+        r"\bcancel\s+(?:this\s+|the\s+|my\s+|entire\s+|current\s+|a\s+)?plan\b|\bplan\s+cancel\b|"
+        r"मंज़ूरी|मंजूरी|मंज़ूर|मंजूर|अप्रूव|रिजेक्ट|एक्जीक्यूट|रद्द|कैंसल"
+    ),
+    re.IGNORECASE,
+)
+_HAS_APPROVE_VERB_RE = re.compile(
+    _nfkc(r"\b(?:approve|approval|accept)\b|मंज़ूरी|मंजूरी|मंज़ूर|मंजूर|अप्रूव"),
+    re.IGNORECASE,
+)
+_HAS_EXECUTE_VERB_RE = re.compile(
+    _nfkc(r"\b(?:execute|run)\b|एक्जीक्यूट|चलाओ"),
+    re.IGNORECASE,
+)
+_HAS_REJECT_OR_CANCEL_RE = re.compile(
+    _nfkc(r"\b(?:reject|decline|cancel)\b|रिजेक्ट|रद्द|कैंसल"),
+    re.IGNORECASE,
+)
+_MIXED_CONTRAST_RE = re.compile(
+    _nfkc(
+        r"\b(?:but\s+not|but\s+do\s+not|but\s+don'?t|except|excluding|other\s+than|lekin|magar)\b|"
+        r"लेकिन|मगर|नहीं\s+बल्कि"
+    ),
+    re.IGNORECASE,
+)
+_QUESTION_EXPLANATION_RE = re.compile(
+    _nfkc(
+        r"\b(?:how|what|why|when|where|which|who|explain|meaning|means|mean|"
+        r"can\s+you\s+tell|could\s+you\s+tell|tell\s+me\s+(?:what|how|if|whether)|"
+        r"kaise|kyu|kyon|kya\s+hota|kya\s+matlab|bataiye|samjhao)\b|"
+        r"कैसे|क्यों|क्या\s+होता|क्या\s+मतलब|समझाओ|बताइए"
+    ),
+    re.IGNORECASE,
+)
+_HYPOTHETICAL_RE = re.compile(
+    _nfkc(
+        r"\b(?:if|suppose|imagine|assuming|assume|what\s+if|in\s+case|agar|maan\s+lo|socho)\b|"
+        r"अगर|मान\s+लो|सोचो"
+    ),
+    re.IGNORECASE,
+)
+_REPORTED_SPEECH_RE = re.compile(
+    _nfkc(
+        r"\b(?:i\s+said|he\s+said|she\s+said|they\s+said|someone\s+said|"
+        r"told\s+me|asked\s+me|yesterday|earlier|last\s+time|"
+        r"bola\s+tha|kaha\s+tha|bola\s+hai|kaha\s+hai)\b|"
+        r"बोला\s+था|कहा\s+था"
+    ),
+    re.IGNORECASE,
+)
+_AUTH_NEGATION_RE = re.compile(
+    _nfkc(r"\b(?:do\s+not|don'?t|never|not|no|stop|mat|nahi|nahin|na)\b|मत|नहीं|ना"),
     re.IGNORECASE,
 )
 
@@ -186,7 +298,8 @@ _ACTIVE_PLAN_TIME_REVERT_RE = re.compile(
 
 _RETRIEVE_ACTION_CREATE_RE = re.compile(
     r"\b(?:add|create|schedule|book|set|remind\s+me\s+(?:at|in|before|on)|"
-    r"send\s+(?:a\s+)?(?:whatsapp|message|email)|laga\s+(?:do|dena)|bana\s+(?:do|dena)|"
+    r"(?:draft|compose|prepare|send)\s+(?:a\s+|an\s+)?(?:whatsapp|message|msg|email|mail)|"
+    r"laga\s+(?:do|dena)|bana\s+(?:do|dena)|"
     r"bhej\s*(?:o|do|dena)|daal\s*(?:do|dena))\b|"
     r"(?:लगा\s*(?:दो|देना)|बना\s*(?:ओ|दो|देना)|भेज\s*(?:ो|दो|देना)|डाल\s*(?:दो|देना))",
     re.IGNORECASE,
@@ -248,6 +361,31 @@ def _resolve_voice_auth_candidates(
     return out
 
 
+def _reject_voice_auth(
+    lang: str,
+    active_plan_id: str | None,
+    reason: str,
+    category: str,
+    *,
+    approve_execute_separated: bool = True,
+) -> RouterResult:
+    return RouterResult(
+        route_type="voice_auth",
+        language_detected=lang,  # type: ignore[arg-type]
+        is_read_only=True,
+        requires_confirmation=False,
+        rejection_reason=reason,
+        voice_auth=VoiceAuthPayload(
+            decision="rejected",
+            plan_id=active_plan_id,
+            rejected_reason=reason,
+            rejection_category=category,
+            approve_execute_separated=approve_execute_separated,
+        ),
+        spoken_feedback=reason,
+    )
+
+
 def _try_route_voice_auth(
     unquoted: str,
     lang: str,
@@ -256,130 +394,214 @@ def _try_route_voice_auth(
     active_plan_summary: dict[str, Any] | None,
     explicit_confirmation_context: bool,
 ) -> RouterResult | None:
-    lower = unquoted.lower()
+    del explicit_confirmation_context  # Never trust client-supplied confirmation flags
+    norm = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", unquoted or "")).strip()
+    if not norm:
+        return None
+    stripped = re.sub(r"[.!।,;:\s]+$", "", norm).strip()
 
-    # Reject bare generic affirmations outside explicit confirmation context
-    if _GENERIC_AFFIRMATION_RE.match(unquoted):
-        if has_active_plan and active_plan_id and explicit_confirmation_context:
-            return RouterResult(
-                route_type="voice_auth",
-                language_detected=lang,  # type: ignore[arg-type]
-                requires_confirmation=True,
-                voice_auth=VoiceAuthPayload(
-                    decision="approve_all",
-                    plan_id=active_plan_id,
-                    approve_execute_separated=True,
-                ),
-                spoken_feedback="Plan actions approved. Say 'Execute approved actions' when ready to run.",
-            )
-        return RouterResult(
-            route_type="plan_or_correction",
-            language_detected=lang,  # type: ignore[arg-type]
-            rejection_reason=(
-                "Generic affirmations like 'yes' or 'haan' are rejected outside an explicit confirmation context. "
-                "Please say 'Plan approve karo' or 'Approve all' explicitly."
-            ),
-            spoken_feedback="Please say 'Approve plan' or 'Plan approve karo' explicitly to confirm.",
+    # 1. Generic affirmations ("yes", "haan", "ok", "kar do") without server proposal -> reject non-mutating
+    if _GENERIC_AFFIRMATION_RE.fullmatch(norm):
+        return _reject_voice_auth(
+            lang,
+            active_plan_id,
+            "Generic affirmations like 'yes', 'haan', 'ok', or 'kar do' are rejected without an active server confirmation proposal. Say 'Plan approve karo' or 'Approve all' explicitly.",
+            "generic_affirmation",
         )
 
-    has_approve_word = bool(_ACTION_APPROVE_VERB_RE.search(unquoted))
-    has_execute_word = bool(_EXECUTE_PLAN_RE.search(unquoted) or re.search(r"\b(?:execute|run)\b|एक्जीक्यूट", lower))
-    if has_approve_word and has_execute_word and not _DEFER_EXECUTE_RE.search(unquoted):
-        msg = "Approve and execute must be kept separate. First approve the plan, then say 'Execute approved actions'."
-        if has_active_plan and active_plan_id:
+    # 2. Safe non-mutating reads (read_again, defer_execute) via strict full-utterance match
+    if _READ_AGAIN_STRICT_RE.fullmatch(stripped):
+        if not has_active_plan or not active_plan_id:
             return RouterResult(
-                route_type="voice_auth",
+                route_type="plan_or_correction",
                 language_detected=lang,  # type: ignore[arg-type]
-                requires_confirmation=True,
-                voice_auth=VoiceAuthPayload(
-                    decision="rejected",
-                    plan_id=active_plan_id,
-                    rejected_reason=msg,
-                    approve_execute_separated=True,
-                ),
-                rejection_reason=msg,
-                spoken_feedback=msg,
+                is_read_only=True,
+                requires_confirmation=False,
+                rejection_reason="Voice confirmation is only valid when an active plan exists.",
+                spoken_feedback="There is no active plan to approve, reject, cancel, or execute.",
             )
         return RouterResult(
-            route_type="plan_or_correction",
+            route_type="voice_auth",
             language_detected=lang,  # type: ignore[arg-type]
-            rejection_reason=msg,
-            spoken_feedback=msg,
+            is_read_only=True,
+            requires_confirmation=False,
+            voice_auth=VoiceAuthPayload(decision="read_again", plan_id=active_plan_id),
+            spoken_feedback="Reading the active plan summary again.",
         )
 
+    if _DEFER_EXECUTE_STRICT_RE.fullmatch(stripped):
+        if not has_active_plan or not active_plan_id:
+            return RouterResult(
+                route_type="plan_or_correction",
+                language_detected=lang,  # type: ignore[arg-type]
+                is_read_only=True,
+                requires_confirmation=False,
+                rejection_reason="Voice confirmation is only valid when an active plan exists.",
+                spoken_feedback="There is no active plan to approve, reject, cancel, or execute.",
+            )
+        return RouterResult(
+            route_type="voice_auth",
+            language_detected=lang,  # type: ignore[arg-type]
+            is_read_only=True,
+            requires_confirmation=False,
+            voice_auth=VoiceAuthPayload(decision="defer_execute", plan_id=active_plan_id),
+            spoken_feedback="Execution deferred. Approved actions remain pending until you choose to execute.",
+        )
+
+    # 3. Mixed / contradictory authorization checks
+    has_auth_cue = bool(_AUTH_CUE_RE.search(norm))
+    has_approve_word = bool(_HAS_APPROVE_VERB_RE.search(norm))
+    has_execute_word = bool(_HAS_EXECUTE_VERB_RE.search(norm))
+    has_reject_or_cancel = bool(_HAS_REJECT_OR_CANCEL_RE.search(norm))
+
+    if has_approve_word and has_execute_word:
+        return _reject_voice_auth(
+            lang,
+            active_plan_id,
+            "Approve and execute must be kept separate. First approve the plan, then say 'Execute approved actions'.",
+            "approve_execute_combined",
+            approve_execute_separated=True,
+        )
+    if has_approve_word and has_reject_or_cancel:
+        return _reject_voice_auth(
+            lang,
+            active_plan_id,
+            "Mixed approve and reject/cancel commands cannot be authorized together. Issue one explicit decision at a time.",
+            "mixed_contradictory",
+        )
+    if has_auth_cue and _MIXED_CONTRAST_RE.search(norm):
+        return _reject_voice_auth(
+            lang,
+            active_plan_id,
+            "Contradictory or conditional authorization phrases are rejected for safety.",
+            "mixed_contradictory",
+        )
+
+    # 4. Questions & explanations
+    if has_auth_cue and (norm.endswith(("?", "？")) or _QUESTION_EXPLANATION_RE.search(norm)):
+        return _reject_voice_auth(
+            lang,
+            active_plan_id,
+            "Questions and explanation requests do not authorize plan actions.",
+            "question_or_explanation",
+        )
+
+    # 5. Hypothetical statements
+    if has_auth_cue and _HYPOTHETICAL_RE.search(norm):
+        return _reject_voice_auth(
+            lang,
+            active_plan_id,
+            "Hypothetical statements do not authorize plan actions.",
+            "hypothetical",
+        )
+
+    # 6. Reported speech / past attribution
+    if has_auth_cue and _REPORTED_SPEECH_RE.search(norm):
+        return _reject_voice_auth(
+            lang,
+            active_plan_id,
+            "Reported or past speech does not authorize plan actions.",
+            "reported_speech",
+        )
+
+    # 7. Direct negation (note: "Abhi execute mat karo" was handled in step 2; "Abhi execute mat karna" & "Nahi..." reject here)
+    if has_auth_cue and _AUTH_NEGATION_RE.search(norm):
+        return _reject_voice_auth(
+            lang,
+            active_plan_id,
+            "Negated authorization commands are rejected and will not approve, cancel, or execute actions.",
+            "direct_negation",
+        )
+
+    # 8. Overly long inputs containing voice-auth cues
+    if len(norm) > _MAX_VOICE_AUTH_CHARS and _STRICT_AUTH_CUE_RE.search(norm):
+        return _reject_voice_auth(
+            lang,
+            active_plan_id,
+            "Authorization command is too long; please issue a short, exact confirmation instruction.",
+            "too_long",
+        )
+
+    # 9. Strict complete-utterance (^...$) affirmative matching
     matched_payload: VoiceAuthPayload | None = None
     spoken: str | None = None
 
-    if _DEFER_EXECUTE_RE.search(unquoted):
-        matched_payload = VoiceAuthPayload(decision="defer_execute", plan_id=active_plan_id)
-        spoken = "Execution deferred. Approved actions remain pending until you choose to execute."
-    elif _EXECUTE_PLAN_RE.search(unquoted):
-        matched_payload = VoiceAuthPayload(decision="execute_plan", plan_id=active_plan_id)
-        spoken = "Executing already approved actions."
-    elif _READ_AGAIN_RE.search(unquoted):
-        matched_payload = VoiceAuthPayload(decision="read_again", plan_id=active_plan_id)
-        spoken = "Reading the active plan summary again."
-    elif _CANCEL_PLAN_VOICE_RE.search(unquoted):
+    if _CANCEL_PLAN_STRICT_RE.fullmatch(stripped):
         matched_payload = VoiceAuthPayload(decision="cancel_plan", plan_id=active_plan_id)
-        spoken = "Cancelling the active plan."
+        spoken = "Prepared confirmation to cancel the active plan."
+    elif _EXECUTE_PLAN_STRICT_RE.fullmatch(stripped):
+        matched_payload = VoiceAuthPayload(decision="execute_plan", plan_id=active_plan_id)
+        spoken = "Prepared confirmation to execute approved actions."
+    elif _APPROVE_ALL_STRICT_RE.fullmatch(stripped):
+        matched_payload = VoiceAuthPayload(decision="approve_all", plan_id=active_plan_id)
+        spoken = "Prepared confirmation to approve all eligible actions. Execute remains separate."
     else:
-        target_type, target_label = _match_voice_auth_target_type(lower)
-        is_reject = bool(_ACTION_REJECT_VERB_RE.search(unquoted))
-        is_approve_specific = has_approve_word and target_type is not None and not _APPROVE_ALL_RE.search(unquoted)
+        act_match = _ACTION_AUTH_EN_STRICT_RE.fullmatch(stripped) or _ACTION_AUTH_HI_STRICT_RE.fullmatch(stripped)
+        if act_match:
+            verb = act_match.group("verb").lower()
+            target_phrase = act_match.group("target").lower()
+            target_type, target_label = _match_voice_auth_target_type(target_phrase)
+            if target_type is not None:
+                is_reject = verb in {"reject", "decline", "skip", "hatao", "hata do", "रिजेक्ट", "हटाओ"}
+                decision = "reject_action" if is_reject else "approve_action"
+                candidates = _resolve_voice_auth_candidates(active_plan_summary, target_type)
+                needs_disambig = False
+                clar_q: str | None = None
+                target_ids: list[str] = []
+                if active_plan_summary is not None:
+                    if len(candidates) == 1:
+                        target_ids = [candidates[0].action_id]
+                    elif len(candidates) > 1:
+                        needs_disambig = True
+                        target_ids = [c.action_id for c in candidates]
+                        verb_word = "reject" if is_reject else "approve"
+                        clar_q = (
+                            f"Multiple {target_label} actions exist in this plan "
+                            f"({', '.join(c.title for c in candidates)}). Which one should I {verb_word}?"
+                        )
+                    else:
+                        needs_disambig = True
+                        clar_q = f"No pending {target_label} action was found in the active plan."
+                matched_payload = VoiceAuthPayload(
+                    decision=decision,  # type: ignore[arg-type]
+                    plan_id=active_plan_id,
+                    target_action_type=None if target_type == "any" else target_type,
+                    target_action_ids=target_ids,
+                    needs_disambiguation=needs_disambig,
+                    clarification_question=clar_q,
+                    candidates=candidates,
+                )
+                spoken = clar_q or f"Prepared confirmation to {decision.replace('_', ' ')} for {target_label}."
 
-        if target_type is not None and (is_reject or is_approve_specific):
-            decision = "reject_action" if is_reject else "approve_action"
-            candidates = _resolve_voice_auth_candidates(active_plan_summary, target_type)
-            needs_disambig = False
-            clar_q: str | None = None
-            target_ids: list[str] = []
-            if active_plan_summary is not None:
-                if len(candidates) == 1:
-                    target_ids = [candidates[0].action_id]
-                elif len(candidates) > 1:
-                    needs_disambig = True
-                    target_ids = [c.action_id for c in candidates]
-                    verb_word = "reject" if is_reject else "approve"
-                    clar_q = (
-                        f"Multiple {target_label} actions exist in this plan "
-                        f"({', '.join(c.title for c in candidates)}). Which one should I {verb_word}?"
-                    )
-                else:
-                    needs_disambig = True
-                    clar_q = f"No pending {target_label} action was found in the active plan."
-            matched_payload = VoiceAuthPayload(
-                decision=decision,  # type: ignore[arg-type]
-                plan_id=active_plan_id,
-                target_action_type=None if target_type == "any" else target_type,
-                target_action_ids=target_ids,
-                needs_disambiguation=needs_disambig,
-                clarification_question=clar_q,
-                candidates=candidates,
+    if matched_payload is not None:
+        if not has_active_plan or not active_plan_id:
+            return RouterResult(
+                route_type="plan_or_correction",
+                language_detected=lang,  # type: ignore[arg-type]
+                is_read_only=True,
+                requires_confirmation=False,
+                rejection_reason="Voice confirmation is only valid when an active plan exists.",
+                spoken_feedback="There is no active plan to approve, reject, cancel, or execute.",
             )
-            spoken = clar_q or f"Recorded {decision.replace('_', ' ')} for {target_label}."
-        elif _APPROVE_ALL_RE.search(unquoted):
-            matched_payload = VoiceAuthPayload(decision="approve_all", plan_id=active_plan_id)
-            spoken = "All eligible actions approved. Say 'Execute approved actions' when ready to run."
-
-    if matched_payload is None:
-        return None
-
-    if not has_active_plan or not active_plan_id:
         return RouterResult(
-            route_type="plan_or_correction",
+            route_type="voice_auth",
             language_detected=lang,  # type: ignore[arg-type]
-            rejection_reason="Voice confirmation is only valid when an active plan exists.",
-            spoken_feedback="There is no active plan to approve, reject, cancel, or execute.",
+            is_read_only=matched_payload.needs_disambiguation,
+            requires_confirmation=not matched_payload.needs_disambiguation,
+            voice_auth=matched_payload,
+            spoken_feedback=spoken,
         )
 
-    return RouterResult(
-        route_type="voice_auth",
-        language_detected=lang,  # type: ignore[arg-type]
-        is_read_only=matched_payload.decision in {"read_again", "defer_execute"},
-        requires_confirmation=matched_payload.decision != "read_again",
-        voice_auth=matched_payload,
-        spoken_feedback=spoken,
-    )
+    # 10. Reject unrecognized / trailing-clause voice-auth attempts (never fall through to plan_or_correction)
+    if _STRICT_AUTH_CUE_RE.search(norm):
+        return _reject_voice_auth(
+            lang,
+            active_plan_id,
+            "Unrecognized or compound authorization instruction. Please issue a single exact confirmation command.",
+            "unrecognized_or_trailing_clause",
+        )
+
+    return None
 
 
 def _try_route_undo(unquoted: str, lang: str, has_active_plan: bool) -> RouterResult | None:
@@ -391,6 +613,8 @@ def _try_route_undo(unquoted: str, lang: str, has_active_plan: bool) -> RouterRe
         r"\b(?:undo|revert|wapas\s+lo|vaapas\s+lo)\b|वापस\s+लो",
         lower,
     ):
+        return None
+    if _AUTH_NEGATION_RE.search(unquoted) or _QUESTION_EXPLANATION_RE.search(unquoted) or _HYPOTHETICAL_RE.search(unquoted) or _REPORTED_SPEECH_RE.search(unquoted) or unquoted.endswith(("?", "？")):
         return None
 
     target_type: UndoTargetType | None = None
@@ -682,9 +906,10 @@ def route_utterance(
     Quoted text payloads are masked before matching navigation, voice auth, briefing,
     or record-edit triggers so quoted phrases inside messages never hijack routing.
     """
-    raw = (text or "").strip()
+    raw = unicodedata.normalize("NFKC", text or "").strip()
     lang = _detect_language(raw) if raw else "unknown"
-    unquoted, _ = _mask_quoted_spans(raw)
+    masked_curly = re.sub(r"‘[^’\n]{1,500}’", " __QUOTED_CURLY__ ", raw)
+    unquoted, _ = _mask_quoted_spans(masked_curly)
     unquoted = re.sub(r"\s+", " ", unquoted).strip()
 
     if not unquoted:

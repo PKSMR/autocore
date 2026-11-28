@@ -131,6 +131,7 @@ class VoiceAuthPayload(StrictSchema):
     clarification_question: str | None = Field(default=None, max_length=500)
     candidates: list[VoiceAuthCandidate] = Field(default_factory=list)
     rejected_reason: str | None = Field(default=None, max_length=500)
+    rejection_category: str | None = Field(default=None, max_length=64)
     approve_execute_separated: bool = True
 
 

@@ -152,14 +152,22 @@ def test_stage_b_router_voice_auth_grammar_and_guards():
         res_missing_id = route_utterance(phrase, has_active_plan=True, active_plan_id=None)
         assert res_missing_id.route_type != "voice_auth", phrase
 
-    # 3. Generic "yes" / "haan" MUST be rejected outside explicit confirmation context
+    # 3. Generic "yes" / "haan" MUST be rejected with non-mutating voice_auth decision="rejected"
     for generic_yes in ("yes", "haan", "ok", "हाँ"):
         r_no_ctx = route_utterance(generic_yes, has_active_plan=True, active_plan_id="pln_1", explicit_confirmation_context=False)
-        assert r_no_ctx.route_type != "voice_auth"
+        assert r_no_ctx.route_type == "voice_auth"
+        assert r_no_ctx.voice_auth is not None
+        assert r_no_ctx.voice_auth.decision == "rejected"
+        assert r_no_ctx.is_read_only is True
+        assert r_no_ctx.requires_confirmation is False
         assert r_no_ctx.rejection_reason is not None
 
         r_no_plan = route_utterance(generic_yes, has_active_plan=False, active_plan_id=None)
-        assert r_no_plan.route_type != "voice_auth"
+        assert r_no_plan.route_type == "voice_auth"
+        assert r_no_plan.voice_auth is not None
+        assert r_no_plan.voice_auth.decision == "rejected"
+        assert r_no_plan.is_read_only is True
+        assert r_no_plan.requires_confirmation is False
         assert r_no_plan.rejection_reason is not None
 
         det = parse_command_deterministic(generic_yes, datetime(2026, 11, 28, 10, 0, tzinfo=timezone.utc))

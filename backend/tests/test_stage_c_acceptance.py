@@ -284,18 +284,30 @@ def test_scenarios_g_h_i_j_k_l_m_n_stage_b_workflows(tmp_path: Path):
                 },
             )
             assert r_app.status_code == 200
-            assert r_app.json()["plan"]["status"] == "ready"
+            assert r_app.json()["is_read_only"] is True
+            assert r_app.json()["plan"]["status"] == "awaiting_approval"
+            prop_app = r_app.json()["confirmation_proposal"]
+            assert prop_app is not None
+            c_app = client.post(f"/api/v1/confirmations/{prop_app['id']}/confirm", json={})
+            assert c_app.status_code == 200
+            assert c_app.json()["plan"]["status"] == "ready"
 
             r_exec = client.post(
                 "/api/v1/assistant/route",
                 json={
                     "text": "Execute approved actions",
                     "active_plan_id": p_g["id"],
-                    "active_plan_version": r_app.json()["plan"]["current_version"],
+                    "active_plan_version": c_app.json()["plan"]["current_version"],
                 },
             )
             assert r_exec.status_code == 200
-            assert r_exec.json()["plan"]["status"] == "completed"
+            assert r_exec.json()["is_read_only"] is True
+            assert r_exec.json()["plan"]["status"] == "ready"
+            prop_exec = r_exec.json()["confirmation_proposal"]
+            assert prop_exec is not None
+            c_exec = client.post(f"/api/v1/confirmations/{prop_exec['id']}/confirm", json={})
+            assert c_exec.status_code == 200
+            assert c_exec.json()["plan"]["status"] == "completed"
 
             # Scenario I: Calendar conflict detection (non-blocking warning)
             p_ev1 = client.post(

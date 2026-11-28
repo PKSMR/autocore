@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import mimetypes
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -13,7 +14,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api.v1.router import router as v1_router
-from app.core.config import Settings, get_settings
+from app.core.config import Settings, get_settings, validate_runtime_security
 from app.core.errors import register_exception_handlers
 from app.core.security import DemoSessionManager, OriginAndRateLimitMiddleware, SecurityHeadersMiddleware
 from app.intelligence.llm_adapter import get_intelligence_service
@@ -23,6 +24,7 @@ from app.persistence.database import get_engine, get_session_factory, init_engin
 from app.speech.engine import get_speech_service, sweep_orphaned_stt_temp_files
 
 logger = logging.getLogger(__name__)
+mimetypes.add_type("application/manifest+json", ".webmanifest")
 
 
 def run_alembic_migrations(database_url: str | None = None) -> None:
@@ -39,6 +41,7 @@ def run_alembic_migrations(database_url: str | None = None) -> None:
 @asynccontextmanager
 async def lifespan(app_instance: FastAPI):
     settings = getattr(app_instance.state, "custom_settings", None) or get_settings()
+    validate_runtime_security(settings)
     sweep_orphaned_stt_temp_files()
     init_engine(settings.database_url)
     run_alembic_migrations(settings.database_url)
@@ -73,6 +76,8 @@ async def lifespan(app_instance: FastAPI):
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or get_settings()
+    validate_runtime_security(cfg)
+    mimetypes.add_type("application/manifest+json", ".webmanifest")
     app = FastAPI(
         title=cfg.app_name,
         version=cfg.app_version,
