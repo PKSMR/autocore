@@ -575,3 +575,130 @@ def test_speech_concurrency_busy_and_event_loop_responsiveness(tmp_path: Path, m
         release.set()
         svc.shutdown()
         monkeypatch.setattr(speech_engine, "_speech_service", None)
+
+
+def test_utc_datetime_normalization_in_api_schemas_and_sqlite_responses(tmp_path: Path):
+    from datetime import datetime, timedelta, timezone
+    import json
+
+    from app.schemas.api import (
+        CalendarEventResponse,
+        CommunicationDraftResponse,
+        ContactResponse,
+        ReminderResponse,
+        TaskResponse,
+    )
+
+    naive = datetime(2026, 11, 28, 10, 0, 0)
+    ist = timezone(timedelta(hours=5, minutes=30))
+    aware_ist = datetime(2026, 11, 28, 15, 30, 0, tzinfo=ist)
+
+    ev = CalendarEventResponse(
+        id="evt_1",
+        action_id="act_1",
+        title="Checkup",
+        start_at_utc=naive,
+        end_at_utc=aware_ist,
+        timezone="Asia/Kolkata",
+        location=None,
+        description=None,
+        ics_uid="uid-1",
+        created_at=naive,
+    )
+    assert ev.start_at_utc.tzinfo == timezone.utc
+    assert ev.end_at_utc.tzinfo == timezone.utc
+    assert ev.end_at_utc.hour == 10 and ev.end_at_utc.minute == 0
+    ev_json = json.loads(ev.model_dump_json())
+    assert ev_json["start_at_utc"].endswith("Z")
+    assert ev_json["end_at_utc"] == "2026-11-28T10:00:00Z"
+
+    rem = ReminderResponse(
+        id="rem_1",
+        action_id=None,
+        plan_id=None,
+        linked_event_id=None,
+        linked_task_id=None,
+        title="Pill",
+        remind_at_utc=naive,
+        timezone="Asia/Kolkata",
+        offset_minutes=30,
+        status="scheduled",
+        delivered_at=None,
+        created_at=naive,
+    )
+    assert rem.remind_at_utc.tzinfo == timezone.utc
+    assert rem.delivered_at is None
+    assert json.loads(rem.model_dump_json())["remind_at_utc"].endswith("Z")
+
+    task = TaskResponse(
+        id="t_1",
+        action_id=None,
+        plan_id=None,
+        title="Task",
+        description=None,
+        due_at_utc=aware_ist,
+        timezone="UTC",
+        status="pending",
+        completed_at=None,
+        created_at=naive,
+    )
+    assert task.due_at_utc == datetime(2026, 11, 28, 10, 0, 0, tzinfo=timezone.utc)
+    assert json.loads(task.model_dump_json())["created_at"].endswith("Z")
+
+    contact = ContactResponse(
+        id="c_1",
+        name="Aman",
+        phone_e164="+919800000001",
+        email=None,
+        relationship_label=None,
+        aliases=[],
+        is_demo=True,
+        created_at=naive,
+        updated_at=aware_ist,
+    )
+    assert contact.created_at.tzinfo == timezone.utc
+    assert contact.updated_at.tzinfo == timezone.utc
+
+    draft = CommunicationDraftResponse(
+        id="d_1",
+        action_id=None,
+        channel="whatsapp",
+        contact_id=None,
+        recipient_name="Aman",
+        recipient_address="+919800000001",
+        subject=None,
+        body="Hello",
+        action_url=None,
+        status="prepared",
+        created_at=naive,
+    )
+    assert draft.created_at.tzinfo == timezone.utc
+
+    # End-to-end SQLite round-trip: naive SQLite datetimes returned by API serialize with Z
+    app, _ = _make_test_app(tmp_path, "utc_json.db")
+    with TestClient(app) as client:
+        p = client.post(
+            "/api/v1/commands/interpret",
+            json={"text": "Tomorrow 10 AM dentist appointment and remind me 30 minutes before and create task carry reports"},
+        ).json()["plan"]
+        assert p["created_at"].endswith("Z")
+        assert p["actions"][0]["created_at"].endswith("Z")
+
+        client.post(f"/api/v1/plans/{p['id']}/approve", json={"plan_version": 1, "decision": "approved"})
+        client.post(f"/api/v1/plans/{p['id']}/execute", json={"plan_version": 1})
+
+        events = client.get("/api/v1/calendar/events").json()
+        assert len(events) == 1
+        assert events[0]["start_at_utc"].endswith("Z")
+        assert events[0]["end_at_utc"].endswith("Z")
+        assert events[0]["created_at"].endswith("Z")
+
+        reminders = client.get("/api/v1/reminders").json()
+        assert len(reminders) == 1
+        assert reminders[0]["remind_at_utc"].endswith("Z")
+        assert reminders[0]["created_at"].endswith("Z")
+
+        tasks = client.get("/api/v1/tasks").json()
+        assert len(tasks) == 1
+        assert tasks[0]["created_at"].endswith("Z")
+

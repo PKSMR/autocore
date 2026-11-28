@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 import re
 from typing import Annotated, Any, Literal
 
@@ -22,7 +22,15 @@ def validate_email_field(value: str) -> str:
         return cleaned.lower()
 
 
+def normalize_utc_datetime(value: datetime) -> datetime:
+    """Normalize naive SQLite datetimes as UTC and convert aware datetimes to UTC."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
 ValidatedEmail = Annotated[str, AfterValidator(validate_email_field)]
+UTCDatetime = Annotated[datetime, AfterValidator(normalize_utc_datetime)]
 
 
 class StrictAPIModel(BaseModel):
@@ -93,8 +101,8 @@ class ContactResponse(BaseModel):
     relationship_label: str | None
     aliases: list[str]
     is_demo: bool
-    created_at: datetime
-    updated_at: datetime
+    created_at: UTCDatetime
+    updated_at: UTCDatetime
 
 
 # --- Speech ---
@@ -169,8 +177,8 @@ class ActionResponseItem(BaseModel):
     result_payload: dict[str, Any] | None
     error_code: str | None
     error_message: str | None
-    created_at: datetime
-    updated_at: datetime
+    created_at: UTCDatetime
+    updated_at: UTCDatetime
 
 
 class PlanResponse(BaseModel):
@@ -186,8 +194,8 @@ class PlanResponse(BaseModel):
     actions: list[ActionResponseItem]
     pending_clarifications: list[ClarificationResponseItem]
     spoken_summary: str
-    created_at: datetime
-    updated_at: datetime
+    created_at: UTCDatetime
+    updated_at: UTCDatetime
 
 
 class InterpretResponse(BaseModel):
@@ -239,13 +247,13 @@ class CalendarEventResponse(BaseModel):
     id: str
     action_id: str | None
     title: str
-    start_at_utc: datetime
-    end_at_utc: datetime
+    start_at_utc: UTCDatetime
+    end_at_utc: UTCDatetime
     timezone: str
     location: str | None
     description: str | None
     ics_uid: str
-    created_at: datetime
+    created_at: UTCDatetime
 
 
 class TaskResponse(BaseModel):
@@ -254,11 +262,11 @@ class TaskResponse(BaseModel):
     plan_id: str | None
     title: str
     description: str | None
-    due_at_utc: datetime | None
+    due_at_utc: UTCDatetime | None
     timezone: str
     status: str
-    completed_at: datetime | None
-    created_at: datetime
+    completed_at: UTCDatetime | None
+    created_at: UTCDatetime
 
 
 class TaskUpdateRequest(StrictAPIModel):
@@ -274,12 +282,12 @@ class ReminderResponse(BaseModel):
     linked_event_id: str | None
     linked_task_id: str | None
     title: str
-    remind_at_utc: datetime
+    remind_at_utc: UTCDatetime
     timezone: str
     offset_minutes: int | None
     status: str
-    delivered_at: datetime | None
-    created_at: datetime
+    delivered_at: UTCDatetime | None
+    created_at: UTCDatetime
 
 
 class CommunicationDraftResponse(BaseModel):
@@ -293,7 +301,7 @@ class CommunicationDraftResponse(BaseModel):
     body: str
     action_url: str | None
     status: str
-    created_at: datetime
+    created_at: UTCDatetime
 
 
 class PreferencesResponse(BaseModel):
