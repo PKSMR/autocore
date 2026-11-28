@@ -43,13 +43,18 @@ _NON_ACTIONABLE_CHAT_PATTERNS = re.compile(
 )
 
 _CANCEL_PLAN_RE = re.compile(
-    r"\b(cancel\s+(?:this\s+|the\s+|entire\s+|all\s+)?plan|cancel\s+everything|sab\s+cancel|chhod\s+do|mat\s+karo\s+kuch)\b",
+    r"\b((?:cancel|abort|discard|drop)\s+(?:(?:this|the|entire|whole|all|current|pending|full|of)\s+)*plan|"
+    r"cancel\s+everything|sab\s+cancel|chhod\s+do|mat\s+karo\s+kuch|पूरा\s+प्लान\s+(?:कैंसल|रद्द))\b",
     re.IGNORECASE,
 )
 
 _CALENDAR_CUES = re.compile(
     r"\b(calendar|appointment|meeting|schedule|event|doctor|clinic|dentist|hospital|interview|"
-    r"checkup|consultation|(?:client|family|team|doctor|standup|sync)\s+call|call\s+with)\b|"
+    r"checkup|check-up|consultation|standup(?!\s+comedy)|briefing|workshop|webinar|"
+    r"(?:daily|team|client|weekly|morning)\s+(?:standup|sync)|"
+    r"(?:client|family|team|doctor|standup|sync)\s+call|call\s+with|"
+    r"(?:pharmacy|clinic|doctor|hospital|dentist|therapy|physio)\s+visit|"
+    r"(?:therapy|physio|training|study)\s+session)\b|"
     r"कैलेंडर|मीटिंग|अपॉइंटमेंट|डॉक्टर|क्लीनिक|अस्पताल",
     re.IGNORECASE,
 )
@@ -283,11 +288,19 @@ def _extract_event_title(text: str) -> str:
     if "appointment" in lower or "अपॉइंटमेंट" in text:
         return "Appointment"
 
-    # Strip scheduling boilerplate to extract a clean short title
-    cleaned = re.sub(
-        r"\b(kal|aaj|parso|today|tomorrow|subah|shaam|raat|morning|evening|afternoon|at|on|in|mein|baje|add|kar\s+do|schedule|calendar|event|please)\b",
+    # Strip scheduling boilerplate and .ics export tail to extract a clean short title
+    title_source = re.sub(
+        r"\b(?:and|aur)?\s*(?:export|generate|download|create)\s+(?:an?\s+)?\.?ics(?:\s+file)?\b",
         " ",
         text,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"\b(kal|aaj|parso|today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
+        r"subah|shaam|raat|morning|evening|afternoon|at|on|in|mein|baje|add|karo|karna|kar\s+do|kar\s+dena|"
+        r"schedule|calendar|event|please)\b",
+        " ",
+        title_source,
         flags=re.IGNORECASE,
     )
     cleaned = re.sub(r"\b\d{1,2}(:\d{2})?\s*(am|pm)?\b", " ", cleaned, flags=re.IGNORECASE)
@@ -496,6 +509,19 @@ def parse_command_deterministic(
     # If user says "Aman ko mat bhejna" without a replacement, don't generate a WhatsApp action for Aman
     dt_res = resolve_datetime(text, reference_now_utc, tz_name)
     offset_min = extract_reminder_offset_minutes(text)
+
+    if (
+        has_ics
+        and not has_calendar
+        and not has_whatsapp
+        and not has_email
+        and (
+            dt_res.date_resolved is not None
+            or dt_res.hour is not None
+            or re.search(r"\b(add|schedule|create|book|set|karo|kar\s+do|kar\s+dena)\b", command_clause, re.IGNORECASE)
+        )
+    ):
+        has_calendar = True
 
     actions: list[ProposedActionSpec] = []
     cal_ref: str | None = None

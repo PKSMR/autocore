@@ -326,6 +326,20 @@ def _apply_post_llm_safety_guards(bounded_text: str, llm_out: IntelligenceOutput
             det_types = {a.action_type for a in det_check.actions}
             if det_types - llm_types:
                 return det_check
+            # Guard 4b: Prevent LLM from turning a past-tense background clause ("Yesterday I visited...")
+            # into a duplicate calendar_create_event alongside the scheduled action.
+            llm_cal_count = sum(1 for a in llm_out.actions if a.action_type == "calendar_create_event")
+            det_cal_count = sum(1 for a in det_check.actions if a.action_type == "calendar_create_event")
+            if (
+                llm_cal_count > det_cal_count
+                and det_cal_count == 1
+                and re.search(
+                    r"\b(yesterday|visited|went\s+to|last\s+(?:week|night|month)|already\s+(?:saw|met|visited)|kal\s+(?:gaya|gayi))\b",
+                    bounded_text,
+                    re.IGNORECASE,
+                )
+            ):
+                return det_check
 
     return llm_out
 
