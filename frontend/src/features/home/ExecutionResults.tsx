@@ -1,6 +1,11 @@
-import { useRef, useState } from "react";
+import { useRef, useState, type MouseEvent } from "react";
 import { Copy, Download, ExternalLink, RotateCw } from "lucide-react";
-import { getCalendarIcsDownloadUrl, isSafeExternalActionUrl } from "../../api/client";
+import {
+  ApiError,
+  downloadCalendarIcsFromUrl,
+  getCalendarIcsDownloadUrl,
+  isSafeExternalActionUrl,
+} from "../../api/client";
 import { Alert, Button, Card, StatusLabel } from "../../components/ui";
 import type { ActionItem, Plan } from "../../types/autocore";
 import { getActionStatusVariant } from "./ActionCard";
@@ -34,6 +39,8 @@ export function ExecutionResults({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [copyErrorId, setCopyErrorId] = useState<string | null>(null);
   const [copyAnnouncement, setCopyAnnouncement] = useState("");
+  const [downloadingIcsId, setDownloadingIcsId] = useState<string | null>(null);
+  const [icsError, setIcsError] = useState<{ actionId: string; message: string } | null>(null);
   const copyCountRef = useRef(0);
 
   const resultActions = [...plan.actions]
@@ -41,6 +48,31 @@ export function ExecutionResults({
     .sort((a, b) => a.execution_order - b.execution_order);
 
   if (resultActions.length === 0) return null;
+
+  const handleDownloadIcs = async (
+    event: MouseEvent<HTMLAnchorElement>,
+    actionId: string,
+    icsUrl: string,
+    fallbackFilename: string,
+  ) => {
+    event.preventDefault();
+    if (downloadingIcsId === actionId) return;
+    setDownloadingIcsId(actionId);
+    setIcsError((prev) => (prev?.actionId === actionId ? null : prev));
+    try {
+      const result = await downloadCalendarIcsFromUrl(icsUrl, fallbackFilename);
+      setCopyAnnouncement(`Downloaded ${result.filename}.`);
+    } catch (err) {
+      const message =
+        err instanceof ApiError
+          ? err.message
+          : "Unable to download the .ics calendar file right now.";
+      setIcsError({ actionId, message });
+      setCopyAnnouncement(`Calendar download failed: ${message}`);
+    } finally {
+      setDownloadingIcsId((prev) => (prev === actionId ? null : prev));
+    }
+  };
 
   const handleCopy = async (action: ActionItem, text: string) => {
     try {
@@ -109,6 +141,7 @@ export function ExecutionResults({
         const icsUrl =
           action.result_payload?.ics_export_url ||
           (eventId ? getCalendarIcsDownloadUrl(eventId) : null);
+        const filename = eventId ? `autocore-${eventId}.ics` : "autocore-event.ics";
         return (
           <>
             <p className={styles.truthNote}>
@@ -119,13 +152,24 @@ export function ExecutionResults({
               <div className={styles.actionsRow}>
                 <a
                   href={icsUrl}
-                  download
+                  download={filename}
+                  aria-busy={downloadingIcsId === action.id || undefined}
                   className={`${styles.externalLink} ${styles.secondaryLink}`}
+                  onClick={(e) => void handleDownloadIcs(e, action.id, icsUrl, filename)}
                 >
                   <Download size={18} aria-hidden="true" />
-                  <span>Download .ics calendar file</span>
+                  <span>
+                    {downloadingIcsId === action.id
+                      ? "Downloading .ics…"
+                      : "Download .ics calendar file"}
+                  </span>
                 </a>
               </div>
+            )}
+            {icsError?.actionId === action.id && (
+              <Alert variant="error" title="Could not download .ics file">
+                {icsError.message}
+              </Alert>
             )}
           </>
         );
@@ -136,19 +180,31 @@ export function ExecutionResults({
         const downloadUrl =
           action.result_payload?.ics_download_url ||
           (eventId ? getCalendarIcsDownloadUrl(eventId) : null);
+        const filename = action.result_payload?.ics_filename || "autocore-event.ics";
         return (
-          <div className={styles.actionsRow}>
-            {isSafeExternalActionUrl(downloadUrl) && (
-              <a
-                href={downloadUrl}
-                download={action.result_payload?.ics_filename || "autocore-event.ics"}
-                className={styles.externalLink}
-              >
-                <Download size={18} aria-hidden="true" />
-                <span>Download .ics file</span>
-              </a>
+          <>
+            <div className={styles.actionsRow}>
+              {isSafeExternalActionUrl(downloadUrl) && (
+                <a
+                  href={downloadUrl}
+                  download={filename}
+                  aria-busy={downloadingIcsId === action.id || undefined}
+                  className={styles.externalLink}
+                  onClick={(e) => void handleDownloadIcs(e, action.id, downloadUrl, filename)}
+                >
+                  <Download size={18} aria-hidden="true" />
+                  <span>
+                    {downloadingIcsId === action.id ? "Downloading .ics…" : "Download .ics file"}
+                  </span>
+                </a>
+              )}
+            </div>
+            {icsError?.actionId === action.id && (
+              <Alert variant="error" title="Could not download .ics file">
+                {icsError.message}
+              </Alert>
             )}
-          </div>
+          </>
         );
       }
 

@@ -1,6 +1,11 @@
 import { defineConfig } from "@playwright/test";
 
-const browserName = (process.env.PLAYWRIGHT_BROWSER || "chromium") as "chromium" | "firefox" | "webkit";
+const SUPPORTED_BROWSERS = new Set(["chromium", "firefox", "webkit"]);
+const rawBrowser = process.env.PLAYWRIGHT_BROWSER || "chromium";
+const browserName = (SUPPORTED_BROWSERS.has(rawBrowser) ? rawBrowser : "chromium") as
+  | "chromium"
+  | "firefox"
+  | "webkit";
 
 export default defineConfig({
   testDir: "./e2e",
@@ -20,6 +25,7 @@ export default defineConfig({
       ? {
           launchOptions: {
             firefoxUserPrefs: {
+              // Software rendering keeps headless Firefox stable without disabling process sandboxing.
               "layers.acceleration.disabled": true,
               "gfx.webrender.software": true,
             },

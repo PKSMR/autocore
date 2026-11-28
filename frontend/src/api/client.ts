@@ -28,6 +28,39 @@ import type {
 
 const BASE = "/api/v1";
 
+export type AuthMode = "open" | "demo_protected";
+
+export interface AuthSessionStatus {
+  auth_required: boolean;
+  authenticated: boolean;
+  mode: AuthMode;
+}
+
+export interface IcsDownloadResult {
+  filename: string;
+  size: number;
+}
+
+type UnauthenticatedListener = (error: ApiError) => void;
+const unauthenticatedListeners = new Set<UnauthenticatedListener>();
+
+export function subscribeUnauthenticated(listener: UnauthenticatedListener): () => void {
+  unauthenticatedListeners.add(listener);
+  return () => {
+    unauthenticatedListeners.delete(listener);
+  };
+}
+
+function notifyUnauthenticated(error: ApiError): void {
+  for (const listener of unauthenticatedListeners) {
+    try {
+      listener(error);
+    } catch {
+      // Never allow listener errors to mask the original ApiError
+    }
+  }
+}
+
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
@@ -58,6 +91,10 @@ export class ApiError extends Error {
 
   get isPolicyRejected(): boolean {
     return this.status === 403 && this.code === "POLICY_REJECTED";
+  }
+
+  get isUnauthenticated(): boolean {
+    return this.status === 401 || this.code === "UNAUTHENTICATED";
   }
 
   get isAborted(): boolean {
@@ -179,9 +216,18 @@ async function parseErrorResponse(res: Response): Promise<ApiError> {
   });
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const headers = new Headers(init?.headers);
-  if (!(init?.body instanceof Blob) && !(init?.body instanceof ArrayBuffer) && !ArrayBuffer.isView(init?.body)) {
+interface RequestOptions extends RequestInit {
+  suppressUnauthenticatedEvent?: boolean;
+}
+
+async function request<T>(path: string, init?: RequestOptions): Promise<T> {
+  const { suppressUnauthenticatedEvent = false, ...fetchInit } = init ?? {};
+  const headers = new Headers(fetchInit.headers);
+  if (
+    !(fetchInit.body instanceof Blob) &&
+    !(fetchInit.body instanceof ArrayBuffer) &&
+    !ArrayBuffer.isView(fetchInit.body)
+  ) {
     if (!headers.has("Content-Type")) {
       headers.set("Content-Type", "application/json");
     }
@@ -190,7 +236,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let res: Response;
   try {
     res = await fetch(`${BASE}${path}`, {
-      ...init,
+      ...fetchInit,
+      credentials: fetchInit.credentials ?? "include",
       headers,
     });
   } catch (err) {
@@ -202,7 +249,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
 
   if (!res.ok) {
-    throw await parseErrorResponse(res);
+    const apiErr = await parseErrorResponse(res);
+    if (!suppressUnauthenticatedEvent && apiErr.isUnauthenticated) {
+      notifyUnauthenticated(apiErr);
+    }
+    throw apiErr;
   }
 
   const contentType = res.headers.get("content-type") ?? "";
@@ -227,6 +278,77 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
 }
 
+function parseContentDispositionFilename(headerValue: string | null, fallbackFilename: string): string {
+  if (!headerValue) return fallbackFilename;
+  const quotedMatch = /filename="([^"]+)"/i.exec(headerValue);
+  const plainMatch = /filename=([^;\s]+)/i.exec(headerValue);
+  const rawName = (quotedMatch?.[1] ?? plainMatch?.[1] ?? "").trim();
+  if (!rawName) return fallbackFilename;
+  const sanitized = rawName.replace(/[/\\:*?"<>|]+/g, "_").trim();
+  return sanitized || fallbackFilename;
+}
+
+export async function downloadCalendarIcsFromUrl(
+  icsUrl: string,
+  fallbackFilename = "autocore-event.ics",
+  signal?: AbortSignal,
+): Promise<IcsDownloadResult> {
+  if (!isSafeExternalActionUrl(icsUrl) || !icsUrl.startsWith("/api/v1/")) {
+    throw new ApiError({
+      status: 0,
+      code: "INVALID_URL",
+      message: "Blocked unsafe calendar download URL.",
+      recoverable: false,
+    });
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(icsUrl, {
+      method: "GET",
+      credentials: "include",
+      signal,
+    });
+  } catch (err) {
+    throw normalizeFetchError(err);
+  }
+
+  if (!res.ok) {
+    const apiErr = await parseErrorResponse(res);
+    if (apiErr.isUnauthenticated) {
+      notifyUnauthenticated(apiErr);
+    }
+    throw apiErr;
+  }
+
+  const filename = parseContentDispositionFilename(
+    res.headers.get("content-disposition"),
+    fallbackFilename,
+  );
+  const blob = await res.blob();
+
+  if (typeof document !== "undefined" && typeof URL.createObjectURL === "function") {
+    const objectUrl = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = objectUrl;
+    anchor.download = filename;
+    anchor.style.display = "none";
+    document.body.appendChild(anchor);
+    try {
+      anchor.click();
+    } finally {
+      anchor.remove();
+      window.setTimeout(() => {
+        if (typeof URL.revokeObjectURL === "function") {
+          URL.revokeObjectURL(objectUrl);
+        }
+      }, 1000);
+    }
+  }
+
+  return { filename, size: blob.size };
+}
+
 export interface InterpretCommandOptions {
   timezone?: string | null;
   inputSource?: InputSource;
@@ -240,6 +362,25 @@ export interface TranscribeAudioOptions {
 }
 
 export const autoCoreApi = {
+  // --- Auth Session (Cookie-based Protected Demo Mode) ---
+  getAuthSession: (signal?: AbortSignal) =>
+    request<AuthSessionStatus>("/auth/session", { signal, suppressUnauthenticatedEvent: true }),
+
+  createAuthSession: (token: string, signal?: AbortSignal) =>
+    request<AuthSessionStatus>("/auth/session", {
+      method: "POST",
+      body: JSON.stringify({ token }),
+      signal,
+      suppressUnauthenticatedEvent: true,
+    }),
+
+  logoutAuthSession: (signal?: AbortSignal) =>
+    request<AuthSessionStatus | void>("/auth/logout", {
+      method: "POST",
+      signal,
+      suppressUnauthenticatedEvent: true,
+    }),
+
   // --- Health, Readiness & Capabilities ---
   getHealth: (signal?: AbortSignal) => request<HealthResponse>("/health", { signal }),
   getReady: (signal?: AbortSignal) => request<ReadyResponse>("/ready", { signal }),
@@ -413,6 +554,13 @@ export const autoCoreApi = {
 
   getCalendarEvent: (eventId: string, signal?: AbortSignal) =>
     request<CalendarEvent>(`/calendar/events/${encodeURIComponent(eventId)}`, { signal }),
+
+  downloadCalendarIcs: (eventId: string, filename?: string, signal?: AbortSignal) =>
+    downloadCalendarIcsFromUrl(
+      getCalendarIcsDownloadUrl(eventId),
+      filename ?? `autocore-${eventId}.ics`,
+      signal,
+    ),
 
   listTasks: (signal?: AbortSignal) => request<TaskItem[]>("/tasks", { signal }),
 

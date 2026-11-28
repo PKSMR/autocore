@@ -1,8 +1,9 @@
 import type { ReactNode } from "react";
-import { useId } from "react";
-import { RefreshCw } from "lucide-react";
+import { useId, useState } from "react";
+import { LogOut, RefreshCw } from "lucide-react";
 import { Alert, Button, Card, StatusLabel } from "../../components/ui";
 import { useAccessibility, type TextScale } from "../../context/AccessibilityContext";
+import { useCapabilities } from "../../context/CapabilitiesContext";
 import type { PreferredLanguage } from "../../types/autocore";
 import routeStyles from "../routes/RoutePage.module.css";
 import styles from "./SettingsView.module.css";
@@ -54,6 +55,8 @@ export function SettingsView({ onBackHome }: { onBackHome: () => void }) {
     updatePreferences,
     syncPreferences,
   } = useAccessibility();
+  const { authRequired, authenticated, logoutDemoSession } = useCapabilities();
+  const [signingOut, setSigningOut] = useState(false);
 
   const tzSelectId = useId();
   const timezoneChoices = TIMEZONE_OPTIONS.includes(timezone)
@@ -259,6 +262,29 @@ export function SettingsView({ onBackHome }: { onBackHome: () => void }) {
           </button>
         </div>
       </Card>
+
+      {authRequired && authenticated && (
+        <Card className={styles.group}>
+          <h2 className={styles.groupTitle}>Protected demo session</h2>
+          <p className={styles.groupDescription}>
+            You are signed in with an HttpOnly session cookie for protected demo mode. Sign out to
+            lock AutoCore on this browser.
+          </p>
+          <div className={styles.optionRow}>
+            <Button
+              variant="secondary"
+              loading={signingOut}
+              leadingIcon={<LogOut size={16} />}
+              onClick={() => {
+                setSigningOut(true);
+                void logoutDemoSession().finally(() => setSigningOut(false));
+              }}
+            >
+              Sign out
+            </Button>
+          </div>
+        </Card>
+      )}
 
       <div>
         <Button variant="secondary" onClick={onBackHome}>

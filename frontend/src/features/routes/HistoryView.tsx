@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
 import {
   Copy,
   Download,
@@ -12,6 +12,7 @@ import {
 import {
   ApiError,
   autoCoreApi,
+  downloadCalendarIcsFromUrl,
   getCalendarIcsDownloadUrl,
   isSafeExternalActionUrl,
 } from "../../api/client";
@@ -106,6 +107,27 @@ function HistoryActionDetailItem({
 }) {
   const effectiveTimezone = userTimezone || planTimezone;
   const { copiedKey, copyErrorKey, onCopy } = copyState;
+  const [downloadingIcs, setDownloadingIcs] = useState(false);
+  const [icsError, setIcsError] = useState<string | null>(null);
+
+  const handleDownloadIcs = async (
+    event: MouseEvent<HTMLAnchorElement>,
+    icsUrl: string,
+    fallbackFilename: string,
+  ) => {
+    event.preventDefault();
+    if (downloadingIcs) return;
+    setDownloadingIcs(true);
+    setIcsError(null);
+    try {
+      await downloadCalendarIcsFromUrl(icsUrl, fallbackFilename);
+    } catch (err) {
+      const apiErr = toApiError(err, "Unable to download the .ics calendar file.");
+      setIcsError(apiErr.message);
+    } finally {
+      setDownloadingIcs(false);
+    }
+  };
 
   const renderOutcomeDetails = () => {
     if (action.status === "failed") {
@@ -143,6 +165,7 @@ function HistoryActionDetailItem({
         const icsUrl =
           action.result_payload?.ics_export_url ||
           (eventId ? getCalendarIcsDownloadUrl(eventId) : null);
+        const filename = eventId ? `autocore-${eventId}.ics` : "autocore-event.ics";
         const startAt = action.result_payload?.start_at_utc ?? action.params.start_at_utc;
         return (
           <>
@@ -159,13 +182,22 @@ function HistoryActionDetailItem({
               <div className={styles.actionsRow}>
                 <a
                   href={icsUrl}
-                  download
+                  download={filename}
+                  aria-busy={downloadingIcs || undefined}
                   className={`${styles.externalLink} ${styles.secondaryLink}`}
+                  onClick={(e) => void handleDownloadIcs(e, icsUrl, filename)}
                 >
                   <Download size={18} aria-hidden="true" />
-                  <span>Download .ics calendar file</span>
+                  <span>
+                    {downloadingIcs ? "Downloading .ics…" : "Download .ics calendar file"}
+                  </span>
                 </a>
               </div>
+            )}
+            {icsError && (
+              <Alert variant="error" title="Could not download .ics file">
+                {icsError}
+              </Alert>
             )}
           </>
         );
@@ -176,17 +208,27 @@ function HistoryActionDetailItem({
         const downloadUrl =
           action.result_payload?.ics_download_url ||
           (eventId ? getCalendarIcsDownloadUrl(eventId) : null);
+        const filename = action.result_payload?.ics_filename || "autocore-event.ics";
         return isSafeExternalActionUrl(downloadUrl) ? (
-          <div className={styles.actionsRow}>
-            <a
-              href={downloadUrl}
-              download={action.result_payload?.ics_filename || "autocore-event.ics"}
-              className={`${styles.externalLink} ${styles.secondaryLink}`}
-            >
-              <Download size={18} aria-hidden="true" />
-              <span>Download .ics file</span>
-            </a>
-          </div>
+          <>
+            <div className={styles.actionsRow}>
+              <a
+                href={downloadUrl}
+                download={filename}
+                aria-busy={downloadingIcs || undefined}
+                className={`${styles.externalLink} ${styles.secondaryLink}`}
+                onClick={(e) => void handleDownloadIcs(e, downloadUrl, filename)}
+              >
+                <Download size={18} aria-hidden="true" />
+                <span>{downloadingIcs ? "Downloading .ics…" : "Download .ics file"}</span>
+              </a>
+            </div>
+            {icsError && (
+              <Alert variant="error" title="Could not download .ics file">
+                {icsError}
+              </Alert>
+            )}
+          </>
         ) : null;
       }
 

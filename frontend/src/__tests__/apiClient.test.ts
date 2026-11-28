@@ -2,8 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ApiError,
   autoCoreApi,
+  downloadCalendarIcsFromUrl,
   getCalendarIcsDownloadUrl,
   isSafeExternalActionUrl,
+  subscribeUnauthenticated,
 } from "../api/client";
 
 describe("autoCoreApi client", () => {
@@ -166,5 +168,111 @@ describe("autoCoreApi client", () => {
     expect(isSafeExternalActionUrl("javascript:alert(1)")).toBe(false);
     expect(isSafeExternalActionUrl("http://evil.example/phish")).toBe(false);
     expect(getCalendarIcsDownloadUrl("ev/1")).toBe("/api/v1/calendar/events/ev%2F1/ics");
+  });
+
+  it("includes credentials on all requests and handles auth session endpoints, 401 listener, and ICS blob downloads", async () => {
+    const listener = vi.fn();
+    const unsubscribe = subscribeUnauthenticated(listener);
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ auth_required: true, authenticated: false, mode: "demo_protected" }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    const session = await autoCoreApi.getAuthSession();
+    expect(session).toEqual({ auth_required: true, authenticated: false, mode: "demo_protected" });
+    expect(fetchMock.mock.calls[0][1]?.credentials).toBe("include");
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: {
+            code: "UNAUTHENTICATED",
+            message: "Invalid demo token.",
+            details: {},
+            recoverable: true,
+          },
+        }),
+        { status: 401, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    await expect(autoCoreApi.createAuthSession("wrong")).rejects.toMatchObject({
+      status: 401,
+      code: "UNAUTHENTICATED",
+      isUnauthenticated: true,
+    });
+    // Login form failure must NOT broadcast global unauthenticated reset
+    expect(listener).not.toHaveBeenCalled();
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ auth_required: true, authenticated: true, mode: "demo_protected" }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    await expect(autoCoreApi.createAuthSession("secret")).resolves.toMatchObject({
+      authenticated: true,
+    });
+
+    // Protected ICS download with Blob and Content-Disposition filename
+    const createObjectUrlSpy = vi.fn(() => "blob:http://localhost/ics-1");
+    const revokeObjectUrlSpy = vi.fn();
+    const anchorClickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    vi.stubGlobal("URL", {
+      ...URL,
+      createObjectURL: createObjectUrlSpy,
+      revokeObjectURL: revokeObjectUrlSpy,
+    });
+
+    fetchMock.mockResolvedValueOnce(
+      new Response("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n", {
+        status: 200,
+        headers: {
+          "Content-Type": "text/calendar; charset=utf-8",
+          "Content-Disposition": 'attachment; filename="doctor.ics"',
+        },
+      }),
+    );
+    const dl = await autoCoreApi.downloadCalendarIcs("evt_1");
+    expect(dl.filename).toBe("doctor.ics");
+    expect(dl.size).toBeGreaterThan(0);
+    expect(fetchMock.mock.calls[3][0]).toBe("/api/v1/calendar/events/evt_1/ics");
+    expect(fetchMock.mock.calls[3][1]?.credentials).toBe("include");
+    expect(createObjectUrlSpy).toHaveBeenCalledTimes(1);
+    expect(anchorClickSpy).toHaveBeenCalledTimes(1);
+    anchorClickSpy.mockRestore();
+
+    // 401 on non-auth endpoint notifies global unauthenticated listener
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: {
+            code: "UNAUTHENTICATED",
+            message: "Session expired.",
+            details: {},
+            recoverable: true,
+          },
+        }),
+        { status: 401, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    await expect(downloadCalendarIcsFromUrl("/api/v1/calendar/events/evt_1/ics")).rejects.toMatchObject({
+      status: 401,
+      isUnauthenticated: true,
+    });
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ auth_required: true, authenticated: false, mode: "demo_protected" }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    await expect(autoCoreApi.logoutAuthSession()).resolves.toMatchObject({
+      authenticated: false,
+    });
+
+    unsubscribe();
   });
 });

@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { Calendar, Clock, Download, Globe, MapPin, RefreshCw } from "lucide-react";
 import {
   ApiError,
   autoCoreApi,
+  downloadCalendarIcsFromUrl,
   getCalendarIcsDownloadUrl,
   isSafeExternalActionUrl,
 } from "../../api/client";
@@ -165,6 +166,8 @@ export function CalendarView({ onBackHome }: { onBackHome: () => void }) {
   const [detailEvent, setDetailEvent] = useState<CalendarEvent | null>(null);
   const [detailLoading, setDetailLoading] = useState<boolean>(false);
   const [detailError, setDetailError] = useState<ApiError | null>(null);
+  const [downloadingEventId, setDownloadingEventId] = useState<string | null>(null);
+  const [icsDownloadError, setIcsDownloadError] = useState<string | null>(null);
 
   const listControllerRef = useRef<AbortController | null>(null);
   const detailControllerRef = useRef<AbortController | null>(null);
@@ -237,7 +240,31 @@ export function CalendarView({ onBackHome }: { onBackHome: () => void }) {
     setDetailEvent(null);
     setDetailError(null);
     setDetailLoading(false);
+    setIcsDownloadError(null);
   }, []);
+
+  const handleDownloadIcs = useCallback(
+    async (
+      event: MouseEvent<HTMLAnchorElement>,
+      eventId: string,
+      icsUrl: string,
+      filename: string,
+    ) => {
+      event.preventDefault();
+      if (downloadingEventId === eventId) return;
+      setDownloadingEventId(eventId);
+      setIcsDownloadError(null);
+      try {
+        await downloadCalendarIcsFromUrl(icsUrl, filename);
+      } catch (err) {
+        const apiErr = toApiError(err, "Unable to download the .ics calendar file.");
+        setIcsDownloadError(apiErr.message);
+      } finally {
+        setDownloadingEventId((prev) => (prev === eventId ? null : prev));
+      }
+    },
+    [downloadingEventId],
+  );
 
   const { upcomingGroups, previousGroups, upcomingCount, previousCount } = useMemo(() => {
     const sorted = sortEventsChronologically(events);
@@ -327,11 +354,15 @@ export function CalendarView({ onBackHome }: { onBackHome: () => void }) {
               <a
                 href={safeIcsUrl}
                 download={`autocore-${event.id}.ics`}
+                aria-busy={downloadingEventId === event.id || undefined}
                 className={styles.icsLink}
                 aria-label={`Download .ics: ${event.title}`}
+                onClick={(e) =>
+                  void handleDownloadIcs(e, event.id, safeIcsUrl, `autocore-${event.id}.ics`)
+                }
               >
                 <Download size={16} aria-hidden="true" />
-                <span>Download .ics</span>
+                <span>{downloadingEventId === event.id ? "Downloading .ics…" : "Download .ics"}</span>
               </a>
             )}
           </div>
@@ -431,6 +462,20 @@ export function CalendarView({ onBackHome }: { onBackHome: () => void }) {
             </Alert>
           )}
 
+          {icsDownloadError && selectedEventSummary === null && (
+            <Alert
+              variant="error"
+              title="Could not download .ics file"
+              actions={
+                <Button variant="quiet" onClick={() => setIcsDownloadError(null)}>
+                  Dismiss
+                </Button>
+              }
+            >
+              {icsDownloadError}
+            </Alert>
+          )}
+
           {events.length === 0 ? (
             <EmptyState
               icon={<Calendar size={22} />}
@@ -482,11 +527,24 @@ export function CalendarView({ onBackHome }: { onBackHome: () => void }) {
               <a
                 href={safeDetailIcsUrl}
                 download={`autocore-${activeDetailEvent.id}.ics`}
+                aria-busy={downloadingEventId === activeDetailEvent.id || undefined}
                 className={`${styles.icsLink} ${styles.icsPrimary}`}
                 aria-label={`Download .ics file for ${activeDetailEvent.title}`}
+                onClick={(e) =>
+                  void handleDownloadIcs(
+                    e,
+                    activeDetailEvent.id,
+                    safeDetailIcsUrl,
+                    `autocore-${activeDetailEvent.id}.ics`,
+                  )
+                }
               >
                 <Download size={16} aria-hidden="true" />
-                <span>Download .ics</span>
+                <span>
+                  {downloadingEventId === activeDetailEvent.id
+                    ? "Downloading .ics…"
+                    : "Download .ics"}
+                </span>
               </a>
             )}
             <Button variant="secondary" onClick={closeDetailDialog}>
@@ -495,6 +553,11 @@ export function CalendarView({ onBackHome }: { onBackHome: () => void }) {
           </>
         }
       >
+        {icsDownloadError && (
+          <Alert variant="error" title="Could not download .ics file">
+            {icsDownloadError}
+          </Alert>
+        )}
         {detailLoading ? (
           <LoadingState label="Loading event details…" />
         ) : detailError ? (

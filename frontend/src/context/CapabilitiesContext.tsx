@@ -8,7 +8,13 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { ApiError, autoCoreApi } from "../api/client";
+import {
+  ApiError,
+  autoCoreApi,
+  subscribeUnauthenticated,
+  type AuthMode,
+  type AuthSessionStatus,
+} from "../api/client";
 import type { Capabilities } from "../types/autocore";
 
 export type BackendConnectionStatus = "checking" | "available" | "unavailable";
@@ -22,6 +28,14 @@ interface CapabilitiesContextValue {
   canInterpretCommands: boolean;
   statusHeadline: string;
   statusDetail: string;
+  authRequired: boolean;
+  authenticated: boolean;
+  authMode: AuthMode;
+  needsUnlock: boolean;
+  authNotice: string | null;
+  clearAuthNotice: () => void;
+  unlockDemoSession: (token: string) => Promise<void>;
+  logoutDemoSession: () => Promise<void>;
   refresh: () => Promise<void>;
 }
 
@@ -31,7 +45,15 @@ function deriveStatusCopy(
   backendStatus: BackendConnectionStatus,
   capabilities: Capabilities | null,
   error: ApiError | null,
+  needsUnlock: boolean,
 ): { headline: string; detail: string } {
+  if (needsUnlock) {
+    return {
+      headline: "Demo access required",
+      detail: "Protected demo mode is active. Enter the demo access token to unlock AutoCore.",
+    };
+  }
+
   if (backendStatus === "checking" && !capabilities) {
     return {
       headline: "Checking AutoCore availability...",
@@ -83,12 +105,42 @@ function deriveStatusCopy(
   };
 }
 
+function toApiError(err: unknown, fallbackMessage: string): ApiError {
+  if (err instanceof ApiError) return err;
+  return new ApiError({
+    status: 0,
+    code: "NETWORK_ERROR",
+    message: fallbackMessage,
+    recoverable: true,
+  });
+}
+
 export function CapabilitiesProvider({ children }: { children: ReactNode }) {
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
   const [backendStatus, setBackendStatus] = useState<BackendConnectionStatus>("checking");
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<ApiError | null>(null);
+
+  const [authRequired, setAuthRequired] = useState<boolean>(false);
+  const [authenticated, setAuthenticated] = useState<boolean>(true);
+  const [authMode, setAuthMode] = useState<AuthMode>("open");
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+
   const inFlightRef = useRef<AbortController | null>(null);
+
+  const clearAuthNotice = useCallback(() => setAuthNotice(null), []);
+
+  const enterLockedState = useCallback((apiErr: ApiError | null, notice?: string) => {
+    setAuthRequired(true);
+    setAuthenticated(false);
+    setAuthMode("demo_protected");
+    setCapabilities(null);
+    setBackendStatus("unavailable");
+    setError(apiErr);
+    if (notice) {
+      setAuthNotice(notice);
+    }
+  }, []);
 
   const refresh = useCallback(async () => {
     if (inFlightRef.current) {
@@ -100,23 +152,53 @@ export function CapabilitiesProvider({ children }: { children: ReactNode }) {
     setLoading(true);
 
     try {
+      let session: AuthSessionStatus | null = null;
+      try {
+        session = await autoCoreApi.getAuthSession(controller.signal);
+      } catch (sessionErr) {
+        if (controller.signal.aborted) return;
+        const apiErr = toApiError(sessionErr, "Unable to check AutoCore session.");
+        if (apiErr.isAborted) return;
+        if (apiErr.isUnauthenticated) {
+          enterLockedState(apiErr);
+          return;
+        }
+        // Fallback to getCapabilities when /auth/session is absent (404) or unmocked in unit tests.
+      }
+
+      if (controller.signal.aborted) return;
+
+      if (session) {
+        setAuthRequired(session.auth_required);
+        setAuthenticated(session.auth_required ? session.authenticated : true);
+        setAuthMode(session.mode);
+
+        if (session.auth_required && !session.authenticated) {
+          setCapabilities(null);
+          setBackendStatus("unavailable");
+          setError(null);
+          return;
+        }
+      }
+
       const caps = await autoCoreApi.getCapabilities(controller.signal);
       if (controller.signal.aborted) return;
+
       setCapabilities(caps);
       setBackendStatus("available");
       setError(null);
+      if (!session) {
+        setAuthRequired(false);
+        setAuthenticated(true);
+        setAuthMode("open");
+      }
     } catch (err) {
       if (controller.signal.aborted) return;
-      const apiErr =
-        err instanceof ApiError
-          ? err
-          : new ApiError({
-              status: 0,
-              code: "NETWORK_ERROR",
-              message: "Unable to check AutoCore backend availability.",
-              recoverable: true,
-            });
-      if (!apiErr.isAborted) {
+      const apiErr = toApiError(err, "Unable to check AutoCore backend availability.");
+      if (apiErr.isAborted) return;
+      if (apiErr.isUnauthenticated) {
+        enterLockedState(apiErr);
+      } else {
         setBackendStatus("unavailable");
         setError(apiErr);
       }
@@ -126,7 +208,20 @@ export function CapabilitiesProvider({ children }: { children: ReactNode }) {
         setLoading(false);
       }
     }
-  }, []);
+  }, [enterLockedState]);
+
+  useEffect(() => {
+    const unsubscribe = subscribeUnauthenticated((apiErr) => {
+      inFlightRef.current?.abort();
+      inFlightRef.current = null;
+      setLoading(false);
+      enterLockedState(
+        apiErr,
+        "Your demo session expired or was signed out. Enter the demo access token to continue.",
+      );
+    });
+    return unsubscribe;
+  }, [enterLockedState]);
 
   useEffect(() => {
     void refresh();
@@ -136,10 +231,58 @@ export function CapabilitiesProvider({ children }: { children: ReactNode }) {
     };
   }, [refresh]);
 
+  const unlockDemoSession = useCallback(
+    async (token: string) => {
+      const status = await autoCoreApi.createAuthSession(token);
+      setAuthRequired(status.auth_required);
+      setAuthenticated(status.auth_required ? status.authenticated : true);
+      setAuthMode(status.mode);
+      setAuthNotice(null);
+      setError(null);
+
+      inFlightRef.current?.abort();
+      inFlightRef.current = null;
+      await refresh();
+    },
+    [refresh],
+  );
+
+  const logoutDemoSession = useCallback(async () => {
+    inFlightRef.current?.abort();
+    inFlightRef.current = null;
+    try {
+      const res = await autoCoreApi.logoutAuthSession();
+      if (res && typeof res === "object" && "auth_required" in res) {
+        setAuthRequired(res.auth_required);
+        setAuthenticated(res.auth_required ? res.authenticated : true);
+        setAuthMode(res.mode);
+        if (res.auth_required && !res.authenticated) {
+          setCapabilities(null);
+          setBackendStatus("unavailable");
+          setAuthNotice("You have signed out of protected demo mode.");
+          return;
+        }
+      }
+    } catch (err) {
+      const apiErr = toApiError(err, "Unable to complete sign out.");
+      if (!apiErr.isUnauthenticated) {
+        setError(apiErr);
+      }
+    }
+    if (authRequired) {
+      enterLockedState(null, "You have signed out of protected demo mode.");
+    } else {
+      await refresh();
+    }
+  }, [authRequired, enterLockedState, refresh]);
+
+  const needsUnlock = authRequired && !authenticated;
+
   const canRecordAudio =
-    backendStatus === "available" && capabilities?.stt.state === "ready";
+    !needsUnlock && backendStatus === "available" && capabilities?.stt.state === "ready";
 
   const canInterpretCommands =
+    !needsUnlock &&
     backendStatus === "available" &&
     Boolean(
       capabilities &&
@@ -147,8 +290,8 @@ export function CapabilitiesProvider({ children }: { children: ReactNode }) {
     );
 
   const { headline, detail } = useMemo(
-    () => deriveStatusCopy(backendStatus, capabilities, error),
-    [backendStatus, capabilities, error],
+    () => deriveStatusCopy(backendStatus, capabilities, error, needsUnlock),
+    [backendStatus, capabilities, error, needsUnlock],
   );
 
   const value = useMemo<CapabilitiesContextValue>(
@@ -161,6 +304,14 @@ export function CapabilitiesProvider({ children }: { children: ReactNode }) {
       canInterpretCommands,
       statusHeadline: headline,
       statusDetail: detail,
+      authRequired,
+      authenticated,
+      authMode,
+      needsUnlock,
+      authNotice,
+      clearAuthNotice,
+      unlockDemoSession,
+      logoutDemoSession,
       refresh,
     }),
     [
@@ -172,6 +323,14 @@ export function CapabilitiesProvider({ children }: { children: ReactNode }) {
       canInterpretCommands,
       headline,
       detail,
+      authRequired,
+      authenticated,
+      authMode,
+      needsUnlock,
+      authNotice,
+      clearAuthNotice,
+      unlockDemoSession,
+      logoutDemoSession,
       refresh,
     ],
   );

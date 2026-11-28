@@ -18,6 +18,7 @@ export interface AppShellProps {
   currentRoute: AppRoute;
   onNavigate: (route: AppRoute) => void;
   statusSlot?: ReactNode;
+  authSlot?: ReactNode;
   bannerSlot?: ReactNode;
   dueReminderCount?: number;
   children: ReactNode;
@@ -43,6 +44,7 @@ export function AppShell({
   currentRoute,
   onNavigate,
   statusSlot,
+  authSlot,
   bannerSlot,
   dueReminderCount = 0,
   children,
@@ -255,7 +257,12 @@ export function AppShell({
             <span className={styles.utilityTitle}>{activeConfig.pageTitle}</span>
             <span className={styles.utilitySubtitle}>{activeConfig.description}</span>
           </div>
-          {statusSlot && <div className={styles.utilityStatus}>{statusSlot}</div>}
+          {(statusSlot || authSlot) && (
+            <div className={styles.utilityStatus}>
+              {statusSlot}
+              {authSlot}
+            </div>
+          )}
         </div>
 
         {/* Global Nonintrusive Banner Region (e.g. Due Reminders) */}
