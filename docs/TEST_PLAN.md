@@ -7,8 +7,18 @@ python -m pytest -v
 ```
 Markers in `backend/pyproject.toml`:
 - `unit`: Deterministic schemas, date/time boundaries (IST, leap years, year rollover, `kal` ambiguity), DAG cycle detection, audio magic-bytes, SSRF/sanitization.
-- `integration`: FastAPI + SQLite + Alembic migrations covering Scenarios A–K (compound Hinglish workflow, contextual correction, ambiguous contact clarification, negative instructions, partial failure, duplicate/concurrent execution, restart persistence, missing models, email/task lifecycles).
-- `security`: Policy rejection of shell/financial/prompt-injection instructions, disallowed cross-origin requests, and LLM output rejection fallback.
+- `integration`: FastAPI + SQLite + Alembic migrations covering Scenarios A–T (compound Hinglish workflow, contextual correction, ambiguous contact clarification, negative instructions, partial failure, duplicate/concurrent execution, restart persistence, missing models, email/task lifecycles, Stage B routing/retrieval/briefing/templates/undo/portability, and Stage C acceptance).
+- `security`: Policy rejection of shell/financial/prompt-injection instructions, disallowed cross-origin requests, protected demo cookie auth, streaming speech bounds, and LLM output rejection fallback.
+
+## Frontend & Cross-Browser E2E Verification
+Run from `frontend/`:
+```bash
+npm run typecheck
+npx vitest run
+npm run build
+```
+Playwright E2E + `@axe-core/playwright` WCAG 2.2 AA specs (`releaseVerification.spec.ts`, `zz_meridiemClarification.spec.ts`, `omegaStageBAcceptance.spec.ts`) run cleanly on **Chromium**, **Microsoft Edge** (`PLAYWRIGHT_CHANNEL=msedge`), and **WebKit** (`PLAYWRIGHT_BROWSER=webkit`).
+- **Firefox (`firefox-1572`) Note:** Windows hosts crash on `browserContext.newPage()`; Linux CI (`.github/workflows/ci.yml`) runs functional Firefox E2E with `PLAYWRIGHT_SKIP_AXE_ON_FIREFOX=1` due to an upstream `@axe-core/playwright` `runPartial`/`frame.evaluate` tab crash.
 
 ## Manual Verification Checklist for Aryan
 1. **Clean Start Without Secrets:** Start server without `.env` or API keys -> open `http://127.0.0.1:8000/`.

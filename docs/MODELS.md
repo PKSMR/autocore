@@ -64,5 +64,11 @@
 
 ## Honest Limitations
 - Even with `faster-whisper-small`, fast colloquial Hindi/Hinglish domain words can occasionally vary, so AutoCore keeps the transcript editable and supports Wispr Flow dictation.
-- Standalone `LFM3-1.7B` CPU inference (`67.3%–68.1%` raw semantic accuracy under compact wire schema) relies on AutoCore's deterministic safety/temporal guards and Pydantic validation to reach `100.0%` (`110/110` on `eval_100_commands.py`), `97.41%` (`113/116` on `blind_benchmark_116_frozen.json`), and `76.56%` (`49/64` on a genuinely unseen 64-case blind holdout with `100.0%` schema validity and `100.0%` unsafe rejection).
+- Standalone `LFM3-1.7B` CPU inference (`67.27%–78.45%` raw semantic accuracy under compact wire schema in Operation Omega `eval_omega_suite.py`) relies on AutoCore's deterministic safety/temporal guards and Pydantic validation to reach **`100.0%` (`110/110` on `eval110`)**, **`99.14%` (`115/116` on `frozen_116`)**, **`98.44%` (`63/64` fast hybrid / `64/64` deterministic on `regression_64`)**, and **`97.92%` (`47/48` fast hybrid / `48/48` deterministic on `holdout_v2_48`, now classified as `EXPOSED_REGRESSION_SET`)**.
 - Note on network setup: On Windows networks with broken IPv6 routing, `scripts/setup_models.py` prefers IPv4 DNS (`AF_INET`) while keeping full TLS certificate verification enabled.
+
+## Operation Omega Live Benchmarks (`scripts/eval_omega_suite.py`, 2026-11-28)
+- **Live `llama-server.exe` (`LFM3-1.7B-Q4_K_M.gguf`, `127.0.0.1:8089`, `-c 4096 -t 4`):** startup `1755.51ms`, RSS `1899.22 MB`, `lfm3_planning` (`n=10`) `p50=4643.52ms`, `p95=13158.08ms`, `max=13158.08ms`.
+- **Live `faster-whisper-small` (`stt_01_en_quiet.mp3`, `stt_03_hi_quiet.mp3`, `n=4`):** `p50=2196.47ms`, `p95=2702.11ms`, `max=2702.11ms`.
+- **Concurrent `/api/v1/health` (`n=235` while LLM + STT ran):** `p50=4.52ms`, `p95=5.97ms`, `max=168.39ms`, `all_200=True`.
+- **Stage B Enhancement Eval (`tests/fixtures/omega_enhancement_eval.json`, `n=29`):** `27/29 (93.10%)` deterministic at `9af0f0b`; the 2 `date_scope="recent"` misses (`enh_ret_04`, `enh_ret_05`) were subsequently fixed in `5c88ea9`.

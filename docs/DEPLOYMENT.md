@@ -42,11 +42,12 @@ If you need a remote judge or teammate to preview your live local instance tempo
    ```env
    AUTOCORE_ENV=production
    AUTOCORE_EXPOSE_DIAGNOSTICS=false
+   AUTOCORE_DEMO_ACCESS_TOKEN=<strong-random-token>
    AUTOCORE_TRUSTED_PROXY_HEADERS=true
    AUTOCORE_ALLOWED_ORIGINS=https://<your-tunnel-host>.trycloudflare.com
    AUTOCORE_RATE_LIMIT_PER_MINUTE=30
    ```
-   When running behind a reverse proxy or Cloudflare Tunnel whose hostname is known, include that HTTPS origin in `AUTOCORE_ALLOWED_ORIGINS` and keep `Host` header validation active (`localhost`/`127.0.0.1` plus configured allowed origin hostnames).
+   When `AUTOCORE_DEMO_ACCESS_TOKEN` is set, the frontend prompts for the token via an accessible modal (`DemoAuthPrompt`) and exchanges it for an `HttpOnly; SameSite=Lax` HMAC cookie session (`POST /api/v1/auth/session`). Never pass the token in URLs. When running behind a reverse proxy or Cloudflare Tunnel whose hostname is known, include that HTTPS origin in `AUTOCORE_ALLOWED_ORIGINS` and keep `Host` header validation active (`localhost`/`127.0.0.1` plus configured allowed origin hostnames).
 3. **Add proxy access control** when possible:
    - For named Cloudflare Tunnels (zero-cost tier with Cloudflare Zero Trust Access OTP/email allowlist), put Cloudflare Access in front of the hostname so unauthenticated internet scanners cannot invoke STT/LLM compute.
    - Stop the tunnel (`Ctrl+C`) immediately after the demo session.
@@ -63,7 +64,18 @@ If you already hold an eligible Oracle Cloud Always Free Ampere A1 VM (up to 4 O
 
 - `backend/Dockerfile.llm` supports `TARGETARCH` (`amd64` -> `llama-b12810-bin-ubuntu-x64.tar.gz`, `arm64` -> `llama-b12810-bin-ubuntu-arm64.tar.gz`) with pinned SHA-256 checksum verification from `ggml-org/llama.cpp`.
 - Place the instance behind Caddy/Nginx TLS + Basic Auth or Cloudflare Access before binding any external domain.
-- **Note on ARM64 verification:** Windows x64 developer builds verify the `amd64` image locally; validate `docker compose --profile local-llm up --build` directly on the ARM64 VM before serving demos.
+- **Note on ARM64 verification:** Windows x64 developer builds verify the `amd64` image locally; **native ARM64 runtime execution was not tested in this Windows x64 session** and must be validated directly on an ARM64 VM before serving demos.
+
+---
+
+## Database Backup, Verification & Restore (SQLite WAL)
+
+Use `scripts/backup_db.py` (uses `sqlite3.Connection.backup()` so WAL frames are safely captured):
+```bash
+python scripts/backup_db.py --backup ./backups/autocore_backup.db
+python scripts/backup_db.py --verify ./backups/autocore_backup.db
+python scripts/backup_db.py --restore ./backups/autocore_backup.db --target ./data/autocore.db
+```
 
 ---
 
