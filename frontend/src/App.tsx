@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { AppShell } from "./components/layout/AppShell";
 import { DueReminderBanner } from "./components/layout/DueReminderBanner";
 import { StatusLabel } from "./components/ui";
@@ -119,15 +120,17 @@ function AppContent() {
 
 export function App() {
   return (
-    <CapabilitiesProvider>
-      <AccessibilityProvider>
-        <DueRemindersProvider>
-          <PlanWorkflowProvider>
-            <AppContent />
-          </PlanWorkflowProvider>
-        </DueRemindersProvider>
-      </AccessibilityProvider>
-    </CapabilitiesProvider>
+    <ErrorBoundary>
+      <CapabilitiesProvider>
+        <AccessibilityProvider>
+          <DueRemindersProvider>
+            <PlanWorkflowProvider>
+              <AppContent />
+            </PlanWorkflowProvider>
+          </DueRemindersProvider>
+        </AccessibilityProvider>
+      </CapabilitiesProvider>
+    </ErrorBoundary>
   );
 }
 

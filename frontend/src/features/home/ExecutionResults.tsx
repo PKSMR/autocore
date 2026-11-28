@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Copy, Download, ExternalLink, RotateCw } from "lucide-react";
 import { getCalendarIcsDownloadUrl, isSafeExternalActionUrl } from "../../api/client";
 import { Alert, Button, Card, StatusLabel } from "../../components/ui";
@@ -34,6 +34,7 @@ export function ExecutionResults({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [copyErrorId, setCopyErrorId] = useState<string | null>(null);
   const [copyAnnouncement, setCopyAnnouncement] = useState("");
+  const copyCountRef = useRef(0);
 
   const resultActions = [...plan.actions]
     .filter((a) => OUTCOME_STATUSES.has(a.status))
@@ -49,7 +50,8 @@ export function ExecutionResults({
       await navigator.clipboard.writeText(text);
       setCopyErrorId(null);
       setCopiedId(action.id);
-      setCopyAnnouncement(`Copied draft for ${action.human_title}.`);
+      copyCountRef.current += 1;
+      setCopyAnnouncement(`Copied draft for ${action.human_title} (${copyCountRef.current}).`);
     } catch {
       setCopiedId(null);
       setCopyErrorId(action.id);

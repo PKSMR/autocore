@@ -99,6 +99,7 @@ export function HomeView() {
             setAnnouncement("Transcription ready. Choose whether to append or replace your text.");
           } else {
             setInstructionDraft(cleanTranscript);
+            setUsingWisprFlow(false);
             setTextOrigin("voice_stt");
             setFieldError(null);
             setAnnouncement("Transcription placed into the instruction box for your review.");
@@ -163,7 +164,7 @@ export function HomeView() {
         }
       }
     },
-    [preferredLanguage, setInstructionDraft, setTextOrigin],
+    [preferredLanguage, setInstructionDraft, setTextOrigin, setUsingWisprFlow],
   );
 
   useEffect(() => {
@@ -190,16 +191,15 @@ export function HomeView() {
     };
   }, [isMicOrSpeechCaptureActive, setVoiceCaptureActive]);
 
-  // Announce plan version transitions politely without interrupting user typing or active recording
-  const lastSpokenVersionRef = useRef<string | null>(null);
+  // Announce plan version transitions politely without interrupting user typing or re-speaking on Home revisit
   useEffect(() => {
     if (!activePlan) {
-      lastSpokenVersionRef.current = null;
+      workflow.lastSpokenKeyRef.current = null;
       return;
     }
     const key = `${activePlan.id}:${activePlan.current_version}:${activePlan.status}`;
-    if (lastSpokenVersionRef.current === key) return;
-    lastSpokenVersionRef.current = key;
+    if (workflow.lastSpokenKeyRef.current === key) return;
+    workflow.lastSpokenKeyRef.current = key;
 
     const feedback = lastInterpretResponse?.spoken_feedback || activePlan.spoken_summary;
     if (feedback) {
@@ -215,6 +215,7 @@ export function HomeView() {
     pendingMutation,
     speak,
     ttsEnabled,
+    workflow.lastSpokenKeyRef,
   ]);
 
   const handleSelectExample = (example: string) => {
@@ -241,6 +242,7 @@ export function HomeView() {
         ? pendingTranscript
         : `${instructionDraft.trimEnd()} ${pendingTranscript}`,
     );
+    setUsingWisprFlow(false);
     setTextOrigin("voice_stt");
     setPendingTranscript(null);
     setFieldError(null);
@@ -415,10 +417,14 @@ export function HomeView() {
           label={activePlan ? "Make a correction or give a new instruction" : "Your instruction"}
           value={instructionDraft}
           onChange={(e) => {
-            setInstructionDraft(e.target.value);
-            if (fieldError) setFieldError(null);
+            const nextVal = e.target.value;
+            setInstructionDraft(nextVal);
+            if (nextVal.trim().length > MAX_COMMAND_CHARS) {
+              setFieldError(`Instruction must be ${MAX_COMMAND_CHARS} characters or fewer (${nextVal.trim().length} entered).`);
+            } else if (fieldError) {
+              setFieldError(null);
+            }
           }}
-          maxLength={MAX_COMMAND_CHARS}
           rows={activePlan ? 2 : 3}
           error={fieldError ?? undefined}
           placeholder={
@@ -506,13 +512,18 @@ export function HomeView() {
           </Alert>
         )}
 
-        {!activePlan && workflow.error && (
+        {workflow.error && (!activePlan || workflow.lastErrorOrigin === "interpret") && (
           <Alert
             variant={workflow.error.isPolicyRejected ? "error" : "warning"}
             title={
               workflow.error.isPolicyRejected
                 ? "Instruction not permitted"
                 : "Could not interpret instruction"
+            }
+            actions={
+              <Button variant="quiet" onClick={workflow.dismissNotices}>
+                Dismiss
+              </Button>
             }
           >
             <div>{workflow.error.message}</div>

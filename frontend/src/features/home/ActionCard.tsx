@@ -167,7 +167,9 @@ export function ActionCard({
         label: "Recipient",
         value: action.params.phone_e164 ? `${recipient} (${action.params.phone_e164})` : recipient,
       });
-      messagePreview = action.params.message;
+      messagePreview = action.params.message
+        .replace(/\{datetime\}/g, "[date & time — pending clarification]")
+        .replace(/\{time\}/g, "[time — pending clarification]");
       break;
     }
     case "email_draft": {
@@ -179,7 +181,9 @@ export function ActionCard({
           : recipient,
       });
       subjectPreview = action.params.subject;
-      messagePreview = action.params.body;
+      messagePreview = action.params.body
+        .replace(/\{datetime\}/g, "[date & time — pending clarification]")
+        .replace(/\{time\}/g, "[time — pending clarification]");
       break;
     }
   }
@@ -233,7 +237,9 @@ export function ActionCard({
               className={styles.description}
               lang={DEVANAGARI_RE.test(action.human_description) ? "hi" : undefined}
             >
-              {action.human_description}
+              {action.human_description
+                .replace(/\{datetime\}/g, "[date & time — pending clarification]")
+                .replace(/\{time\}/g, "[time — pending clarification]")}
             </p>
           </div>
         </div>

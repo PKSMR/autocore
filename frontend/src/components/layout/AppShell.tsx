@@ -175,8 +175,17 @@ export function AppShell({
     </nav>
   );
 
+  const shellRef = useRef<HTMLDivElement>(null);
+  const railRef = useRef<HTMLElement>(null);
+  const mainColRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (railRef.current) railRef.current.inert = drawerOpen;
+    if (mainColRef.current) mainColRef.current.inert = drawerOpen;
+  }, [drawerOpen]);
+
   return (
-    <div className={styles.shell}>
+    <div id="autocore-app-shell" ref={shellRef} className={styles.shell}>
       <a
         href="#main-content"
         className="skip-link"
@@ -199,7 +208,7 @@ export function AppShell({
       </a>
 
       {/* Persistent Desktop Navigation Rail */}
-      <aside className={styles.rail} aria-label="Application navigation">
+      <aside ref={railRef} className={styles.rail} aria-label="Application navigation">
         <div className={styles.brandHeader}>
           <a
             href="#/home"
@@ -214,7 +223,7 @@ export function AppShell({
         {renderNavItems(false)}
       </aside>
 
-      <div className={styles.mainColumn}>
+      <div ref={mainColRef} className={styles.mainColumn}>
         {/* Mobile & Tablet Top Bar */}
         <header className={styles.mobileBar}>
           <div className={styles.mobileBrandGroup}>
