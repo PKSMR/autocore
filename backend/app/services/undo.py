@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import desc, select
@@ -45,8 +45,8 @@ _EDIT_ACTION_TYPES = frozenset({
 
 def _ensure_utc(dt: datetime) -> datetime:
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 def _parse_expected_dt(raw: datetime | str | None) -> datetime | None:
@@ -424,34 +424,69 @@ def _evaluate_undo(
     )
 
 
-def list_eligible_undo_targets(db: Session, limit: int = 20) -> list[dict[str, Any]]:
+def filter_undo_candidates(
+    candidates: list[dict[str, Any]],
+    target_type: str | None = None,
+    entity_query: str | None = None,
+) -> list[dict[str, Any]]:
+    """Strictly filter eligible undo candidates without ever falling back to unrelated targets."""
+    filtered = list(candidates)
+    if target_type is not None:
+        tt = target_type.strip().lower()
+        if tt and tt != "last_action":
+            filtered = [c for c in filtered if str(c.get("target_type") or "").strip().lower() == tt]
+    if entity_query is not None:
+        ql = entity_query.strip().lower()
+        if ql:
+            filtered = [
+                c
+                for c in filtered
+                if ql in str(c.get("target_title") or "").lower()
+                or ql in str(c.get("human_title") or "").lower()
+            ]
+    return filtered
+
+
+def list_eligible_undo_targets(
+    db: Session,
+    limit: int = 20,
+    *,
+    target_type: str | None = None,
+    entity_query: str | None = None,
+) -> list[dict[str, Any]]:
     """List recent completed actions eligible for bounded compensating undo."""
     bounded_limit = max(1, min(int(limit), 100))
+    has_filters = bool(
+        (target_type and target_type.strip().lower() not in {"", "last_action"})
+        or (entity_query and entity_query.strip())
+    )
+    scan_limit = max(bounded_limit * 10, 500) if has_filters else bounded_limit * 2
     actions = list(
         db.scalars(
             select(ActionRecord)
             .where(ActionRecord.status == ActionStatus.COMPLETED.value)
             .order_by(desc(ActionRecord.updated_at))
-            .limit(bounded_limit * 2)
+            .limit(scan_limit)
         ).all()
     )
     eligible: list[dict[str, Any]] = []
     for act in actions:
         ev = _evaluate_undo(db, act)
         if ev.eligible:
-            eligible.append(
-                {
-                    "action_id": act.id,
-                    "plan_id": act.plan_id,
-                    "action_type": act.action_type,
-                    "human_title": act.human_title,
-                    "target_type": ev.target_type,
-                    "target_id": ev.target_id,
-                    "target_title": ev.target_title,
-                    "target_updated_at": ev.target_updated_at.isoformat() if ev.target_updated_at else None,
-                    "completed_at": _ensure_utc(act.updated_at).isoformat(),
-                }
-            )
+            candidate = {
+                "action_id": act.id,
+                "plan_id": act.plan_id,
+                "action_type": act.action_type,
+                "human_title": act.human_title,
+                "target_type": ev.target_type,
+                "target_id": ev.target_id,
+                "target_title": ev.target_title,
+                "target_updated_at": ev.target_updated_at.isoformat() if ev.target_updated_at else None,
+                "completed_at": _ensure_utc(act.updated_at).isoformat(),
+            }
+            if has_filters and not filter_undo_candidates([candidate], target_type=target_type, entity_query=entity_query):
+                continue
+            eligible.append(candidate)
             if len(eligible) >= bounded_limit:
                 break
     return eligible

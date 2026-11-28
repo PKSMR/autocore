@@ -69,6 +69,8 @@ class Settings(BaseSettings):
     rate_limit_per_minute: int = 120
     demo_auth_rate_limit_per_minute: int = 10
     demo_session_ttl_seconds: int = 8 * 3600
+    confirmation_ttl_seconds: int = Field(default=300, ge=1)
+    protected_demo_mode: bool = False
     trusted_proxy_headers: bool = False
     trusted_proxy_ips: str = ""
     demo_access_token: str = Field(default="", repr=False)
@@ -94,6 +96,21 @@ class Settings(BaseSettings):
                 return None
             return Path(raw)
         return None
+
+
+def validate_runtime_security(settings: Settings) -> None:
+    """Fail closed when protected demo or production settings are unsafe or incomplete."""
+    if settings.protected_demo_mode:
+        if not (settings.demo_access_token or "").strip():
+            raise ValueError(
+                "protected_demo_mode=True requires a non-empty AUTOCORE_DEMO_ACCESS_TOKEN."
+            )
+        if settings.expose_diagnostics:
+            raise ValueError(
+                "protected_demo_mode=True cannot run with expose_diagnostics=True."
+            )
+    if settings.env == "production" and settings.expose_diagnostics:
+        raise ValueError("Production mode cannot run with expose_diagnostics=True.")
 
 
 @lru_cache(maxsize=1)

@@ -1,9 +1,27 @@
+"""Read-only personal-data retrieval with pre-limit SQL filtering and accurate bilingual summaries.
+
+Date scope semantics:
+- ``today``: Local calendar day ``[local_midnight, next_local_midnight)`` in ``timezone_name``.
+- ``tomorrow``: Next local calendar day ``[tomorrow_midnight, day_after_midnight)``.
+- ``this_week``: Rolling 7-day window ``[today_local_midnight, today_local_midnight + 7 days)``.
+- ``upcoming``: Active/scheduled items from ``reference_now_utc`` onward (calendar events ending
+  at or after ``reference_now_utc``; pending tasks with no due date or ``due_at_utc >= reference_now_utc``;
+  scheduled reminders with ``remind_at_utc >= reference_now_utc``).
+- ``overdue``: Active items past their target time relative to ``reference_now_utc`` (pending tasks
+  with ``due_at_utc < reference_now_utc``; scheduled reminders with ``remind_at_utc <= reference_now_utc``;
+  calendar events with ``end_at_utc < reference_now_utc``).
+- ``past``: Completed or past items prior to ``reference_now_utc``.
+- ``recent``: Unwindowed recency-ordered view (``updated_at DESC, created_at DESC`` for calendar/tasks/reminders;
+  ``created_at DESC`` for drafts/history) bounded by ``limit`` so newest records surface first.
+- ``all``: All non-cancelled records ordered chronologically (or newest-first for drafts/history).
+"""
+
 from __future__ import annotations
 
-from datetime import datetime, time, timedelta, timezone
+from datetime import UTC, datetime, time, timedelta
 from typing import Any
 
-from sqlalchemy import desc, or_, select
+from sqlalchemy import desc, false, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.errors import ValidationDomainError
@@ -18,13 +36,15 @@ from app.persistence.models import (
 from app.planning.datetime_resolver import get_zoneinfo
 
 SUPPORTED_QUERY_TYPES = frozenset({"calendar", "tasks", "reminders", "drafts", "history"})
-SUPPORTED_DATE_SCOPES = frozenset({"today", "tomorrow", "this_week", "upcoming", "overdue", "past", "recent", "all"})
+SUPPORTED_DATE_SCOPES = frozenset(
+    {"today", "tomorrow", "this_week", "upcoming", "overdue", "past", "recent", "all"}
+)
 
 
 def _ensure_utc(dt: datetime) -> datetime:
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 def _escape_like(value: str) -> str:
@@ -38,10 +58,10 @@ def _compute_window(
 ) -> tuple[datetime | None, datetime | None]:
     tz = get_zoneinfo(tz_name)
     local_today = ref_utc.astimezone(tz).date()
-    today_start = datetime.combine(local_today, time.min, tzinfo=tz).astimezone(timezone.utc)
-    tomorrow_start = datetime.combine(local_today + timedelta(days=1), time.min, tzinfo=tz).astimezone(timezone.utc)
-    day_after_start = datetime.combine(local_today + timedelta(days=2), time.min, tzinfo=tz).astimezone(timezone.utc)
-    week_end = datetime.combine(local_today + timedelta(days=7), time.min, tzinfo=tz).astimezone(timezone.utc)
+    today_start = datetime.combine(local_today, time.min, tzinfo=tz).astimezone(UTC)
+    tomorrow_start = datetime.combine(local_today + timedelta(days=1), time.min, tzinfo=tz).astimezone(UTC)
+    day_after_start = datetime.combine(local_today + timedelta(days=2), time.min, tzinfo=tz).astimezone(UTC)
+    week_end = datetime.combine(local_today + timedelta(days=7), time.min, tzinfo=tz).astimezone(UTC)
 
     if date_scope == "today":
         return today_start, tomorrow_start
@@ -56,8 +76,11 @@ def _build_bilingual_summary(
     query_type: str,
     date_scope: str,
     items: list[dict[str, Any]],
+    *,
+    total_count: int,
+    returned_count: int,
+    has_more: bool,
 ) -> tuple[str, str]:
-    count = len(items)
     scope_en = {
         "today": "for today",
         "tomorrow": "for tomorrow",
@@ -97,7 +120,7 @@ def _build_bilingual_summary(
     sing_en, plur_en = labels_en[query_type]
     noun_hi = labels_hi[query_type]
 
-    if count == 0:
+    if total_count == 0 or returned_count == 0:
         suffix_en = f" {scope_en}" if scope_en else ""
         prefix_hi = f"{scope_hi} " if scope_hi else ""
         return (
@@ -105,14 +128,22 @@ def _build_bilingual_summary(
             f"कोई {prefix_hi}{noun_hi} नहीं मिला।",
         )
 
-    noun_en = sing_en if count == 1 else plur_en
     titles = ", ".join(str(item.get("title") or item.get("summary") or item["id"]) for item in items[:3])
-    more = f" (+{count - 3} more)" if count > 3 else ""
     suffix_en = f" {scope_en}" if scope_en else ""
     prefix_hi = f"{scope_hi} " if scope_hi else ""
+
+    if has_more:
+        remaining = total_count - returned_count
+        return (
+            f"Showing {returned_count} of {total_count} matching {plur_en}{suffix_en}: {titles} (+{remaining} more).",
+            f"{prefix_hi}कुल {total_count} में से {returned_count} {noun_hi} दिखा रहे हैं: {titles} (+{remaining} और)।",
+        )
+
+    noun_en = sing_en if total_count == 1 else plur_en
+    more = f" (+{returned_count - 3} more)" if returned_count > 3 else ""
     return (
-        f"Found {count} {noun_en}{suffix_en}: {titles}{more}.",
-        f"{prefix_hi}{count} {noun_hi} मिले: {titles}{more}।",
+        f"Found {total_count} {noun_en}{suffix_en}: {titles}{more}.",
+        f"{prefix_hi}{total_count} {noun_hi} मिले: {titles}{more}।",
     )
 
 
@@ -124,8 +155,10 @@ def query_personal_data(
     timezone_name: str = "Asia/Kolkata",
     limit: int = 20,
     reference_now_utc: datetime | None = None,
+    status_filter: str | None = None,
+    channel_filter: str | None = None,
 ) -> dict[str, Any]:
-    """Run read-only personal-data retrieval with explicit timezone boundaries and zero fabrication."""
+    """Run read-only personal-data retrieval with pre-limit SQL filtering and zero fabrication."""
     qtype = (query_type or "").strip().lower()
     if qtype not in SUPPORTED_QUERY_TYPES:
         raise ValidationDomainError(
@@ -139,16 +172,29 @@ def query_personal_data(
         )
 
     tz = get_zoneinfo(timezone_name)
-    ref_utc = _ensure_utc(reference_now_utc) if reference_now_utc else datetime.now(timezone.utc)
+    ref_utc = _ensure_utc(reference_now_utc) if reference_now_utc else datetime.now(UTC)
     bounded_limit = max(1, min(int(limit), 100))
     clean_search = sanitize_single_line_text(search_text, 120) if search_text else None
+    clean_status = (sanitize_single_line_text(status_filter, 32).lower() or None) if status_filter else None
+    clean_channel = (sanitize_single_line_text(channel_filter, 32).lower() or None) if channel_filter else None
     like_pat = f"%{_escape_like(clean_search)}%" if clean_search else None
     win_start, win_end = _compute_window(scope, str(tz), ref_utc)
 
     items: list[dict[str, Any]] = []
+    total_count = 0
 
     if qtype == "calendar":
-        stmt = select(CalendarEvent).where(CalendarEvent.status != "cancelled")
+        stmt = select(CalendarEvent)
+        if clean_status == "cancelled":
+            stmt = stmt.where(CalendarEvent.status == "cancelled")
+        else:
+            stmt = stmt.where(CalendarEvent.status != "cancelled")
+            if clean_status == "overdue":
+                stmt = stmt.where(CalendarEvent.end_at_utc < ref_utc)
+            elif clean_status:
+                stmt = stmt.where(CalendarEvent.status == clean_status)
+        if clean_channel:
+            stmt = stmt.where(false())
         if win_start is not None and win_end is not None:
             stmt = stmt.where(CalendarEvent.start_at_utc < win_end, CalendarEvent.end_at_utc > win_start)
         elif scope == "upcoming":
@@ -163,7 +209,13 @@ def query_personal_data(
                     CalendarEvent.description.ilike(like_pat, escape="\\"),
                 )
             )
-        rows = list(db.scalars(stmt.order_by(CalendarEvent.start_at_utc).limit(bounded_limit)).all())
+        total_count = int(db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
+        ordered = (
+            stmt.order_by(desc(CalendarEvent.updated_at), desc(CalendarEvent.created_at), CalendarEvent.id.asc())
+            if scope == "recent"
+            else stmt.order_by(CalendarEvent.start_at_utc.asc(), CalendarEvent.id.asc())
+        )
+        rows = list(db.scalars(ordered.limit(bounded_limit)).all())
         for ev in rows:
             s_utc = _ensure_utc(ev.start_at_utc)
             e_utc = _ensure_utc(ev.end_at_utc)
@@ -183,7 +235,21 @@ def query_personal_data(
             )
 
     elif qtype == "tasks":
-        stmt = select(TaskItem).where(TaskItem.status != "cancelled")
+        stmt = select(TaskItem)
+        if clean_status == "cancelled":
+            stmt = stmt.where(TaskItem.status == "cancelled")
+        else:
+            stmt = stmt.where(TaskItem.status != "cancelled")
+            if clean_status == "overdue":
+                stmt = stmt.where(
+                    TaskItem.status == "pending",
+                    TaskItem.due_at_utc.is_not(None),
+                    TaskItem.due_at_utc < ref_utc,
+                )
+            elif clean_status:
+                stmt = stmt.where(TaskItem.status == clean_status)
+        if clean_channel:
+            stmt = stmt.where(false())
         if win_start is not None and win_end is not None:
             stmt = stmt.where(
                 TaskItem.due_at_utc.is_not(None),
@@ -215,7 +281,13 @@ def query_personal_data(
                     TaskItem.description.ilike(like_pat, escape="\\"),
                 )
             )
-        rows = list(db.scalars(stmt.order_by(TaskItem.due_at_utc.asc().nulls_last(), desc(TaskItem.created_at)).limit(bounded_limit)).all())
+        total_count = int(db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
+        ordered = (
+            stmt.order_by(desc(TaskItem.updated_at), desc(TaskItem.created_at), TaskItem.id.asc())
+            if scope == "recent"
+            else stmt.order_by(TaskItem.due_at_utc.asc().nulls_last(), desc(TaskItem.created_at), TaskItem.id.asc())
+        )
+        rows = list(db.scalars(ordered.limit(bounded_limit)).all())
         for t in rows:
             items.append(
                 {
@@ -232,7 +304,17 @@ def query_personal_data(
             )
 
     elif qtype == "reminders":
-        stmt = select(ReminderItem).where(ReminderItem.status != "cancelled")
+        stmt = select(ReminderItem)
+        if clean_status == "cancelled":
+            stmt = stmt.where(ReminderItem.status == "cancelled")
+        else:
+            stmt = stmt.where(ReminderItem.status != "cancelled")
+            if clean_status == "overdue":
+                stmt = stmt.where(ReminderItem.status == "scheduled", ReminderItem.remind_at_utc <= ref_utc)
+            elif clean_status:
+                stmt = stmt.where(ReminderItem.status == clean_status)
+        if clean_channel:
+            stmt = stmt.where(false())
         if win_start is not None and win_end is not None:
             stmt = stmt.where(
                 ReminderItem.remind_at_utc >= win_start,
@@ -246,7 +328,13 @@ def query_personal_data(
             stmt = stmt.where(ReminderItem.remind_at_utc < ref_utc)
         if like_pat:
             stmt = stmt.where(ReminderItem.title.ilike(like_pat, escape="\\"))
-        rows = list(db.scalars(stmt.order_by(ReminderItem.remind_at_utc).limit(bounded_limit)).all())
+        total_count = int(db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
+        ordered = (
+            stmt.order_by(desc(ReminderItem.updated_at), desc(ReminderItem.created_at), ReminderItem.id.asc())
+            if scope == "recent"
+            else stmt.order_by(ReminderItem.remind_at_utc.asc(), ReminderItem.id.asc())
+        )
+        rows = list(db.scalars(ordered.limit(bounded_limit)).all())
         for r in rows:
             items.append(
                 {
@@ -265,6 +353,12 @@ def query_personal_data(
 
     elif qtype == "drafts":
         stmt = select(CommunicationDraft)
+        if clean_channel:
+            stmt = stmt.where(CommunicationDraft.channel == clean_channel)
+        if clean_status == "overdue":
+            stmt = stmt.where(CommunicationDraft.created_at < ref_utc)
+        elif clean_status:
+            stmt = stmt.where(CommunicationDraft.status == clean_status)
         if win_start is not None and win_end is not None:
             stmt = stmt.where(CommunicationDraft.created_at >= win_start, CommunicationDraft.created_at < win_end)
         elif scope in {"past", "overdue"}:
@@ -278,7 +372,12 @@ def query_personal_data(
                     CommunicationDraft.body.ilike(like_pat, escape="\\"),
                 )
             )
-        rows = list(db.scalars(stmt.order_by(desc(CommunicationDraft.created_at)).limit(bounded_limit)).all())
+        total_count = int(db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
+        rows = list(
+            db.scalars(
+                stmt.order_by(desc(CommunicationDraft.created_at), CommunicationDraft.id.asc()).limit(bounded_limit)
+            ).all()
+        )
         for d in rows:
             items.append(
                 {
@@ -298,6 +397,12 @@ def query_personal_data(
 
     elif qtype == "history":
         stmt = select(Plan)
+        if clean_channel:
+            stmt = stmt.where(false())
+        if clean_status == "overdue":
+            stmt = stmt.where(Plan.created_at < ref_utc)
+        elif clean_status:
+            stmt = stmt.where(Plan.status == clean_status)
         if win_start is not None and win_end is not None:
             stmt = stmt.where(Plan.created_at >= win_start, Plan.created_at < win_end)
         elif scope in {"past", "overdue"}:
@@ -309,7 +414,12 @@ def query_personal_data(
                     Plan.summary.ilike(like_pat, escape="\\"),
                 )
             )
-        rows = list(db.scalars(stmt.order_by(desc(Plan.created_at)).limit(bounded_limit)).all())
+        total_count = int(db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
+        rows = list(
+            db.scalars(
+                stmt.order_by(desc(Plan.created_at), Plan.id.asc()).limit(bounded_limit)
+            ).all()
+        )
         for p in rows:
             items.append(
                 {
@@ -324,13 +434,26 @@ def query_personal_data(
                 }
             )
 
-    summary_en, summary_hi = _build_bilingual_summary(qtype, scope, items)
+    returned_count = len(items)
+    has_more = total_count > returned_count
+    summary_en, summary_hi = _build_bilingual_summary(
+        qtype,
+        scope,
+        items,
+        total_count=total_count,
+        returned_count=returned_count,
+        has_more=has_more,
+    )
     return {
         "query_type": qtype,
         "date_scope": scope,
+        "status_filter": clean_status,
+        "channel_filter": clean_channel,
         "search_text": clean_search,
         "timezone": str(tz),
-        "total_count": len(items),
+        "total_count": total_count,
+        "returned_count": returned_count,
+        "has_more": has_more,
         "items": items,
         "summary_en": summary_en,
         "summary_hi": summary_hi,

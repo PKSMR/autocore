@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import secrets
+from datetime import UTC, datetime
 from uuid import uuid4
 
 from sqlalchemy import (
@@ -19,7 +20,7 @@ from app.persistence.database import Base
 
 
 def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def new_id(prefix: str = "") -> str:
@@ -360,3 +361,43 @@ class CompensatingActionRecord(Base):
     status: Mapped[str] = mapped_column(String(24), nullable=False)  # completed | rejected
     summary: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class DemoSessionRecord(Base):
+    """Durable server-side demo session record bound to an HMAC fingerprint of demo_access_token."""
+
+    __tablename__ = "demo_sessions"
+
+    sid: Mapped[str] = mapped_column(String(64), primary_key=True)
+    token_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    created_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    expires_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    revoked_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ConfirmationProposalRecord(Base):
+    """Server-issued, single-use, session-scoped confirmation proposal for sensitive mutations."""
+
+    __tablename__ = "confirmation_proposals"
+
+    id: Mapped[str] = mapped_column(
+        String(64), primary_key=True, default=lambda: secrets.token_urlsafe(24)
+    )
+    session_scope: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    operation_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    decision: Mapped[str] = mapped_column(String(32), nullable=False)
+    plan_id: Mapped[str | None] = mapped_column(
+        String(32), ForeignKey("plans.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    plan_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    target_action_ids_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    action_params_hashes_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    target_record_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    expected_record_revision: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    cancel_linked_reminders: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    summary_en: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    summary_hi: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="pending", nullable=False, index=True)
+    created_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    expires_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

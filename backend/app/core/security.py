@@ -10,14 +10,17 @@ import socket
 import threading
 import time
 from collections import defaultdict, deque
-from typing import Callable
-from urllib.parse import urlparse
+from collections.abc import Callable
+from datetime import UTC, datetime
+from urllib.parse import unquote, urlparse
 
 from fastapi import Request, Response
 from fastapi.responses import JSONResponse
+from sqlalchemy import inspect, update
+from sqlalchemy.orm import Session, sessionmaker
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from app.core.config import Settings
+from app.core.config import Settings, validate_runtime_security
 
 DEMO_SESSION_COOKIE_NAME = "autocore_demo_session"
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
@@ -168,12 +171,36 @@ def is_https_request(request: Request, settings: Settings) -> bool:
     return False
 
 
-class DemoSessionManager:
-    """HMAC-signed opaque demo session cookie manager with server-side revocation."""
+def _ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
-    def __init__(self, demo_access_token: str, ttl_seconds: int = 8 * 3600) -> None:
+
+def compute_token_fingerprint(demo_access_token: str) -> str:
+    """Compute a deterministic HMAC-SHA256 fingerprint of demo_access_token without storing the secret."""
+    return hmac.new(
+        b"autocore-demo-token-fingerprint-v1",
+        demo_access_token.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+class DemoSessionManager:
+    """HMAC-signed opaque demo session cookie manager with durable SQLite persistence and revocation."""
+
+    def __init__(
+        self,
+        demo_access_token: str,
+        ttl_seconds: int = 8 * 3600,
+        session_factory: sessionmaker[Session] | None = None,
+    ) -> None:
         self._ttl_seconds = max(60, ttl_seconds)
         self._enabled = bool(demo_access_token)
+        self._session_factory = session_factory
+        self._token_fingerprint = (
+            compute_token_fingerprint(demo_access_token) if demo_access_token else ""
+        )
         self._signing_key = (
             hmac.new(
                 demo_access_token.encode("utf-8"),
@@ -186,8 +213,15 @@ class DemoSessionManager:
         self._revoked_sids: dict[str, int] = {}
         self._lock = threading.Lock()
 
+    def _get_db_session_factory(self) -> sessionmaker[Session] | None:
+        if self._session_factory is not None:
+            return self._session_factory
+        from app.persistence import database as db_mod
+
+        return db_mod._SessionLocal
+
     def _sign(self, sid: str, exp: int) -> str:
-        mac = hmac.new(self._signing_key, f"{sid}.{exp}".encode("utf-8"), hashlib.sha256).digest()
+        mac = hmac.new(self._signing_key, f"{sid}.{exp}".encode(), hashlib.sha256).digest()
         return base64.urlsafe_b64encode(mac).decode("ascii").rstrip("=")
 
     def create_session_cookie(self, now: int | None = None) -> tuple[str, str, int]:
@@ -198,6 +232,28 @@ class DemoSessionManager:
         sid = secrets.token_urlsafe(18)
         exp = current + self._ttl_seconds
         sig = self._sign(sid, exp)
+
+        factory = self._get_db_session_factory()
+        if factory is not None:
+            from app.persistence.database import transactional_session
+            from app.persistence.models import DemoSessionRecord
+
+            created_dt = datetime.fromtimestamp(current, tz=UTC)
+            expires_dt = datetime.fromtimestamp(exp, tz=UTC)
+            with factory() as db:
+                if inspect(db.get_bind()).has_table("demo_sessions"):
+                    with transactional_session(db):
+                        db.add(
+                            DemoSessionRecord(
+                                sid=sid,
+                                token_fingerprint=self._token_fingerprint,
+                                created_at_utc=created_dt,
+                                expires_at_utc=expires_dt,
+                                revoked_at_utc=None,
+                            )
+                        )
+                        db.flush()
+
         return f"{sid}.{exp}.{sig}", sid, exp
 
     def _parse_and_verify_signature(self, cookie_value: str) -> tuple[str, int] | None:
@@ -226,6 +282,24 @@ class DemoSessionManager:
         with self._lock:
             if sid in self._revoked_sids:
                 return False, None
+
+        factory = self._get_db_session_factory()
+        if factory is not None:
+            from app.persistence.models import DemoSessionRecord
+
+            current_dt = datetime.fromtimestamp(current, tz=UTC)
+            with factory() as db:
+                if inspect(db.get_bind()).has_table("demo_sessions"):
+                    row = db.get(DemoSessionRecord, sid)
+                    if row is None:
+                        return False, None
+                    if row.revoked_at_utc is not None:
+                        return False, None
+                    if not hmac.compare_digest(row.token_fingerprint, self._token_fingerprint):
+                        return False, None
+                    if _ensure_utc(row.expires_at_utc) <= current_dt:
+                        return False, None
+
         return True, sid
 
     def revoke_session_cookie(self, cookie_value: str, now: int | None = None) -> bool:
@@ -242,7 +316,55 @@ class DemoSessionManager:
                 if len(self._revoked_sids) >= 4096:
                     self._revoked_sids.pop(next(iter(self._revoked_sids)))
             self._revoked_sids[sid] = exp
+
+        factory = self._get_db_session_factory()
+        if factory is not None:
+            from app.persistence.database import transactional_session
+            from app.persistence.models import (
+                ConfirmationProposalRecord,
+                DemoSessionRecord,
+            )
+
+            revoked_dt = datetime.fromtimestamp(current, tz=UTC)
+            with factory() as db:
+                bind = db.get_bind()
+                insp = inspect(bind)
+                if insp.has_table("demo_sessions"):
+                    with transactional_session(db):
+                        db.execute(
+                            update(DemoSessionRecord)
+                            .where(
+                                DemoSessionRecord.sid == sid,
+                                DemoSessionRecord.revoked_at_utc.is_(None),
+                            )
+                            .values(revoked_at_utc=revoked_dt)
+                        )
+                        if insp.has_table("confirmation_proposals"):
+                            db.execute(
+                                update(ConfirmationProposalRecord)
+                                .where(
+                                    ConfirmationProposalRecord.session_scope == sid,
+                                    ConfirmationProposalRecord.status == "pending",
+                                )
+                                .values(status="invalidated")
+                            )
+
         return True
+
+
+def resolve_session_scope(
+    request: Request,
+    settings: Settings,
+    demo_auth: DemoSessionManager | None = None,
+) -> str:
+    """Resolve the authoritative session scope ('<sid>' for cookie sessions, else 'local')."""
+    if settings.demo_access_token and demo_auth is not None:
+        cookie_val = (request.cookies.get(DEMO_SESSION_COOKIE_NAME) or "").strip()
+        if cookie_val:
+            valid, sid = demo_auth.verify_session_cookie(cookie_val)
+            if valid and sid:
+                return sid
+    return "local"
 
 
 def extract_header_demo_token(request: Request) -> str:
@@ -301,12 +423,24 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 class OriginAndRateLimitMiddleware(BaseHTTPMiddleware):
     """Protect local APIs from DNS rebinding, cross-origin CSRF, diagnostic leaks, and request floods."""
 
-    _DEV_ALLOWED_HOSTS = {"127.0.0.1", "localhost", "testserver", "backend", "::1"}
-    _PROD_ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1"}
-    _MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
-    _RATE_LIMIT_EXEMPT_PATHS = {"/api/v1/health", "/api/v1/ready"}
-    _DIAGNOSTIC_PATHS = {"/docs", "/redoc", "/openapi.json", "/harness"}
-    _PUBLIC_SPA_PATHS = {"/", "/index.html", "/favicon.ico"}
+    _DEV_ALLOWED_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "testserver", "backend", "::1"})
+    _PROD_ALLOWED_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+    _MUTATING_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+    _RATE_LIMIT_EXEMPT_PATHS: frozenset[str] = frozenset({"/api/v1/health", "/api/v1/ready"})
+    _DIAGNOSTIC_PATHS: frozenset[str] = frozenset({"/docs", "/redoc", "/openapi.json", "/harness"})
+    _PUBLIC_PWA_PATHS = frozenset(
+        {
+            "/",
+            "/index.html",
+            "/favicon.ico",
+            "/manifest.webmanifest",
+            "/sw.js",
+            "/icons/icon-192.png",
+            "/icons/icon-512.png",
+            "/icons/icon.svg",
+        }
+    )
+    _PUBLIC_SPA_PATHS = _PUBLIC_PWA_PATHS
 
     def __init__(
         self,
@@ -316,6 +450,7 @@ class OriginAndRateLimitMiddleware(BaseHTTPMiddleware):
         has_frontend_dist: bool = False,
     ) -> None:
         super().__init__(app)
+        validate_runtime_security(settings)
         self.settings = settings
         self.demo_auth = demo_auth or DemoSessionManager(
             settings.demo_access_token,
@@ -351,20 +486,53 @@ class OriginAndRateLimitMiddleware(BaseHTTPMiddleware):
             window.append(now)
             return True
 
-    def _is_public_when_protected(self, method: str, path: str) -> bool:
+    @staticmethod
+    def _has_path_traversal(path: str, raw_path: str | None = None) -> bool:
+        candidates = [path]
+        if raw_path:
+            candidates.append(raw_path)
+        for candidate in candidates:
+            if not candidate or "\\" in candidate or "\x00" in candidate or "//" in candidate:
+                return True
+            low = candidate.lower()
+            if "%2e" in low or "%5c" in low or "%00" in low or "%2f" in low:
+                return True
+            decoded = candidate
+            for _ in range(2):
+                decoded = unquote(decoded)
+                if "\\" in decoded or "\x00" in decoded or "//" in decoded:
+                    return True
+                if ".." in decoded.split("/"):
+                    return True
+        return False
+
+    def _is_public_when_protected(self, method: str, path: str, raw_path: str | None = None) -> bool:
         if method == "OPTIONS":
             return True
+        if self._has_path_traversal(path, raw_path):
+            return False
         if method == "GET" and (path in self._RATE_LIMIT_EXEMPT_PATHS or path == "/api/v1/auth/session"):
             return True
         if method == "POST" and path in {"/api/v1/auth/session", "/api/v1/auth/logout"}:
             return True
-        if method == "GET" and self._has_frontend_dist:
-            if path in self._PUBLIC_SPA_PATHS or path.startswith("/assets/"):
-                return True
-        return False
+        return bool(
+            method == "GET"
+            and self._has_frontend_dist
+            and (
+                path in self._PUBLIC_PWA_PATHS
+                or (
+                    path.startswith("/assets/")
+                    and len(path) > len("/assets/")
+                    and not path.endswith("/")
+                    and not path.lower().endswith(".ics")
+                )
+            )
+        )
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
         path = request.url.path
+        raw_path_bytes = request.scope.get("raw_path")
+        raw_path = raw_path_bytes.decode("latin-1") if isinstance(raw_path_bytes, (bytes, bytearray)) else None
 
         # 0. Strictly block diagnostic routes when expose_diagnostics=False (even if SPA/StaticFiles is mounted)
         if not self.settings.expose_diagnostics and (
@@ -422,22 +590,25 @@ class OriginAndRateLimitMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
 
         client_ip = get_client_ip(request, self.settings)
-        if request.method == "POST" and path == "/api/v1/auth/session":
-            if not self._consume_rate_limit(
+        if (
+            request.method == "POST"
+            and path == "/api/v1/auth/session"
+            and not self._consume_rate_limit(
                 self._auth_buckets, client_ip, self.settings.demo_auth_rate_limit_per_minute
-            ):
-                return JSONResponse(
-                    status_code=429,
-                    headers={"Retry-After": "60"},
-                    content={
-                        "error": {
-                            "code": "RATE_LIMITED",
-                            "message": "Too many authentication attempts. Please wait a moment before trying again.",
-                            "details": {"limit_per_minute": self.settings.demo_auth_rate_limit_per_minute},
-                            "recoverable": True,
-                        }
-                    },
-                )
+            )
+        ):
+            return JSONResponse(
+                status_code=429,
+                headers={"Retry-After": "60"},
+                content={
+                    "error": {
+                        "code": "RATE_LIMITED",
+                        "message": "Too many authentication attempts. Please wait a moment before trying again.",
+                        "details": {"limit_per_minute": self.settings.demo_auth_rate_limit_per_minute},
+                        "recoverable": True,
+                    }
+                },
+            )
 
         if not self._consume_rate_limit(self._buckets, client_ip, self.settings.rate_limit_per_minute):
             return JSONResponse(
@@ -454,18 +625,21 @@ class OriginAndRateLimitMiddleware(BaseHTTPMiddleware):
             )
 
         # 4. Protected-demo authentication gate (cookie session OR Bearer / X-AutoCore-Demo-Token header)
-        if self.settings.demo_access_token and not self._is_public_when_protected(request.method, path):
-            if not is_request_authenticated(request, self.settings, self.demo_auth):
-                return JSONResponse(
-                    status_code=401,
-                    content={
-                        "error": {
-                            "code": "UNAUTHENTICATED",
-                            "message": "Valid demo access token or session required in protected demo mode.",
-                            "details": {},
-                            "recoverable": True,
-                        }
-                    },
-                )
+        if (
+            self.settings.demo_access_token
+            and not self._is_public_when_protected(request.method, path, raw_path)
+            and not is_request_authenticated(request, self.settings, self.demo_auth)
+        ):
+            return JSONResponse(
+                status_code=401,
+                content={
+                    "error": {
+                        "code": "UNAUTHENTICATED",
+                        "message": "Valid demo access token or session required in protected demo mode.",
+                        "details": {},
+                        "recoverable": True,
+                    }
+                },
+            )
 
         return await call_next(request)

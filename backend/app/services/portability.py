@@ -1,13 +1,23 @@
 from __future__ import annotations
 
 import csv
+import hashlib
+import hmac
 import io
 import json
-from datetime import datetime, timezone
-from typing import Any, Literal
+from datetime import UTC, datetime
+from typing import Annotated, Any, Literal
 from uuid import uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    ValidationError,
+    ValidationInfo,
+)
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -22,7 +32,6 @@ from app.persistence.models import (
     ReminderItem,
     TaskItem,
 )
-from app.planning.datetime_resolver import get_zoneinfo
 from app.schemas.api import validate_email_field
 from app.services.contacts import (
     normalize_phone,
@@ -38,14 +47,57 @@ from app.services.templates import (
 EXPORT_SCHEMA_VERSION = "1.0"
 MAX_IMPORT_BYTES = 2 * 1024 * 1024  # 2 MiB
 MAX_IMPORT_ENTITIES = 5000
+MAX_IMPORT_DEPTH = 12
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 SUPPORTED_CSV_ENTITIES = frozenset({"contacts", "tasks", "calendar_events", "reminders", "templates"})
 
 
+def parse_strict_bool(value: Any, field_name: str = "value") -> bool:
+    """Strictly parse JSON booleans, rejecting strings ('false'/'true'), ints (0/1), and nulls."""
+    if type(value) is not bool:
+        raise ValidationDomainError(
+            f"Field '{field_name}' must be a strict JSON boolean (true or false)."
+        )
+    return value
+
+
+def _pydantic_strict_bool(value: Any, info: ValidationInfo) -> bool:
+    try:
+        return parse_strict_bool(value, info.field_name or "boolean")
+    except ValidationDomainError as exc:
+        raise ValueError(exc.message) from exc
+
+
+StrictJSONBool = Annotated[bool, BeforeValidator(_pydantic_strict_bool)]
+
+
+def _check_json_depth(obj: Any, max_depth: int = MAX_IMPORT_DEPTH, current_depth: int = 1) -> None:
+    if current_depth > max_depth:
+        raise ValidationDomainError(
+            f"Import JSON exceeds maximum allowed nesting depth of {max_depth}."
+        )
+    if isinstance(obj, dict):
+        for val in obj.values():
+            _check_json_depth(val, max_depth=max_depth, current_depth=current_depth + 1)
+    elif isinstance(obj, list):
+        for item in obj:
+            _check_json_depth(item, max_depth=max_depth, current_depth=current_depth + 1)
+
+
+def _validate_strict_timezone(tz_name: str, context: str) -> ZoneInfo:
+    cleaned = (tz_name or "").strip()
+    if not cleaned or ".." in cleaned or "\\" in cleaned or cleaned.startswith("/"):
+        raise ValidationDomainError(f"Invalid timezone '{tz_name}' in {context}.")
+    try:
+        return ZoneInfo(cleaned)
+    except (ZoneInfoNotFoundError, ValueError, KeyError) as exc:
+        raise ValidationDomainError(f"Unknown IANA timezone '{tz_name}' in {context}.") from exc
+
+
 def _ensure_utc(dt: datetime) -> datetime:
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 def sanitize_csv_cell(value: Any) -> str:
@@ -65,17 +117,17 @@ class _ImportStrictModel(BaseModel):
 class _ImportPreferences(_ImportStrictModel):
     timezone: str = Field(default="Asia/Kolkata", min_length=1, max_length=64)
     preferred_language: Literal["auto", "en", "hi", "hinglish"] = "auto"
-    tts_enabled: bool = True
+    tts_enabled: StrictJSONBool = True
     text_scale: Literal["normal", "large", "xl"] = "normal"
-    reduced_motion: bool = False
-    demo_mode_enabled: bool = True
+    reduced_motion: StrictJSONBool = False
+    demo_mode_enabled: StrictJSONBool = True
     ui_language: str = Field(default="en", min_length=1, max_length=16)
     input_language: str = Field(default="auto", min_length=1, max_length=16)
-    assisted_mode: bool = False
-    onboarding_completed: bool = False
+    assisted_mode: StrictJSONBool = False
+    onboarding_completed: StrictJSONBool = False
     default_reminder_offset_minutes: int | None = Field(default=None, ge=0, le=10080)
     default_event_duration_minutes: int = Field(default=60, ge=5, le=1440)
-    briefing_on_startup: bool = False
+    briefing_on_startup: StrictJSONBool = False
 
 
 class _ImportContact(_ImportStrictModel):
@@ -86,7 +138,7 @@ class _ImportContact(_ImportStrictModel):
     relationship_label: str | None = Field(default=None, max_length=64)
     aliases: list[str] = Field(default_factory=list, max_length=20)
     pronunciation_hint: str | None = Field(default=None, max_length=120)
-    is_demo: bool = False
+    is_demo: StrictJSONBool = False
 
 
 class _ImportTask(_ImportStrictModel):
@@ -243,7 +295,7 @@ def export_user_data_json(db: Session) -> dict[str, Any]:
 
     return {
         "schema_version": EXPORT_SCHEMA_VERSION,
-        "exported_at_utc": datetime.now(timezone.utc).isoformat(),
+        "exported_at_utc": datetime.now(UTC).isoformat(),
         "preferences": pref_dict,
         "contacts": contacts_out,
         "tasks": tasks_out,
@@ -356,6 +408,8 @@ def _parse_and_validate_bundle(payload: dict[str, Any] | str | bytes) -> ImportB
     else:
         raise ValidationDomainError("Import payload must be a JSON object, string, or bytes.")
 
+    _check_json_depth(raw_obj, max_depth=MAX_IMPORT_DEPTH)
+
     try:
         bundle = ImportBundleSchema.model_validate(raw_obj)
     except ValidationError as exc:
@@ -376,6 +430,8 @@ def _parse_and_validate_bundle(payload: dict[str, Any] | str | bytes) -> ImportB
         raise ValidationDomainError(f"Import payload exceeds maximum entity limit ({MAX_IMPORT_ENTITIES}).")
 
     # Domain-level field validations (no DB mutation)
+    if bundle.preferences is not None:
+        _validate_strict_timezone(bundle.preferences.timezone, "preferences")
     for c in bundle.contacts:
         if c.phone_e164:
             normalize_phone(c.phone_e164)
@@ -384,9 +440,14 @@ def _parse_and_validate_bundle(payload: dict[str, Any] | str | bytes) -> ImportB
                 validate_email_field(c.email)
             except ValueError as exc:
                 raise ValidationDomainError(f"Invalid email in contact '{c.name}': {exc}") from exc
+    for t in bundle.tasks:
+        _validate_strict_timezone(t.timezone, f"task '{t.title}'")
     for ev in bundle.calendar_events:
+        _validate_strict_timezone(ev.timezone, f"calendar event '{ev.title}'")
         if _ensure_utc(ev.end_at_utc) <= _ensure_utc(ev.start_at_utc):
             raise ValidationDomainError(f"Calendar event '{ev.title}' has end_at_utc <= start_at_utc.")
+    for r in bundle.reminders:
+        _validate_strict_timezone(r.timezone, f"reminder '{r.title}'")
     for tpl in bundle.templates:
         if tpl.preferred_language.strip().lower() not in ALLOWED_TEMPLATE_LANGUAGES:
             raise ValidationDomainError(f"Invalid preferred_language in template '{tpl.name}'.")
@@ -402,6 +463,41 @@ def _parse_and_validate_bundle(payload: dict[str, Any] | str | bytes) -> ImportB
         )
 
     return bundle
+
+
+def compute_bundle_preview_hash(bundle: ImportBundleSchema) -> str:
+    """Compute a deterministic SHA-256 hash over the canonical validated import bundle."""
+    canonical = json.dumps(
+        bundle.model_dump(mode="json"),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _verify_bundle_relationships(db: Session, bundle: ImportBundleSchema) -> None:
+    """Verify reminder foreign-key references point to either an imported entity or an existing DB record."""
+    bundle_event_ids = {ev.id for ev in bundle.calendar_events if ev.id}
+    bundle_task_ids = {t.id for t in bundle.tasks if t.id}
+
+    for r in bundle.reminders:
+        if (
+            r.linked_event_id
+            and r.linked_event_id not in bundle_event_ids
+            and db.get(CalendarEvent, r.linked_event_id) is None
+        ):
+            raise ValidationDomainError(
+                f"Reminder '{r.title}' references unknown linked_event_id '{r.linked_event_id}'."
+            )
+        if (
+            r.linked_task_id
+            and r.linked_task_id not in bundle_task_ids
+            and db.get(TaskItem, r.linked_task_id) is None
+        ):
+            raise ValidationDomainError(
+                f"Reminder '{r.title}' references unknown linked_task_id '{r.linked_task_id}'."
+            )
 
 
 def _match_existing_contact(db: Session, item: _ImportContact) -> Contact | None:
@@ -449,6 +545,8 @@ def _match_existing_event(db: Session, item: _ImportCalendarEvent) -> CalendarEv
 def preview_import_json(db: Session, payload: dict[str, Any] | str | bytes) -> dict[str, Any]:
     """Validate an import bundle and detect duplicates/conflicts without mutating the database."""
     bundle = _parse_and_validate_bundle(payload)
+    _verify_bundle_relationships(db, bundle)
+    preview_hash = compute_bundle_preview_hash(bundle)
 
     duplicate_contacts: list[dict[str, str]] = []
     duplicate_templates: list[dict[str, str]] = []
@@ -484,6 +582,7 @@ def preview_import_json(db: Session, payload: dict[str, Any] | str | bytes) -> d
     return {
         "schema_version": bundle.schema_version,
         "valid": True,
+        "preview_hash": preview_hash,
         "counts": {
             "contacts": {
                 "total": len(bundle.contacts),
@@ -530,9 +629,20 @@ def apply_import_json(
     db: Session,
     payload: dict[str, Any] | str | bytes,
     replace_existing: bool = False,
+    *,
+    expected_preview_hash: str | None = None,
 ) -> dict[str, Any]:
     """Transactionally apply a validated JSON import bundle (never executing plans)."""
     bundle = _parse_and_validate_bundle(payload)
+    _verify_bundle_relationships(db, bundle)
+    preview_hash = compute_bundle_preview_hash(bundle)
+    if expected_preview_hash is not None and not hmac.compare_digest(
+        preview_hash, expected_preview_hash
+    ):
+        raise ValidationDomainError(
+            "Import bundle does not match the previewed bundle hash (preview_hash mismatch).",
+            details={"expected_preview_hash": expected_preview_hash, "actual_preview_hash": preview_hash},
+        )
 
     created = {"contacts": 0, "tasks": 0, "calendar_events": 0, "reminders": 0, "templates": 0, "preferences": 0}
     updated = {"contacts": 0, "tasks": 0, "calendar_events": 0, "reminders": 0, "templates": 0, "preferences": 0}
@@ -541,7 +651,7 @@ def apply_import_json(
     with transactional_session(db):
         if bundle.preferences is not None:
             p_in = bundle.preferences
-            tz = get_zoneinfo(p_in.timezone)
+            tz = _validate_strict_timezone(p_in.timezone, "preferences")
             pref = db.get(InstallationPreference, "default")
             if pref is None:
                 pref = InstallationPreference(
@@ -617,7 +727,7 @@ def apply_import_json(
         for ev in bundle.calendar_events:
             match = _match_existing_event(db, ev)
             clean_title = sanitize_single_line_text(ev.title, 200)
-            tz = get_zoneinfo(ev.timezone)
+            tz = _validate_strict_timezone(ev.timezone, f"calendar event '{ev.title}'")
             start_utc = _ensure_utc(ev.start_at_utc)
             end_utc = _ensure_utc(ev.end_at_utc)
             loc = sanitize_single_line_text(ev.location, 200) if ev.location else None
@@ -658,7 +768,7 @@ def apply_import_json(
             match = db.get(TaskItem, t.id) if t.id else None
             clean_title = sanitize_single_line_text(t.title, 200)
             desc_txt = sanitize_multiline_text(t.description, 2000) if t.description else None
-            tz = get_zoneinfo(t.timezone)
+            tz = _validate_strict_timezone(t.timezone, f"task '{t.title}'")
             due_utc = _ensure_utc(t.due_at_utc) if t.due_at_utc else None
             comp_utc = _ensure_utc(t.completed_at) if t.completed_at else None
             if match is not None:
@@ -692,7 +802,7 @@ def apply_import_json(
         for r in bundle.reminders:
             match = db.get(ReminderItem, r.id) if r.id else None
             clean_title = sanitize_single_line_text(r.title, 200)
-            tz = get_zoneinfo(r.timezone)
+            tz = _validate_strict_timezone(r.timezone, f"reminder '{r.title}'")
             remind_utc = _ensure_utc(r.remind_at_utc)
             deliv_utc = _ensure_utc(r.delivered_at) if r.delivered_at else None
             mapped_evt = event_id_map.get(r.linked_event_id) if r.linked_event_id else None
@@ -773,6 +883,7 @@ def apply_import_json(
 
     return {
         "schema_version": bundle.schema_version,
+        "preview_hash": preview_hash,
         "replace_existing": replace_existing,
         "created": created,
         "updated": updated,
