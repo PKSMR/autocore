@@ -17,8 +17,11 @@ npm run typecheck
 npx vitest run
 npm run build
 ```
-Playwright E2E + `@axe-core/playwright` WCAG 2.2 AA specs (`releaseVerification.spec.ts`, `zz_meridiemClarification.spec.ts`, `omegaStageBAcceptance.spec.ts`) run cleanly on **Chromium**, **Microsoft Edge** (`PLAYWRIGHT_CHANNEL=msedge`), and **WebKit** (`PLAYWRIGHT_BROWSER=webkit`).
-- **Firefox (`firefox-1572`) Note:** Windows hosts crash on `browserContext.newPage()`; Linux CI (`.github/workflows/ci.yml`) runs functional Firefox E2E with `PLAYWRIGHT_SKIP_AXE_ON_FIREFOX=1` due to an upstream `@axe-core/playwright` `runPartial`/`frame.evaluate` tab crash.
+Automated verification totals on `release/aegis`:
+- **Backend (`backend/tests/`):** `pytest -v -W error::sqlalchemy.exc.SAWarning --cov=app` -> **`198 passed`** (`83%` statement coverage), including Operation Aegis authorization adversarial tests (`test_aegis_authz_adversarial.py`), session/retrieval/undo/import hardening tests (`test_aegis_data_and_session.py`), evaluator integrity self-tests (`test_evaluator_integrity.py`), and intelligence arbitration/time-correction tests (`test_aegis_intelligence.py`).
+- **Frontend (`frontend/`):** `npm run typecheck` (`0` errors), `npx vitest run` (`16` files, **`108/108` passed**, including `aegisSafety.test.tsx`), `npm run build` clean.
+- Playwright E2E + `@axe-core/playwright` WCAG 2.2 AA specs (`releaseVerification.spec.ts`, `zz_meridiemClarification.spec.ts`, `omegaStageBAcceptance.spec.ts`) run cleanly on **Chromium** (open & protected), **Microsoft Edge** (`PLAYWRIGHT_CHANNEL=msedge`, open & protected), and **WebKit** (`PLAYWRIGHT_BROWSER=webkit`, open & protected).
+- **Firefox (`firefox-1572`) Note:** Windows hosts crash on `browserContext.newPage()` even on minimal static HTML (`Target crashed`); Linux CI (`.github/workflows/ci.yml`) runs functional Firefox E2E with `PLAYWRIGHT_SKIP_AXE_ON_FIREFOX=1` due to an upstream `@axe-core/playwright` `runPartial`/`frame.evaluate` tab crash.
 
 ## Manual Verification Checklist for Aryan
 1. **Clean Start Without Secrets:** Start server without `.env` or API keys -> open `http://127.0.0.1:8000/`.

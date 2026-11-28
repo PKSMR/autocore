@@ -15,7 +15,8 @@
 | Demo Auth Session | `GET /auth/session`, `POST /auth/session`, `POST /auth/logout` | Cookie session status, token unlock (`401`/`429`), and server-side revocation |
 | Capabilities & Model States | `GET /capabilities` | Reports `stt.state`, `llm.state` (`not_installed`, `downloading`, `initializing`, `ready`, `failed`, `disabled`), connectors |
 | Speech Transcription | `POST /speech/transcribe` | Accepts `multipart/form-data` (`file`, optional `language_hint`) OR raw audio bytes (`audio/*`, `<= 10 MB`, `<= 60s`) |
-| Unified Assistant Router | `POST /assistant/route` | Routes `navigate`, `voice_auth`, `retrieve`, `briefing`, `undo`, `record_edit`, or `plan_or_correction` |
+| Unified Assistant Router | `POST /assistant/route` | Non-mutating for `voice_auth` and `undo` (ignores client confirmation flags; returns server-issued `confirmation_proposal` bound to active session, plan/version, action hashes & TTL) |
+| Server Confirmation Proposals | `POST /confirmations/{proposal_id}/{confirm,cancel,renew}` | Explicit step-2 confirmation, cancellation, or TTL renewal (atomic single-use consumption; session-bound) |
 | Interpret / Follow-up Correction | `POST /commands/interpret` | Body: `{text, session_id?, timezone?, input_source, force_new_plan}` |
 | List / Get Plans | `GET /plans`, `GET /plans/{plan_id}` | Returns `PlanResponse` with `actions`, `conflicts`, `explanation`, `pending_clarifications`, `spoken_summary` |
 | Resolve Clarification | `POST /plans/{plan_id}/clarifications/{clarification_id}/resolve` | Requires `plan_version`, `selected_option_value` or `free_text_value` or `cancel_clarification` |
@@ -24,7 +25,7 @@
 | Daily Briefing | `GET /briefing/daily` | Returns read-only daily summary (events, tasks, due reminders, drafts) with strict IANA timezone validation |
 | Command Templates | `GET/POST /templates`, `PATCH/DELETE /templates/{template_id}`, `POST /templates/{template_id}/invoke` | `invoke` creates a fresh reviewable plan; never auto-executes |
 | Bounded Undo | `GET /undo/eligible`, `POST /undo` | Reverts eligible local actions with compensating records |
-| Data Portability | `GET /export/bundle`, `GET /export/csv/{entity_type}`, `POST /import/preview`, `POST /import/apply` | JSON bundle & formula-sanitized CSV exports; preview + confirmed import |
+| Data Portability | `GET /export/bundle`, `GET /export/csv/{entity_type}`, `POST /import/preview`, `POST /import/apply` | JSON bundle & formula-sanitized CSV exports; streaming `<= 2 MiB` (`413`) preview/apply, strict boolean `replace_existing` (`422`), depth `<= 12`, and `expected_preview_hash` verification |
 | Contacts CRUD + Demo Seed | `GET/POST /contacts`, `PATCH/DELETE /contacts/{id}`, `POST /contacts/seed-demo` | E.164 phone, `aliases`, `pronunciation_hint`, `allow_duplicate_aliases` |
 | Calendar, Conflicts & `.ics` | `GET /calendar/events`, `GET /calendar/events/{id}`, `GET /calendar/events/{id}/ics`, `POST /calendar/check-conflicts` | RFC 5545 UTC `.ics` attachment + overlap check |
 | Tasks, Reminders, Drafts & History | `GET/PATCH /tasks`, `GET /reminders`, `GET /reminders/due`, `POST /reminders/{id}/acknowledge`, `GET /drafts`, `GET/DELETE /history` | All response datetimes normalized to UTC (`Z`) |

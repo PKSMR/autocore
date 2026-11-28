@@ -8,6 +8,8 @@
 ```bash
 python scripts/setup_models.py --verify-only
 docker compose --profile local-llm up --build -d --wait
+# Or protected single-user demo mode:
+# AUTOCORE_DEMO_ACCESS_TOKEN=<strong-random-token> docker compose -f docker-compose.yml -f docker-compose.protected.yml --profile local-llm up --build -d --wait
 curl http://127.0.0.1:8000/api/v1/capabilities
 ```
 **Expected outcome:** All 6 model/license SHA-256 checks report `[OK]`, containers report `Healthy`, and `/api/v1/capabilities` shows `"llm": {"state": "ready"}` and `"deterministic_fallback_available": true`.

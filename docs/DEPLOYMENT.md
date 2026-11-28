@@ -30,9 +30,19 @@ Open `http://127.0.0.1:8000`. FastAPI serves both `/api/v1/*` and the production
 
 ---
 
-## Option 2 — Protected Judge / Hackathon Demo via Cloudflare Tunnel (Zero Cost)
+## Option 2 — Protected Single-User Demo Deployment (`docker-compose.protected.yml` & Cloudflare Tunnel, Zero Cost)
 
-If you need a remote judge or teammate to preview your live local instance temporarily **without port forwarding**, use a Cloudflare Quick Tunnel or named tunnel (`cloudflared`) **with strict isolation and proxy protection**:
+`docker-compose.protected.yml` layers fail-closed single-user protection onto Docker Compose:
+- Requires `AUTOCORE_DEMO_ACCESS_TOKEN` at compose expansion time (fails closed if unset).
+- Sets `AUTOCORE_PROTECTED_DEMO_MODE=true` and forces `AUTOCORE_EXPOSE_DIAGNOSTICS=false`.
+- Isolates `llm` on an `internal: true` Docker bridge (`autocore_internal`), keeping `backend` on both `autocore_edge` and `autocore_internal`.
+- Uses a separate `autocore_demo_data` volume so personal `autocore_data` is never exposed.
+
+```bash
+AUTOCORE_DEMO_ACCESS_TOKEN=<strong-random-token> docker compose -f docker-compose.yml -f docker-compose.protected.yml up --build -d --wait
+```
+
+When placing a protected instance behind a reverse proxy or Cloudflare Quick/Named Tunnel (`cloudflared`) **with strict isolation and proxy protection**:
 
 > [!WARNING]
 > Never point a public tunnel at your personal SQLite database, real contacts, or unguarded `AUTOCORE_EXPOSE_DIAGNOSTICS=true`.
