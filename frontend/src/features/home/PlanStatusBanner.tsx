@@ -181,7 +181,11 @@ export function PlanStatusBanner({
           Start new command
         </Button>
 
-        {speechNotice && <p className={styles.speechNotice}>{speechNotice}</p>}
+        {speechNotice && (
+          <p className={styles.speechNotice} role="status" aria-live="polite">
+            {speechNotice}
+          </p>
+        )}
       </div>
 
       {staleConflictNotice && (

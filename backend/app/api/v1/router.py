@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.connectors.local_calendar import generate_ics_content
 from app.connectors.registry import get_connector_registry
 from app.core.config import get_settings
-from app.core.errors import NotFoundError, PolicyRejectionError, ValidationDomainError
+from app.core.errors import NotFoundError, PolicyRejectionError, StalePlanVersionError, ValidationDomainError
 from app.core.security import sanitize_single_line_text
 from app.intelligence.llm_adapter import get_intelligence_service
 from app.orchestration.engine import execute_plan, record_plan_approvals, retry_failed_action
@@ -125,13 +125,25 @@ async def transcribe_audio(
     effective_lang = language_hint
 
     if "multipart/form-data" in content_type:
+        max_multipart = settings.max_audio_bytes + 65536
         cl_raw = request.headers.get("content-length")
-        if cl_raw and cl_raw.isdigit() and int(cl_raw) > settings.max_audio_bytes + 65536:
+        if cl_raw and cl_raw.isdigit() and int(cl_raw) > max_multipart:
             return TranscriptionResponse(
                 status="transcription_failed",
                 text="",
                 message=f"Uploaded audio exceeds {settings.max_audio_bytes // (1024 * 1024)} MB limit.",
             )
+        # Pre-stream chunked body with hard byte cap before multipart parser allocates buffers
+        raw_buf = bytearray()
+        async for chunk in request.stream():
+            raw_buf.extend(chunk)
+            if len(raw_buf) > max_multipart:
+                return TranscriptionResponse(
+                    status="transcription_failed",
+                    text="",
+                    message=f"Uploaded audio exceeds {settings.max_audio_bytes // (1024 * 1024)} MB limit.",
+                )
+        request._body = bytes(raw_buf)
         try:
             form = await request.form()
             file_obj = form.get("file")
@@ -180,39 +192,63 @@ def interpret_command(req: InterpretRequest, db: Session = Depends(get_db)) -> I
     if not clean_text:
         raise ValidationDomainError("Command text cannot be empty.")
 
-    with transactional_session(db):
-        prefs = _get_or_create_preferences(db)
-        tz_name = req.timezone or prefs.timezone or settings.default_timezone
+    # Phase 1 (read-only snapshot, no SQLite BEGIN IMMEDIATE write lock held during slow LLM I/O)
+    prefs = db.scalars(select(InstallationPreference).limit(1)).first()
+    tz_name = req.timezone or (prefs.timezone if prefs else None) or settings.default_timezone
+    existing_session = db.get(ConversationSession, req.session_id) if req.session_id else None
+    snap_plan_id: str | None = None
+    snap_plan_version: int | None = None
+    active_context: dict | None = None
+    if existing_session is not None and not req.force_new_plan and existing_session.active_plan_id:
+        snap_plan = db.get(Plan, existing_session.active_plan_id)
+        if snap_plan is not None:
+            snap_plan_id = snap_plan.id
+            snap_plan_version = snap_plan.current_version
+            active_context = build_active_plan_context(snap_plan)
 
-        session: ConversationSession | None = None
-        if req.session_id:
-            session = db.get(ConversationSession, req.session_id)
+    known_names = [c.name for c in db.scalars(select(Contact)).all()]
+    now_utc = datetime.now(timezone.utc)
+    db.rollback()
+
+    # Phase 2 (stateless/HTTP LLM or deterministic parsing outside ANY DB write transaction)
+    intel_service = get_intelligence_service()
+    intel = intel_service.interpret(
+        text=clean_text,
+        reference_now_utc=now_utc,
+        tz_name=tz_name,
+        known_contact_names=known_names,
+        active_plan_summary=active_context,
+    )
+
+    if intel.kind == "unsupported":
+        raise PolicyRejectionError(
+            intel.unsupported_reason or "This request is not supported by AutoCore."
+        )
+    if intel.kind in {"approval", "rejection"}:
+        raise ValidationDomainError(
+            "Please use the Approve or Reject controls on your plan to confirm or decline actions."
+        )
+    if intel.kind == "clarification" and not intel.actions:
+        raise ValidationDomainError(
+            intel.summary or "Please clarify your request with a specific action, date, or contact."
+        )
+
+    # Phase 3 (atomic transactional write commit with optimistic version check for corrections)
+    with transactional_session(db):
+        _get_or_create_preferences(db)
+        session = db.get(ConversationSession, req.session_id) if req.session_id else None
         if session is None:
             session = ConversationSession(title=clean_text[:80])
             db.add(session)
             db.flush()
 
         active_plan: Plan | None = None
-        if not req.force_new_plan and session.active_plan_id:
-            active_plan = db.get(Plan, session.active_plan_id)
-
-        known_names = [c.name for c in db.scalars(select(Contact)).all()]
-        active_context = build_active_plan_context(active_plan)
-        now_utc = datetime.now(timezone.utc)
-
-        intel_service = get_intelligence_service()
-        intel = intel_service.interpret(
-            text=clean_text,
-            reference_now_utc=now_utc,
-            tz_name=tz_name,
-            known_contact_names=known_names,
-            active_plan_summary=active_context,
-        )
-
-        if intel.kind == "unsupported":
-            raise PolicyRejectionError(
-                intel.unsupported_reason or "This request is not supported by AutoCore."
-            )
+        if not req.force_new_plan and snap_plan_id:
+            active_plan = db.get(Plan, snap_plan_id)
+            if intel.kind == "correction":
+                if active_plan is None or active_plan.current_version != snap_plan_version:
+                    actual_v = active_plan.current_version if active_plan else 0
+                    raise StalePlanVersionError(snap_plan_version or 0, actual_v)
 
         if intel.kind == "correction" and active_plan is not None:
             updated_plan, changes = apply_corrections_to_plan(
@@ -385,6 +421,8 @@ def retry_action(
 @router.get("/contacts", response_model=list[ContactResponse])
 def list_contacts(
     q: str | None = Query(default=None, max_length=120),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
 ) -> list[ContactResponse]:
     contacts = list(db.scalars(select(Contact).order_by(Contact.name)).all())
@@ -397,7 +435,7 @@ def list_contacts(
             or ql in (c.relationship_label or "").lower()
             or ql in (c.aliases_json or "").lower()
         ]
-    return [to_contact_response(c) for c in contacts]
+    return [to_contact_response(c) for c in contacts[offset : offset + limit]]
 
 
 @router.post("/contacts", response_model=ContactResponse, status_code=201)
@@ -492,8 +530,14 @@ def download_calendar_ics(event_id: str, db: Session = Depends(get_db)) -> Respo
 
 
 @router.get("/tasks", response_model=list[TaskResponse])
-def list_tasks(db: Session = Depends(get_db)) -> list[TaskResponse]:
-    tasks = list(db.scalars(select(TaskItem).order_by(desc(TaskItem.created_at))).all())
+def list_tasks(
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+) -> list[TaskResponse]:
+    tasks = list(
+        db.scalars(select(TaskItem).order_by(desc(TaskItem.created_at)).offset(offset).limit(limit)).all()
+    )
     return [
         TaskResponse(
             id=t.id,
@@ -518,7 +562,10 @@ def update_task(task_id: str, req: TaskUpdateRequest, db: Session = Depends(get_
         if t is None:
             raise NotFoundError("Task", task_id)
         if req.title is not None:
-            t.title = sanitize_single_line_text(req.title, 200)
+            cleaned_title = sanitize_single_line_text(req.title, 200)
+            if not cleaned_title:
+                raise ValidationDomainError("Task title cannot be empty.")
+            t.title = cleaned_title
         if req.description is not None:
             t.description = req.description[:2000]
         if req.status is not None:
@@ -540,8 +587,14 @@ def update_task(task_id: str, req: TaskUpdateRequest, db: Session = Depends(get_
 
 
 @router.get("/reminders", response_model=list[ReminderResponse])
-def list_reminders(db: Session = Depends(get_db)) -> list[ReminderResponse]:
-    rems = list(db.scalars(select(ReminderItem).order_by(ReminderItem.remind_at_utc)).all())
+def list_reminders(
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+) -> list[ReminderResponse]:
+    rems = list(
+        db.scalars(select(ReminderItem).order_by(ReminderItem.remind_at_utc).offset(offset).limit(limit)).all()
+    )
     return [
         ReminderResponse(
             id=r.id,
@@ -618,9 +671,13 @@ def acknowledge_reminder(reminder_id: str, db: Session = Depends(get_db)) -> Rem
 
 
 @router.get("/drafts", response_model=list[CommunicationDraftResponse])
-def list_drafts(db: Session = Depends(get_db)) -> list[CommunicationDraftResponse]:
+def list_drafts(
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+) -> list[CommunicationDraftResponse]:
     drafts = list(
-        db.scalars(select(CommunicationDraft).order_by(desc(CommunicationDraft.created_at))).all()
+        db.scalars(select(CommunicationDraft).order_by(desc(CommunicationDraft.created_at)).offset(offset).limit(limit)).all()
     )
     return [
         CommunicationDraftResponse(
@@ -657,17 +714,23 @@ def get_history(
 
 @router.delete("/history")
 def clear_local_history(db: Session = Depends(get_db)) -> dict:
+    from sqlalchemy import delete as sa_delete, update as sa_update
+
     with transactional_session(db):
-        plans = list(db.scalars(select(Plan)).all())
-        count = len(plans)
-        for p in plans:
-            db.delete(p)
-        sessions = list(db.scalars(select(ConversationSession)).all())
-        for s in sessions:
-            db.delete(s)
+        # Clear ORM references and detach domain rows safely before bulk delete so SQLite
+        # ON DELETE SET NULL / CASCADE works cleanly without SQLAlchemy SAWarning mismatches.
+        db.expire_all()
+        plan_count = len(list(db.scalars(select(Plan.id)).all()))
+        # Explicitly detach preserved local domain tables from actions/plans first
+        db.execute(sa_update(CalendarEvent).values(action_id=None))
+        db.execute(sa_update(TaskItem).values(action_id=None, plan_id=None))
+        db.execute(sa_update(ReminderItem).values(action_id=None, plan_id=None))
+        db.execute(sa_update(CommunicationDraft).values(action_id=None))
+        db.execute(sa_delete(Plan))
+        db.execute(sa_delete(ConversationSession))
         db.flush()
     return {
-        "deleted_plans": count,
+        "deleted_plans": plan_count,
         "notice": (
             "Local plan and conversation history deleted. "
             "Deleting local history does not reverse any previously executed external actions."

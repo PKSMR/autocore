@@ -32,6 +32,7 @@ export function ActionPlan({
 }: ActionPlanProps) {
   const [editingAction, setEditingAction] = useState<ActionItem | null>(null);
   const [removingAction, setRemovingAction] = useState<ActionItem | null>(null);
+  const [confirmResetOpen, setConfirmResetOpen] = useState(false);
 
   const { activePlan, lastInterpretResponse, staleConflictNotice } = workflow;
 
@@ -40,6 +41,7 @@ export function ActionPlan({
     if (staleConflictNotice) {
       setEditingAction(null);
       setRemovingAction(null);
+      setConfirmResetOpen(false);
     }
   }, [staleConflictNotice]);
 
@@ -97,6 +99,32 @@ export function ActionPlan({
       )
     : [];
 
+  const hasPendingActions = sortedActions.some((a) =>
+    a.status === "needs_clarification" ||
+    a.status === "awaiting_approval" ||
+    a.status === "approved" ||
+    a.status === "ready" ||
+    a.status === "executing",
+  );
+  const hasUnsavedDraft = workflow.instructionDraft.trim().length > 0;
+  const needsResetConfirm = hasPendingActions || hasUnsavedDraft;
+  const hasExecutionResults = sortedActions.some(
+    (a) =>
+      a.status === "completed" ||
+      a.status === "awaiting_user_action" ||
+      a.status === "failed" ||
+      a.status === "unknown_outcome" ||
+      a.status === "blocked",
+  );
+
+  const handleRequestNewCommand = () => {
+    if (needsResetConfirm) {
+      setConfirmResetOpen(true);
+    } else {
+      onStartNewCommand();
+    }
+  };
+
   return (
     <section className={styles.container} aria-labelledby="plan-review-heading">
       <PlanStatusBanner
@@ -109,11 +137,11 @@ export function ActionPlan({
         isRefreshing={workflow.pendingMutation === "refreshing"}
         staleConflictNotice={workflow.staleConflictNotice}
         executionUncertaintyNotice={workflow.executionUncertaintyNotice}
-        error={workflow.error}
+        error={workflow.lastErrorOrigin === "interpret" ? null : workflow.error}
         onSpeakSummary={onSpeakSummary}
         onStopSpeaking={onStopSpeaking}
         onRefreshPlan={() => void workflow.refreshActivePlan()}
-        onStartNewCommand={onStartNewCommand}
+        onStartNewCommand={handleRequestNewCommand}
         onDismissNotices={workflow.dismissNotices}
       />
 
@@ -128,6 +156,17 @@ export function ActionPlan({
         onResolve={(clrId, opts) => void workflow.resolveClarification(clrId, opts)}
       />
 
+      {hasExecutionResults && (
+        <ExecutionResults
+          plan={activePlan}
+          isMutating={workflow.isMutating}
+          mutatingActionId={
+            workflow.pendingMutation === "retrying" ? workflow.mutationTargetId : null
+          }
+          onRetryAction={(id) => void workflow.retryFailedAction(id)}
+        />
+      )}
+
       <ol className={styles.actionList} aria-label="Planned actions">
         {sortedActions.map((action, index) => (
           <li key={action.id}>
@@ -141,7 +180,9 @@ export function ActionPlan({
               isSelected={workflow.selectedActionIds.includes(action.id)}
               isMutating={workflow.isMutating}
               isTargetMutating={
-                workflow.isMutating && workflow.mutationTargetId === action.id
+                workflow.isMutating &&
+                workflow.pendingMutation === "approving" &&
+                workflow.mutationTargetId === action.id
               }
               onToggleSelect={workflow.toggleActionSelection}
               onApproveSingle={(id) => void workflow.approveActions("approved", [id])}
@@ -168,14 +209,16 @@ export function ActionPlan({
         onExecute={(ids) => void workflow.executeApprovedActions(ids)}
       />
 
-      <ExecutionResults
-        plan={activePlan}
-        isMutating={workflow.isMutating}
-        mutatingActionId={
-          workflow.pendingMutation === "retrying" ? workflow.mutationTargetId : null
-        }
-        onRetryAction={(id) => void workflow.retryFailedAction(id)}
-      />
+      {!hasExecutionResults && (
+        <ExecutionResults
+          plan={activePlan}
+          isMutating={workflow.isMutating}
+          mutatingActionId={
+            workflow.pendingMutation === "retrying" ? workflow.mutationTargetId : null
+          }
+          onRetryAction={(id) => void workflow.retryFailedAction(id)}
+        />
+      )}
 
       <ActionEditDialog
         action={editingAction}
@@ -251,6 +294,33 @@ export function ActionPlan({
             )}
           </>
         )}
+      </Dialog>
+      <Dialog
+        open={confirmResetOpen}
+        onClose={() => setConfirmResetOpen(false)}
+        title="Start a new command?"
+        returnFocusTo={() => document.getElementById("plan-review-heading")}
+        footer={
+          <div className={styles.removeDialogActions}>
+            <Button variant="secondary" onClick={() => setConfirmResetOpen(false)}>
+              Keep current plan
+            </Button>
+            <Button
+              variant="destructive"
+              onClick={() => {
+                setConfirmResetOpen(false);
+                onStartNewCommand();
+              }}
+            >
+              Discard and start new
+            </Button>
+          </div>
+        }
+      >
+        <p>
+          You have unexecuted actions or unsaved text in your current plan. Starting a new command
+          will clear this workspace.
+        </p>
       </Dialog>
     </section>
   );

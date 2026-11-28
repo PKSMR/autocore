@@ -33,8 +33,8 @@ def run_alembic_migrations(database_url: str | None = None) -> None:
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI):
-    settings = get_settings()
+async def lifespan(app_instance: FastAPI):
+    settings = getattr(app_instance.state, "custom_settings", None) or get_settings()
     init_engine(settings.database_url)
     run_alembic_migrations(settings.database_url)
     get_engine()
@@ -53,6 +53,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         description="AutoCore — Voice-first local-first AI orchestration and digital accessibility backend.",
         lifespan=lifespan,
     )
+    if settings is not None:
+        app.state.custom_settings = settings
 
     register_exception_handlers(app)
 

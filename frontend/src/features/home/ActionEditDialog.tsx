@@ -26,8 +26,14 @@ interface EditFieldErrors {
   bodyText?: string;
 }
 
-const PHONE_LIKE_RE = /^\+?[0-9\s-]{8,20}$/;
-const EMAIL_LIKE_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const PHONE_E164_RE = /^\+[1-9]\d{6,14}$/;
+const PHONE_IN_10_RE = /^[6-9]\d{9}$/;
+const EMAIL_LIKE_RE = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/;
+
+function isValidEditablePhone(raw: string): boolean {
+  const compact = raw.replace(/[\s\-()]/g, "");
+  return PHONE_E164_RE.test(compact) || PHONE_IN_10_RE.test(compact);
+}
 
 export function ActionEditDialog({
   action,
@@ -246,8 +252,8 @@ export function ActionEditDialog({
           failField("bodyText", "WhatsApp message text cannot be empty.");
           return;
         }
-        if (phone.trim() && !PHONE_LIKE_RE.test(phone.trim())) {
-          failField("phone", "Enter a valid phone number (e.g. +919800000101).");
+        if (phone.trim() && !isValidEditablePhone(phone.trim())) {
+          failField("phone", "Enter a valid international number (e.g. +919800000101) or 10-digit Indian mobile.");
           return;
         }
         patchParams = {

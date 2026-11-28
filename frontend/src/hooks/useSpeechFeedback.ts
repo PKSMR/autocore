@@ -107,7 +107,7 @@ export function useSpeechFeedback({ enabled, preferredLanguage }: UseSpeechFeedb
 
   // Stop speaking if preference is disabled or this hook's speech is active on unmount
   useEffect(() => {
-    if (!enabled) {
+    if (!enabled && activeUtteranceRef.current !== null) {
       stop();
     }
   }, [enabled, stop]);

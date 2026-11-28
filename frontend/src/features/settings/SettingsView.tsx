@@ -49,9 +49,10 @@ export function SettingsView({ onBackHome }: { onBackHome: () => void }) {
     demoModeEnabled,
     preferencesLoading,
     preferencesSynced,
+    hasPendingLocalChanges,
     preferencesError,
     updatePreferences,
-    refreshPreferences,
+    syncPreferences,
   } = useAccessibility();
 
   const tzSelectId = useId();
@@ -80,15 +81,17 @@ export function SettingsView({ onBackHome }: { onBackHome: () => void }) {
         actions={
           <>
             {!preferencesSynced && (
-              <StatusLabel variant="neutral">Local display active</StatusLabel>
+              <StatusLabel variant="neutral">
+                {hasPendingLocalChanges ? "Local edits pending sync" : "Local display active"}
+              </StatusLabel>
             )}
             <Button
               variant="secondary"
               loading={preferencesLoading}
               leadingIcon={<RefreshCw size={16} />}
-              onClick={() => void refreshPreferences()}
+              onClick={() => void syncPreferences()}
             >
-              Sync preferences
+              {hasPendingLocalChanges ? "Push local changes" : "Sync preferences"}
             </Button>
           </>
         }

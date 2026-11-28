@@ -64,5 +64,5 @@
 
 ## Honest Limitations
 - Even with `faster-whisper-small`, fast colloquial Hindi/Hinglish domain words can occasionally vary, so AutoCore keeps the transcript editable and supports Wispr Flow dictation.
-- Standalone `LFM3-1.7B` CPU inference (`70.9%` raw semantic accuracy) requires `AutoCore`'s hybrid Pydantic validation, deterministic safety/correction pre-checks, and omission guards to reach `94.3%` held-out (`96.4%` overall) accuracy and `100%` safety refusal on dangerous commands.
+- Standalone `LFM3-1.7B` CPU inference (`67.3%–68.1%` raw semantic accuracy under compact wire schema) relies on AutoCore's deterministic safety/temporal guards and Pydantic validation to reach `100.0%` (`110/110` on `eval_100_commands.py`), `97.41%` (`113/116` on `blind_benchmark_116_frozen.json`), and `76.56%` (`49/64` on a genuinely unseen 64-case blind holdout with `100.0%` schema validity and `100.0%` unsafe rejection).
 - Note on network setup: On Windows networks with broken IPv6 routing, `scripts/setup_models.py` prefers IPv4 DNS (`AF_INET`) while keeping full TLS certificate verification enabled.

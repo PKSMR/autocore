@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { IconButton } from "./IconButton";
 import styles from "./Dialog.module.css";
@@ -15,6 +16,8 @@ export interface DialogProps {
 
 const FOCUSABLE_SELECTOR =
   'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
+
+let openDialogCount = 0;
 
 export function Dialog({
   open,
@@ -38,6 +41,9 @@ export function Dialog({
 
   useEffect(() => {
     if (!open) return;
+    openDialogCount += 1;
+    const shell = document.getElementById("autocore-app-shell");
+    if (shell) shell.inert = true;
 
     previousFocusRef.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -82,6 +88,11 @@ export function Dialog({
     document.addEventListener("keydown", handleKeyDown);
     return () => {
       document.removeEventListener("keydown", handleKeyDown);
+      openDialogCount = Math.max(0, openDialogCount - 1);
+      if (openDialogCount === 0) {
+        const shell = document.getElementById("autocore-app-shell");
+        if (shell) shell.inert = false;
+      }
       const prev = previousFocusRef.current;
       if (prev && prev.isConnected) {
         prev.focus();
@@ -96,7 +107,7 @@ export function Dialog({
 
   if (!open) return null;
 
-  return (
+  const dialogContent = (
     <div
       className={styles.backdrop}
       onClick={(e) => {
@@ -131,4 +142,8 @@ export function Dialog({
       </div>
     </div>
   );
+
+  return typeof document !== "undefined"
+    ? createPortal(dialogContent, document.body)
+    : dialogContent;
 }

@@ -24,6 +24,7 @@ export interface PlanWorkflowState {
   pendingMutation: PendingMutationType;
   mutationTargetId: string | null;
   error: ApiError | null;
+  lastErrorOrigin: "interpret" | "action" | null;
   staleConflictNotice: string | null;
   executionUncertaintyNotice: string | null;
   diffSummary: PlanDiffSummary | null;
@@ -40,6 +41,7 @@ export function usePlanWorkflow() {
   const [pendingMutation, setPendingMutation] = useState<PendingMutationType>(null);
   const [mutationTargetId, setMutationTargetId] = useState<string | null>(null);
   const [error, setError] = useState<ApiError | null>(null);
+  const [lastErrorOrigin, setLastErrorOrigin] = useState<"interpret" | "action" | null>(null);
   const [staleConflictNotice, setStaleConflictNotice] = useState<string | null>(null);
   const [executionUncertaintyNotice, setExecutionUncertaintyNotice] = useState<string | null>(null);
 
@@ -50,6 +52,7 @@ export function usePlanWorkflow() {
 
   const lockRef = useRef<boolean>(false);
   const seqRef = useRef<number>(0);
+  const lastSpokenKeyRef = useRef<string | null>(null);
   const activePlanRef = useRef<Plan | null>(null);
   activePlanRef.current = activePlan;
 
@@ -143,7 +146,7 @@ export function usePlanWorkflow() {
     }): Promise<InterpretResponse | null> => {
       const forceNewPlan = Boolean(params.forceNewPlan);
       const effectiveSource: InputSource =
-        params.inputSourceOverride ?? (usingWisprFlow ? "wispr_flow" : textOrigin);
+        params.inputSourceOverride ?? (textOrigin === "voice_stt" ? "voice_stt" : usingWisprFlow ? "wispr_flow" : textOrigin);
       const sessionToSend = forceNewPlan ? null : (activePlan?.session_id ?? null);
 
       return runSerializedMutation("interpreting", null, async (seq) => {
@@ -160,6 +163,7 @@ export function usePlanWorkflow() {
           if (seq !== seqRef.current) return null;
 
           setLastInterpretResponse(response);
+          setLastErrorOrigin(null);
           if (response.plan) {
             applyAuthoritativePlan(response.plan);
           } else if (response.outcome === "plan_cancelled") {
@@ -179,6 +183,7 @@ export function usePlanWorkflow() {
                   message: "Unable to understand that instruction right now.",
                   recoverable: true,
                 });
+          setLastErrorOrigin("interpret");
           setError(apiErr);
           return null;
         }
@@ -486,6 +491,7 @@ export function usePlanWorkflow() {
 
   const dismissNotices = useCallback(() => {
     setError(null);
+    setLastErrorOrigin(null);
     setStaleConflictNotice(null);
     setExecutionUncertaintyNotice(null);
   }, []);
@@ -493,6 +499,7 @@ export function usePlanWorkflow() {
   const resetWorkflow = useCallback(() => {
     seqRef.current += 1;
     lockRef.current = false;
+    lastSpokenKeyRef.current = null;
     setActivePlan(null);
     setPreviousPlanSnapshot(null);
     setLastInterpretResponse(null);
@@ -500,6 +507,7 @@ export function usePlanWorkflow() {
     setPendingMutation(null);
     setMutationTargetId(null);
     setError(null);
+    setLastErrorOrigin(null);
     setStaleConflictNotice(null);
     setExecutionUncertaintyNotice(null);
     setInstructionDraft("");
@@ -521,6 +529,8 @@ export function usePlanWorkflow() {
     mutationTargetId,
     isMutating: pendingMutation !== null,
     error,
+    lastErrorOrigin,
+    lastSpokenKeyRef,
     staleConflictNotice,
     executionUncertaintyNotice,
     diffSummary,

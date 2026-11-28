@@ -18,13 +18,25 @@ def detect_audio_format(data: bytes) -> str | None:
     """Validate audio container using magic bytes rather than trusting file extensions."""
     if len(data) < 12:
         return None
+    # Reject UTF-16 BOMs (FF FE / FE FF) before MP3 sync-bit checks
+    if data[:2] in {b"\xff\xfe", b"\xfe\xff"}:
+        return None
     if data[:4] == b"RIFF" and data[8:12] == b"WAVE":
         return "wav"
     if data[:4] == b"\x1a\x45\xdf\xa3":
         return "webm"
     if data[:4] == b"OggS":
         return "ogg"
-    if data[:3] == b"ID3" or (data[0] == 0xFF and (data[1] & 0xE0) == 0xE0):
+    if data[:3] == b"ID3":
+        return "mp3"
+    if (
+        data[0] == 0xFF
+        and (data[1] & 0xE0) == 0xE0
+        and ((data[1] >> 3) & 0x03) != 1
+        and ((data[1] >> 1) & 0x03) != 0
+        and ((data[2] >> 4) & 0x0F) != 0x0F
+        and ((data[2] >> 2) & 0x03) != 0x03
+    ):
         return "mp3"
     if data[4:8] == b"ftyp":
         return "m4a"

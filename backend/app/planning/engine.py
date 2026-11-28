@@ -4,7 +4,9 @@ import json
 import re
 from datetime import datetime, time, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from app.connectors.registry import get_connector_registry
@@ -177,6 +179,20 @@ def _create_clarification_if_needed(
                     field_name=field_name,
                     question=question,
                     options_json=json.dumps(options),
+                    allowed_format="choice_or_text",
+                    status="pending",
+                )
+            )
+        elif params.get("conflict_options"):
+            question = params.get("ambiguity_note") or f"Please clarify the time for '{params.get('title', 'this event')}'."
+            db.add(
+                ClarificationRecord(
+                    plan_id=plan.id,
+                    plan_version=plan.current_version,
+                    action_id=action.id,
+                    field_name="start_at_utc",
+                    question=question,
+                    options_json=json.dumps(list(params["conflict_options"])),
                     allowed_format="choice_or_text",
                     status="pending",
                 )
@@ -440,6 +456,9 @@ def create_plan_from_intelligence(
                     rem_dt = up_start - timedelta(minutes=int(params["offset_minutes"]))
                     params["remind_at_utc"] = rem_dt.isoformat()
                     params["time_ambiguous"] = bool(upstream.get("time_ambiguous", False))
+                elif not upstream.get("start_at_utc") and upstream.get("conflict_options"):
+                    # Upstream event is waiting on a schedule/DST conflict clarification
+                    params.pop("remind_at_utc", None)
 
         if spec.action_type in {ActionType.WHATSAPP_PREPARE.value, ActionType.EMAIL_DRAFT.value}:
             src_ref = params.get("source_action_ref")
@@ -534,12 +553,18 @@ def recompute_plan_states(db: Session, plan: Plan) -> None:
         plan.status = "awaiting_approval"
     elif ActionStatus.EXECUTING.value in statuses:
         plan.status = "executing"
-    elif statuses <= {ActionStatus.READY.value, ActionStatus.APPROVED.value, ActionStatus.CANCELLED.value}:
+    elif statuses & {ActionStatus.READY.value, ActionStatus.APPROVED.value}:
         plan.status = "ready"
     elif statuses <= {ActionStatus.COMPLETED.value, ActionStatus.CANCELLED.value}:
         plan.status = "completed"
     elif ActionStatus.AWAITING_USER_ACTION.value in statuses and not (
-        statuses & {ActionStatus.READY.value, ActionStatus.FAILED.value, ActionStatus.BLOCKED.value}
+        statuses
+        & {
+            ActionStatus.READY.value,
+            ActionStatus.FAILED.value,
+            ActionStatus.BLOCKED.value,
+            ActionStatus.UNKNOWN_OUTCOME.value,
+        }
     ):
         plan.status = "awaiting_user_action"
     elif statuses & {ActionStatus.FAILED.value, ActionStatus.BLOCKED.value, ActionStatus.UNKNOWN_OUTCOME.value}:
@@ -792,6 +817,9 @@ def _apply_single_correction(
                 base_local = datetime.combine(orig_date, time(0, 0), tzinfo=tz)
 
             new_hour = corr.new_hour
+            new_min = corr.new_minute or 0
+            if new_hour < 0 or new_hour > 23 or new_min < 0 or new_min > 59:
+                raise ValidationDomainError("Invalid time values in correction; hour must be 0-23 and minute 0-59.")
             if corr.new_meridiem == "pm" and new_hour < 12:
                 new_hour += 12
             elif corr.new_meridiem == "am" and new_hour == 12:
@@ -803,7 +831,7 @@ def _apply_single_correction(
 
             new_local = datetime.combine(
                 base_local.date(),
-                time(hour=new_hour, minute=corr.new_minute or 0),
+                time(hour=new_hour, minute=new_min),
                 tzinfo=tz,
             )
             new_utc = new_local.astimezone(timezone.utc)
@@ -942,6 +970,23 @@ def _apply_single_correction(
     raise ValidationDomainError(f"Could not apply correction '{corr.operation}' to the current plan.")
 
 
+def _validate_params_or_domain_error(action_type: str, merged: dict[str, Any]):
+    if merged.get("timezone"):
+        try:
+            ZoneInfo(str(merged["timezone"]))
+        except ZoneInfoNotFoundError as exc:
+            raise ValidationDomainError(f"Unknown timezone: {merged['timezone']}") from exc
+    try:
+        return validate_action_params(action_type, merged)
+    except (ValidationError, ValueError) as exc:
+        if isinstance(exc, ValidationError):
+            errs = exc.errors()
+            msg = str(errs[0].get("msg", "Invalid action parameters.")) if errs else "Invalid action parameters."
+        else:
+            msg = str(exc)
+        raise ValidationDomainError(msg) from exc
+
+
 def patch_action_params(
     db: Session,
     plan: Plan,
@@ -950,6 +995,8 @@ def patch_action_params(
     new_params: dict[str, Any],
 ) -> ActionRecord:
     """Explicit UI edit of a pending action's parameters with optimistic version check."""
+    if not new_params:
+        raise ValidationDomainError("At least one parameter must be provided to update an action.")
     if plan.current_version != expected_plan_version:
         raise StalePlanVersionError(expected_plan_version, plan.current_version)
     if action.status in {
@@ -961,7 +1008,15 @@ def patch_action_params(
     }:
         raise ValidationDomainError("Cannot edit an action that has already executed or been cancelled.")
 
+    from app.core.security import sanitize_single_line_text
+
     merged = {**json.loads(action.params_json), **new_params}
+    for sl_field, sl_max in (("title", 200), ("subject", 300), ("recipient_query", 120)):
+        if sl_field in new_params and merged.get(sl_field) is not None:
+            cleaned_sl = sanitize_single_line_text(str(merged[sl_field]), sl_max)
+            if not cleaned_sl:
+                raise ValidationDomainError(f"Field '{sl_field}' cannot be empty.")
+            merged[sl_field] = cleaned_sl
     if action.action_type == ActionType.WHATSAPP_PREPARE.value and merged.get("phone_e164"):
         from app.services.contacts import normalize_phone
         merged["phone_e164"] = normalize_phone(str(merged["phone_e164"]))
@@ -986,7 +1041,7 @@ def patch_action_params(
                 merged["remind_at_utc"] = (src_dt - timedelta(minutes=int(merged["offset_minutes"]))).isoformat()
                 merged["time_ambiguous"] = bool(src_p.get("time_ambiguous", False))
 
-    validated = validate_action_params(action.action_type, merged)
+    validated = _validate_params_or_domain_error(action.action_type, merged)
     dumped = validated.model_dump(mode="json")
     dumped.pop("action_type", None)
 

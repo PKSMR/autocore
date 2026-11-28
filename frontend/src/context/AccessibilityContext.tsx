@@ -28,9 +28,11 @@ interface AccessibilityContextValue {
   demoModeEnabled: boolean;
   preferencesLoading: boolean;
   preferencesSynced: boolean;
+  hasPendingLocalChanges: boolean;
   preferencesError: ApiError | null;
   updatePreferences: (patch: PreferencesUpdateRequest) => Promise<void>;
   refreshPreferences: () => Promise<void>;
+  syncPreferences: () => Promise<void>;
 }
 
 const AccessibilityContext = createContext<AccessibilityContextValue | null>(null);
@@ -85,10 +87,12 @@ export function AccessibilityProvider({ children }: { children: ReactNode }) {
   const [demoModeEnabled, setDemoModeEnabled] = useState<boolean>(true);
   const [preferencesLoading, setPreferencesLoading] = useState<boolean>(true);
   const [preferencesSynced, setPreferencesSynced] = useState<boolean>(false);
+  const [hasPendingLocalChanges, setHasPendingLocalChanges] = useState<boolean>(false);
   const [preferencesError, setPreferencesError] = useState<ApiError | null>(null);
 
   // Prevents initial server GET from overwriting explicit user changes made before fetch resolves
   const userMutatedRef = useRef<boolean>(false);
+  const pendingPatchRef = useRef<PreferencesUpdateRequest>({});
   const mutationSeqRef = useRef<number>(0);
   const controllerRef = useRef<AbortController | null>(null);
 
@@ -196,13 +200,18 @@ export function AccessibilityProvider({ children }: { children: ReactNode }) {
       }
 
       try {
-        const updated = await autoCoreApi.updatePreferences(patch);
+        const payload = { ...pendingPatchRef.current, ...patch };
+        const updated = await autoCoreApi.updatePreferences(payload);
         if (seq !== mutationSeqRef.current) return;
+        pendingPatchRef.current = {};
+        setHasPendingLocalChanges(false);
         applyServerPreferences(updated);
         setPreferencesSynced(true);
         setPreferencesError(null);
       } catch (err) {
         if (seq !== mutationSeqRef.current) return;
+        pendingPatchRef.current = { ...pendingPatchRef.current, ...patch };
+        setHasPendingLocalChanges(true);
         const apiErr =
           err instanceof ApiError
             ? err
@@ -218,6 +227,15 @@ export function AccessibilityProvider({ children }: { children: ReactNode }) {
     },
     [applyServerPreferences],
   );
+
+  const syncPreferences = useCallback(async () => {
+    const pending = pendingPatchRef.current;
+    if (Object.keys(pending).length > 0) {
+      await updatePreferences(pending);
+      return;
+    }
+    await refreshPreferences(true);
+  }, [refreshPreferences, updatePreferences]);
 
   const setTextScale = useCallback(
     (scale: TextScale) => {
@@ -245,9 +263,11 @@ export function AccessibilityProvider({ children }: { children: ReactNode }) {
       demoModeEnabled,
       preferencesLoading,
       preferencesSynced,
+      hasPendingLocalChanges,
       preferencesError,
       updatePreferences,
       refreshPreferences,
+      syncPreferences,
     }),
     [
       textScale,
@@ -260,9 +280,11 @@ export function AccessibilityProvider({ children }: { children: ReactNode }) {
       demoModeEnabled,
       preferencesLoading,
       preferencesSynced,
+      hasPendingLocalChanges,
       preferencesError,
       updatePreferences,
       refreshPreferences,
+      syncPreferences,
     ],
   );
 

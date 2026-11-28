@@ -723,6 +723,7 @@ export function HistoryView({
     }
   }, [closeInspectDialog, isClearing, onHistoryCleared]);
 
+  const copyCountRef = useRef(0);
   const handleCopy = useCallback(async (key: string, text: string) => {
     try {
       if (!navigator.clipboard?.writeText) {
@@ -731,11 +732,13 @@ export function HistoryView({
       await navigator.clipboard.writeText(text);
       setCopyErrorKey(null);
       setCopiedKey(key);
-      setCopyAnnouncement(`Copied draft text (${key}).`);
+      copyCountRef.current += 1;
+      setCopyAnnouncement(`Copied draft text (${key}, ${copyCountRef.current}).`);
     } catch {
       setCopiedKey(null);
       setCopyErrorKey(key);
-      setCopyAnnouncement(`Could not copy automatically (${key}). Select and copy the text shown above.`);
+      copyCountRef.current += 1;
+      setCopyAnnouncement(`Could not copy automatically (${key}, ${copyCountRef.current}). Select and copy the text shown above.`);
     }
   }, []);
 
