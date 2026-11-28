@@ -1,4 +1,4 @@
-// Authoritative backend schemas: backend/app/schemas/api.py, actions.py, errors.py
+// Authoritative backend schemas: backend/app/schemas/api.py, actions.py, intelligence.py, errors.py
 
 export type ModelReadinessState =
   | "not_installed"
@@ -64,16 +64,22 @@ export interface TranscriptionResponse {
   message: string;
 }
 
-// --- Actions, Plans, Clarifications ---
+// --- Actions, Plans, Clarifications, Conflicts, Explanations ---
 
 export type ActionType =
   | "calendar_create_event"
   | "calendar_export_ics"
+  | "calendar_reschedule"
   | "task_create"
   | "task_complete"
+  | "task_reopen"
+  | "task_rename"
   | "reminder_create"
+  | "reminder_reschedule"
+  | "reminder_cancel"
   | "whatsapp_prepare"
-  | "email_draft";
+  | "email_draft"
+  | (string & {});
 
 export type ActionStatus =
   | "draft"
@@ -128,6 +134,16 @@ export interface CalendarExportParams {
   title?: string | null;
 }
 
+export interface CalendarRescheduleParams {
+  action_type?: "calendar_reschedule";
+  event_id?: string | null;
+  event_title_query?: string | null;
+  new_start_at_utc?: string | null;
+  new_end_at_utc?: string | null;
+  duration_minutes?: number | null;
+  timezone?: string;
+}
+
 export interface TaskCreateParams {
   action_type?: "task_create";
   title: string;
@@ -142,6 +158,19 @@ export interface TaskCompleteParams {
   task_title_query?: string | null;
 }
 
+export interface TaskReopenParams {
+  action_type?: "task_reopen";
+  task_id?: string | null;
+  task_title_query?: string | null;
+}
+
+export interface TaskRenameParams {
+  action_type?: "task_rename";
+  task_id?: string | null;
+  task_title_query?: string | null;
+  new_title: string;
+}
+
 export interface ReminderCreateParams {
   action_type?: "reminder_create";
   title: string;
@@ -152,6 +181,21 @@ export interface ReminderCreateParams {
   linked_task_id?: string | null;
   timezone?: string;
   time_ambiguous?: boolean;
+}
+
+export interface ReminderRescheduleParams {
+  action_type?: "reminder_reschedule";
+  reminder_id?: string | null;
+  reminder_title_query?: string | null;
+  new_remind_at_utc?: string | null;
+  offset_minutes?: number | null;
+  timezone?: string;
+}
+
+export interface ReminderCancelParams {
+  action_type?: "reminder_cancel";
+  reminder_id?: string | null;
+  reminder_title_query?: string | null;
 }
 
 export interface WhatsAppPrepareParams {
@@ -180,9 +224,14 @@ export interface EmailDraftParams {
 export type ActionParams =
   | CalendarCreateParams
   | CalendarExportParams
+  | CalendarRescheduleParams
   | TaskCreateParams
   | TaskCompleteParams
+  | TaskReopenParams
+  | TaskRenameParams
   | ReminderCreateParams
+  | ReminderRescheduleParams
+  | ReminderCancelParams
   | WhatsAppPrepareParams
   | EmailDraftParams;
 
@@ -244,6 +293,45 @@ export interface ClarificationItem {
   status: string;
 }
 
+export interface ActionExplanation {
+  understood_summary?: string;
+  understood_summary_en?: string;
+  understood_summary_hi?: string;
+  dependencies_summary?: string;
+  dependencies_summary_en?: string;
+  dependencies_summary_hi?: string;
+  handoff_notice?: string;
+  handoff_notice_en?: string;
+  handoff_notice_hi?: string;
+  reversible?: boolean;
+  next_step?: string;
+  next_step_en?: string;
+  next_step_hi?: string;
+  conflict_warning?: string | null;
+  [key: string]: unknown;
+}
+
+export interface PlanExplanation extends ActionExplanation {
+  conflict_warnings?: string[];
+  actions?: Record<string, ActionExplanation>;
+}
+
+export interface CalendarConflictItem {
+  event_id: string;
+  title: string;
+  start_at_utc: string;
+  end_at_utc: string;
+  timezone: string;
+  status: string;
+}
+
+export interface PlanConflictItem {
+  action_id: string;
+  action_type: string;
+  conflict_warning: string;
+  conflicting_events: CalendarConflictItem[];
+}
+
 interface ActionItemBase {
   id: string;
   plan_id: string;
@@ -266,6 +354,10 @@ interface ActionItemBase {
   result_summary: string | null;
   error_code: string | null;
   error_message: string | null;
+  conflicts?: Record<string, unknown>[];
+  conflict_warning?: string | null;
+  explanation?: ActionExplanation | null;
+  metadata?: Record<string, unknown>;
   created_at: string;
   updated_at: string;
 }
@@ -282,6 +374,12 @@ export interface CalendarExportActionItem extends ActionItemBase {
   result_payload: CalendarExportResultPayload | null;
 }
 
+export interface CalendarRescheduleActionItem extends ActionItemBase {
+  action_type: "calendar_reschedule";
+  params: CalendarRescheduleParams;
+  result_payload: Record<string, unknown> | null;
+}
+
 export interface TaskCreateActionItem extends ActionItemBase {
   action_type: "task_create";
   params: TaskCreateParams;
@@ -294,9 +392,33 @@ export interface TaskCompleteActionItem extends ActionItemBase {
   result_payload: Record<string, unknown> | null;
 }
 
+export interface TaskReopenActionItem extends ActionItemBase {
+  action_type: "task_reopen";
+  params: TaskReopenParams;
+  result_payload: Record<string, unknown> | null;
+}
+
+export interface TaskRenameActionItem extends ActionItemBase {
+  action_type: "task_rename";
+  params: TaskRenameParams;
+  result_payload: Record<string, unknown> | null;
+}
+
 export interface ReminderCreateActionItem extends ActionItemBase {
   action_type: "reminder_create";
   params: ReminderCreateParams;
+  result_payload: Record<string, unknown> | null;
+}
+
+export interface ReminderRescheduleActionItem extends ActionItemBase {
+  action_type: "reminder_reschedule";
+  params: ReminderRescheduleParams;
+  result_payload: Record<string, unknown> | null;
+}
+
+export interface ReminderCancelActionItem extends ActionItemBase {
+  action_type: "reminder_cancel";
+  params: ReminderCancelParams;
   result_payload: Record<string, unknown> | null;
 }
 
@@ -321,6 +443,17 @@ export type ActionItem =
   | WhatsAppPrepareActionItem
   | EmailDraftActionItem;
 
+export type RecordEditActionItem =
+  | CalendarRescheduleActionItem
+  | TaskReopenActionItem
+  | TaskRenameActionItem
+  | ReminderRescheduleActionItem
+  | ReminderCancelActionItem;
+
+export type ExtendedActionItem = ActionItem | RecordEditActionItem;
+
+export type ActionResponseItem = ActionItem;
+
 export interface Plan {
   id: string;
   session_id: string;
@@ -334,9 +467,13 @@ export interface Plan {
   actions: ActionItem[];
   pending_clarifications: ClarificationItem[];
   spoken_summary: string;
+  conflicts?: PlanConflictItem[];
+  explanation?: PlanExplanation | null;
   created_at: string;
   updated_at: string;
 }
+
+export type PlanResponse = Plan;
 
 export type InterpretOutcome =
   | "plan_created"
@@ -398,6 +535,7 @@ export interface Contact {
   email: string | null;
   relationship_label: string | null;
   aliases: string[];
+  pronunciation_hint?: string | null;
   is_demo: boolean;
   created_at: string;
   updated_at: string;
@@ -409,6 +547,8 @@ export interface ContactCreateRequest {
   email?: string | null;
   relationship_label?: string | null;
   aliases?: string[];
+  pronunciation_hint?: string | null;
+  allow_duplicate_aliases?: boolean;
   is_demo?: boolean;
 }
 
@@ -418,6 +558,8 @@ export interface ContactUpdateRequest {
   email?: string | null;
   relationship_label?: string | null;
   aliases?: string[] | null;
+  pronunciation_hint?: string | null;
+  allow_duplicate_aliases?: boolean;
 }
 
 export interface CalendarEvent {
@@ -430,7 +572,22 @@ export interface CalendarEvent {
   location: string | null;
   description: string | null;
   ics_uid: string;
+  status?: string;
   created_at: string;
+}
+
+export interface CalendarConflictCheckRequest {
+  start_at_utc: string;
+  end_at_utc?: string | null;
+  duration_minutes?: number | null;
+  exclude_event_id?: string | null;
+  timezone?: string;
+}
+
+export interface CalendarConflictCheckResponse {
+  has_conflict: boolean;
+  conflict_warning: string | null;
+  conflicts: CalendarConflictItem[];
 }
 
 export interface TaskItem {
@@ -487,6 +644,7 @@ export interface HistoryClearResponse {
 }
 
 export type PreferredLanguage = "auto" | "en" | "hi" | "hinglish";
+export type UiLanguageSetting = "en" | "hi" | "hinglish";
 export type TextScale = "normal" | "large" | "xl";
 
 export interface Preferences {
@@ -496,7 +654,16 @@ export interface Preferences {
   text_scale: TextScale | (string & {});
   reduced_motion: boolean;
   demo_mode_enabled: boolean;
+  ui_language?: UiLanguageSetting | (string & {});
+  input_language?: PreferredLanguage | (string & {});
+  assisted_mode?: boolean;
+  onboarding_completed?: boolean;
+  default_reminder_offset_minutes?: number | null;
+  default_event_duration_minutes?: number;
+  briefing_on_startup?: boolean;
 }
+
+export type PreferencesResponse = Preferences;
 
 export interface PreferencesUpdateRequest {
   timezone?: string | null;
@@ -505,6 +672,277 @@ export interface PreferencesUpdateRequest {
   text_scale?: TextScale | null;
   reduced_motion?: boolean | null;
   demo_mode_enabled?: boolean | null;
+  ui_language?: UiLanguageSetting | null;
+  input_language?: PreferredLanguage | null;
+  assisted_mode?: boolean | null;
+  onboarding_completed?: boolean | null;
+  default_reminder_offset_minutes?: number | null;
+  default_event_duration_minutes?: number | null;
+  briefing_on_startup?: boolean | null;
+}
+
+// --- Stage B Assistant Routing, Briefing, Templates, Undo, Portability ---
+
+export type AssistantRouteType =
+  | "navigate"
+  | "voice_auth"
+  | "retrieve"
+  | "briefing"
+  | "undo"
+  | "record_edit"
+  | "plan_or_correction";
+
+export type NavigationTarget =
+  | "home"
+  | "history"
+  | "contacts"
+  | "calendar"
+  | "tasks"
+  | "reminders"
+  | "settings";
+
+export interface AssistantRouteRequest {
+  text: string;
+  session_id?: string | null;
+  timezone?: string | null;
+  input_source?: InputSource;
+  force_new_plan?: boolean;
+  active_plan_id?: string | null;
+  active_plan_version?: number | null;
+  explicit_confirmation_context?: boolean;
+}
+
+export interface AssistantNavigatePayload {
+  target: NavigationTarget;
+  matched_phrase?: string | null;
+}
+
+export interface AssistantVoiceAuthCandidate {
+  action_id: string;
+  action_type: string;
+  title: string;
+}
+
+export interface AssistantVoiceAuthPayload {
+  decision:
+    | "approve_all"
+    | "approve_action"
+    | "reject_action"
+    | "cancel_plan"
+    | "execute_plan"
+    | "defer_execute"
+    | "read_again"
+    | "rejected";
+  plan_id?: string | null;
+  target_action_type?: string | null;
+  target_action_ids: string[];
+  needs_disambiguation: boolean;
+  clarification_question?: string | null;
+  candidates: AssistantVoiceAuthCandidate[];
+  rejected_reason?: string | null;
+  approve_execute_separated: boolean;
+}
+
+export interface AssistantRetrievalItem {
+  id: string;
+  type: string;
+  title?: string;
+  summary?: string;
+  status?: string;
+  link?: string;
+  ics_url?: string;
+  [key: string]: unknown;
+}
+
+export interface AssistantRetrievalPayload {
+  query_type: string;
+  date_scope: string;
+  items: AssistantRetrievalItem[];
+  total_count: number;
+  summary_en: string;
+  summary_hi: string;
+  [key: string]: unknown;
+}
+
+export interface AssistantRouteResponse {
+  route_type: AssistantRouteType;
+  language_detected: string;
+  is_read_only: boolean;
+  requires_confirmation: boolean;
+  message: string;
+  spoken_feedback: string;
+  rejection_reason?: string | null;
+  navigate?: AssistantNavigatePayload | null;
+  voice_auth?: AssistantVoiceAuthPayload | null;
+  retrieval?: AssistantRetrievalPayload | null;
+  briefing?: DailyBriefingResponse | null;
+  undo?: Record<string, unknown> | null;
+  undo_candidates: UndoEligibleTargetResponse[];
+  record_edit?: Record<string, unknown> | null;
+  interpret?: InterpretResponse | null;
+  plan?: PlanResponse | null;
+}
+
+export interface BriefingAppointmentItem {
+  id: string;
+  title: string;
+  start_at_utc: string;
+  end_at_utc: string;
+  local_time: string;
+  location?: string | null;
+  status?: string;
+  link?: string;
+}
+
+export interface BriefingTaskItem {
+  id: string;
+  title: string;
+  due_at_utc: string;
+  is_overdue: boolean;
+  status: string;
+  link?: string;
+}
+
+export interface BriefingReminderItem {
+  id: string;
+  title: string;
+  remind_at_utc: string;
+  local_time: string;
+  is_overdue: boolean;
+  status: string;
+  link?: string;
+}
+
+export interface DailyBriefingResponse {
+  date_local: string;
+  timezone: string;
+  language: string;
+  appointments_today: BriefingAppointmentItem[];
+  next_upcoming_event: BriefingAppointmentItem | null;
+  due_tasks: BriefingTaskItem[];
+  overdue_tasks: BriefingTaskItem[];
+  reminders: BriefingReminderItem[];
+  overdue_reminders: BriefingReminderItem[];
+  counts: Record<string, number>;
+  summary_en: string;
+  summary_hi: string;
+  summary: string;
+}
+
+export type TemplateRecurrenceRule = "none" | "daily" | "weekly";
+
+export interface TemplateCreateRequest {
+  name: string;
+  command_text: string;
+  description?: string | null;
+  preferred_language?: PreferredLanguage;
+  recurrence_rule?: TemplateRecurrenceRule;
+  recurrence_interval?: number;
+  recurrence_count?: number | null;
+}
+
+export interface TemplateUpdateRequest {
+  name?: string | null;
+  command_text?: string | null;
+  description?: string | null;
+  preferred_language?: PreferredLanguage | null;
+  recurrence_rule?: TemplateRecurrenceRule | null;
+  recurrence_interval?: number | null;
+  recurrence_count?: number | null;
+}
+
+export interface TemplateInvokeRequest {
+  session_id?: string | null;
+  timezone?: string | null;
+}
+
+export interface TemplateResponse {
+  id: string;
+  name: string;
+  description: string | null;
+  command_text: string;
+  preferred_language: string;
+  recurrence_rule: string;
+  recurrence_interval: number;
+  recurrence_count: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TemplateInvokeResponse extends InterpretResponse {
+  template_id: string;
+}
+
+export interface UndoEligibleTargetResponse {
+  action_id: string;
+  plan_id: string;
+  action_type: string;
+  human_title: string;
+  target_type: string;
+  target_id: string;
+  target_title?: string | null;
+  target_updated_at?: string | null;
+  completed_at: string;
+}
+
+export interface UndoExecuteRequest {
+  action_id: string;
+  expected_target_updated_at?: string | null;
+  cancel_linked_reminders?: boolean;
+}
+
+export interface UndoExecuteResponse {
+  status: "completed" | "already_reverted" | "rejected";
+  reversible: boolean;
+  already_reverted: boolean;
+  compensating_action_id: string;
+  action_id: string;
+  plan_id: string;
+  target_type: string;
+  target_id: string;
+  summary?: string | null;
+  reason_code?: string | null;
+  explanation?: string | null;
+}
+
+export type CsvEntityType =
+  | "contacts"
+  | "tasks"
+  | "calendar_events"
+  | "reminders"
+  | "templates";
+
+export interface ExportBundle {
+  schema_version: string;
+  exported_at_utc?: string;
+  preferences?: PreferencesResponse | null;
+  contacts?: Record<string, unknown>[];
+  tasks?: Record<string, unknown>[];
+  calendar_events?: Record<string, unknown>[];
+  reminders?: Record<string, unknown>[];
+  templates?: Record<string, unknown>[];
+  [key: string]: unknown;
+}
+
+export interface CsvExportResult {
+  filename: string;
+  content: string;
+  size: number;
+}
+
+export interface ImportPreviewResponse {
+  schema_version: string;
+  valid: boolean;
+  counts: Record<string, unknown>;
+  duplicates: Record<string, unknown>;
+}
+
+export interface ImportApplyResponse {
+  schema_version: string;
+  replace_existing: boolean;
+  created: Record<string, number>;
+  updated: Record<string, number>;
+  skipped: Record<string, number>;
 }
 
 // --- Structured Error Envelope ---

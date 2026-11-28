@@ -1,6 +1,10 @@
 import type {
   ActionPatchRequest,
   ActionRetryRequest,
+  AssistantRouteRequest,
+  AssistantRouteResponse,
+  CalendarConflictCheckRequest,
+  CalendarConflictCheckResponse,
   CalendarEvent,
   Capabilities,
   ClarificationResolveRequest,
@@ -8,22 +12,36 @@ import type {
   Contact,
   ContactCreateRequest,
   ContactUpdateRequest,
+  CsvEntityType,
+  CsvExportResult,
+  DailyBriefingResponse,
   ErrorEnvelope,
+  ExportBundle,
   HealthResponse,
   HistoryClearResponse,
+  ImportApplyResponse,
+  ImportPreviewResponse,
   InputSource,
   InterpretRequest,
   InterpretResponse,
   Plan,
   PlanApprovalRequest,
   PlanExecuteRequest,
-  Preferences,
+  PreferencesResponse,
   PreferencesUpdateRequest,
   ReadyResponse,
   ReminderItem,
   TaskItem,
   TaskUpdateRequest,
+  TemplateCreateRequest,
+  TemplateInvokeRequest,
+  TemplateInvokeResponse,
+  TemplateResponse,
+  TemplateUpdateRequest,
   TranscriptionResponse,
+  UndoEligibleTargetResponse,
+  UndoExecuteRequest,
+  UndoExecuteResponse,
 } from "../types/autocore";
 
 const BASE = "/api/v1";
@@ -288,6 +306,28 @@ function parseContentDispositionFilename(headerValue: string | null, fallbackFil
   return sanitized || fallbackFilename;
 }
 
+export function triggerBlobDownload(blob: Blob, filename: string): void {
+  if (typeof document === "undefined" || typeof URL.createObjectURL !== "function") {
+    return;
+  }
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = objectUrl;
+  anchor.download = filename;
+  anchor.style.display = "none";
+  document.body.appendChild(anchor);
+  try {
+    anchor.click();
+  } finally {
+    anchor.remove();
+    window.setTimeout(() => {
+      if (typeof URL.revokeObjectURL === "function") {
+        URL.revokeObjectURL(objectUrl);
+      }
+    }, 1000);
+  }
+}
+
 export async function downloadCalendarIcsFromUrl(
   icsUrl: string,
   fallbackFilename = "autocore-event.ics",
@@ -326,25 +366,7 @@ export async function downloadCalendarIcsFromUrl(
     fallbackFilename,
   );
   const blob = await res.blob();
-
-  if (typeof document !== "undefined" && typeof URL.createObjectURL === "function") {
-    const objectUrl = URL.createObjectURL(blob);
-    const anchor = document.createElement("a");
-    anchor.href = objectUrl;
-    anchor.download = filename;
-    anchor.style.display = "none";
-    document.body.appendChild(anchor);
-    try {
-      anchor.click();
-    } finally {
-      anchor.remove();
-      window.setTimeout(() => {
-        if (typeof URL.revokeObjectURL === "function") {
-          URL.revokeObjectURL(objectUrl);
-        }
-      }, 1000);
-    }
-  }
+  triggerBlobDownload(blob, filename);
 
   return { filename, size: blob.size };
 }
@@ -358,6 +380,17 @@ export interface InterpretCommandOptions {
 export interface TranscribeAudioOptions {
   contentType?: string;
   languageHint?: string | null;
+  signal?: AbortSignal;
+}
+
+export interface DailyBriefingOptions {
+  timezone?: string | null;
+  language?: string | null;
+  signal?: AbortSignal;
+}
+
+export interface CsvExportOptions {
+  download?: boolean;
   signal?: AbortSignal;
 }
 
@@ -406,7 +439,7 @@ export const autoCoreApi = {
     });
   },
 
-  // --- Command Interpretation & Corrections ---
+  // --- Command Interpretation, Assistant Routing & Corrections ---
   interpretCommand: (
     text: string,
     sessionId?: string | null,
@@ -426,6 +459,124 @@ export const autoCoreApi = {
       signal: options?.signal,
     });
   },
+
+  routeAssistant: (req: AssistantRouteRequest, signal?: AbortSignal) =>
+    request<AssistantRouteResponse>("/assistant/route", {
+      method: "POST",
+      body: JSON.stringify(req),
+      signal,
+    }),
+
+  // --- Daily Briefing ---
+  getDailyBriefing: (options?: DailyBriefingOptions) => {
+    const params = new URLSearchParams();
+    if (options?.timezone) params.set("timezone", options.timezone);
+    if (options?.language) params.set("language", options.language);
+    const qs = params.toString();
+    return request<DailyBriefingResponse>(`/briefing/daily${qs ? `?${qs}` : ""}`, {
+      signal: options?.signal,
+    });
+  },
+
+  // --- Command Templates ---
+  getTemplates: (limit = 100, offset = 0, signal?: AbortSignal) =>
+    request<TemplateResponse[]>(`/templates?limit=${limit}&offset=${offset}`, { signal }),
+
+  createTemplate: (payload: TemplateCreateRequest, signal?: AbortSignal) =>
+    request<TemplateResponse>("/templates", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal,
+    }),
+
+  updateTemplate: (templateId: string, payload: TemplateUpdateRequest, signal?: AbortSignal) =>
+    request<TemplateResponse>(`/templates/${encodeURIComponent(templateId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+      signal,
+    }),
+
+  deleteTemplate: (templateId: string, signal?: AbortSignal) =>
+    request<void>(`/templates/${encodeURIComponent(templateId)}`, {
+      method: "DELETE",
+      signal,
+    }),
+
+  invokeTemplate: (templateId: string, req?: TemplateInvokeRequest, signal?: AbortSignal) =>
+    request<TemplateInvokeResponse>(`/templates/${encodeURIComponent(templateId)}/invoke`, {
+      method: "POST",
+      body: JSON.stringify(req ?? {}),
+      signal,
+    }),
+
+  // --- Bounded Compensating Undo ---
+  getEligibleUndo: (limit = 20, signal?: AbortSignal) =>
+    request<UndoEligibleTargetResponse[]>(`/undo/eligible?limit=${limit}`, { signal }),
+
+  executeUndo: (req: UndoExecuteRequest, signal?: AbortSignal) =>
+    request<UndoExecuteResponse>("/undo", {
+      method: "POST",
+      body: JSON.stringify(req),
+      signal,
+    }),
+
+  // --- Data Portability (Export & Import) ---
+  exportBundle: (signal?: AbortSignal) =>
+    request<ExportBundle>("/export/bundle", { signal }),
+
+  exportCsv: async (
+    entityType: CsvEntityType | (string & {}),
+    options?: CsvExportOptions,
+  ): Promise<CsvExportResult> => {
+    const cleanType = encodeURIComponent(entityType);
+    let res: Response;
+    try {
+      res = await fetch(`${BASE}/export/csv/${cleanType}`, {
+        method: "GET",
+        credentials: "include",
+        signal: options?.signal,
+      });
+    } catch (err) {
+      throw normalizeFetchError(err);
+    }
+
+    if (!res.ok) {
+      const apiErr = await parseErrorResponse(res);
+      if (apiErr.isUnauthenticated) {
+        notifyUnauthenticated(apiErr);
+      }
+      throw apiErr;
+    }
+
+    const fallbackFilename = `autocore-${entityType}.csv`;
+    const filename = parseContentDispositionFilename(
+      res.headers.get("content-disposition"),
+      fallbackFilename,
+    );
+    const content = await res.text();
+    const size = new Blob([content], { type: "text/csv;charset=utf-8" }).size;
+    if (options?.download) {
+      triggerBlobDownload(new Blob([content], { type: "text/csv;charset=utf-8" }), filename);
+    }
+    return { filename, content, size };
+  },
+
+  previewImport: (payload: unknown, signal?: AbortSignal) =>
+    request<ImportPreviewResponse>("/import/preview", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal,
+    }),
+
+  applyImport: (payload: unknown, replaceExisting = false, signal?: AbortSignal) =>
+    request<ImportApplyResponse>(
+      `/import/apply?replace_existing=${replaceExisting ? "true" : "false"}`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+        signal,
+      },
+    ),
 
   // --- Plans, Clarifications, Edits, Approvals, Execution, Retries ---
   listPlans: (limit = 20, offset = 0, signal?: AbortSignal) =>
@@ -555,6 +706,13 @@ export const autoCoreApi = {
   getCalendarEvent: (eventId: string, signal?: AbortSignal) =>
     request<CalendarEvent>(`/calendar/events/${encodeURIComponent(eventId)}`, { signal }),
 
+  checkCalendarConflicts: (req: CalendarConflictCheckRequest, signal?: AbortSignal) =>
+    request<CalendarConflictCheckResponse>("/calendar/check-conflicts", {
+      method: "POST",
+      body: JSON.stringify(req),
+      signal,
+    }),
+
   downloadCalendarIcs: (eventId: string, filename?: string, signal?: AbortSignal) =>
     downloadCalendarIcsFromUrl(
       getCalendarIcsDownloadUrl(eventId),
@@ -587,11 +745,16 @@ export const autoCoreApi = {
 
   clearHistory: () => request<HistoryClearResponse>("/history", { method: "DELETE" }),
 
-  getPreferences: (signal?: AbortSignal) => request<Preferences>("/preferences", { signal }),
+  getPreferences: (signal?: AbortSignal) => request<PreferencesResponse>("/preferences", { signal }),
 
   updatePreferences: (payload: PreferencesUpdateRequest) =>
-    request<Preferences>("/preferences", {
+    request<PreferencesResponse>("/preferences", {
       method: "PATCH",
       body: JSON.stringify(payload),
+    }),
+
+  resetPreferences: () =>
+    request<PreferencesResponse>("/preferences/reset", {
+      method: "POST",
     }),
 };

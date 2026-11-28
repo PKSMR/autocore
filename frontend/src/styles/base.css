@@ -8,15 +8,22 @@
 
 html {
   -webkit-text-size-adjust: 100%;
+  max-width: 100%;
+  overflow-x: hidden;
   background-color: var(--canvas);
   color: var(--ink);
   font-family: var(--font-sans);
   line-height: 1.5;
 }
 
+html[lang="hi"] {
+  line-height: 1.68;
+}
+
 body {
   margin: 0;
   min-height: 100vh;
+  max-width: 100%;
   background-color: var(--canvas);
   color: var(--ink);
   font-family: var(--font-sans);
@@ -24,6 +31,10 @@ body {
   line-height: 1.6;
   overflow-x: hidden;
   -webkit-font-smoothing: antialiased;
+}
+
+html[lang="hi"] body {
+  line-height: 1.72;
 }
 
 img,
@@ -38,10 +49,24 @@ textarea,
 select {
   font: inherit;
   color: inherit;
+  max-width: 100%;
 }
 
 button {
   cursor: pointer;
+}
+
+h1,
+h2,
+h3,
+h4,
+p,
+ul,
+ol,
+label,
+button,
+a {
+  overflow-wrap: break-word;
 }
 
 h1,
@@ -58,6 +83,41 @@ ol {
 :focus-visible {
   outline: var(--focus-width) solid var(--focus-ring-light);
   outline-offset: var(--focus-offset);
+}
+
+/* Guided / assisted mode: guarantee 44px+ touch targets and clear readability */
+html[data-assisted="true"] button,
+html[data-assisted="true"] [role="button"],
+html[data-assisted="true"] select,
+html[data-assisted="true"] input:not([type="checkbox"]):not([type="radio"]),
+html[data-assisted="true"] nav a {
+  min-height: 44px;
+}
+
+html[data-assisted="true"] input[type="checkbox"],
+html[data-assisted="true"] input[type="radio"] {
+  min-width: 24px;
+  min-height: 24px;
+}
+
+html[data-assisted="true"] body {
+  line-height: 1.75;
+}
+
+/* Narrow-viewport (320px+) safety */
+@media (max-width: 480px) {
+  :root {
+    --workspace-padding-mobile: 12px;
+    --card-padding: 16px;
+  }
+
+  .display-hero {
+    font-size: clamp(2rem, 9vw, 2.75rem);
+  }
+
+  .display-section {
+    font-size: clamp(1.5rem, 7vw, 2rem);
+  }
 }
 
 /* Screen-reader only utility */
@@ -111,6 +171,13 @@ ol {
   text-transform: uppercase;
   color: var(--ink);
   overflow-wrap: break-word;
+}
+
+html[lang="hi"] .display-hero,
+html[lang="hi"] .display-section {
+  text-transform: none;
+  letter-spacing: 0;
+  line-height: 1.25;
 }
 
 .display-section {
