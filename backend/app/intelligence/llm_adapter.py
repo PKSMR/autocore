@@ -17,17 +17,23 @@ from app.intelligence.fallback_parser import (
     _ICS_CUES,
     _NON_ACTIONABLE_CHAT_PATTERNS,
     _TASK_COMPLETE_CUES,
+    _TASK_CREATE_CUES,
     _UNSUPPORTED_PATTERNS,
     _WHATSAPP_CUES,
     _extract_inline_email,
     _extract_inline_phone,
-    _extract_negative_constraints,
     _split_message_payload_clause,
+    _strip_negated_clauses,
     _try_parse_correction,
+    extract_negative_constraints_detailed,
     is_high_confidence_fast_path,
     parse_command_deterministic,
 )
-from app.planning.datetime_resolver import extract_reminder_offset_minutes, resolve_datetime
+from app.planning.datetime_resolver import (
+    extract_reminder_offset_minutes,
+    normalize_relative_date_expr,
+    resolve_datetime,
+)
 from app.schemas.actions import validate_action_params
 from app.schemas.api import ModelStatusResponse
 from app.schemas.intelligence import IntelligenceOutput, ProposedActionSpec, ProposedCorrection
@@ -65,6 +71,34 @@ _FULL_JSON_SCHEMA = _build_tight_full_schema()
 
 # Ultra-compact wire schemas used directly by LlamaServerProvider to avoid mid-JSON truncation
 # and keep generation latency ~2-4x faster on CPU while producing full IntelligenceOutput.
+_WIRE_ACTION_ITEM_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["id", "type"],
+    "properties": {
+        "id": {"type": "string", "maxLength": 12},
+        "type": {
+            "type": "string",
+            "enum": [
+                "calendar_create_event",
+                "calendar_export_ics",
+                "task_create",
+                "task_complete",
+                "reminder_create",
+                "whatsapp_prepare",
+                "email_draft",
+            ],
+        },
+        "title": {"type": ["string", "null"], "maxLength": 100},
+        "recipient": {"type": ["string", "null"], "maxLength": 64},
+        "message": {"type": ["string", "null"], "maxLength": 300},
+        "subject": {"type": ["string", "null"], "maxLength": 120},
+        "offset_min": {"type": ["integer", "null"], "minimum": 0, "maximum": 10080},
+        "task_query": {"type": ["string", "null"], "maxLength": 120},
+        "source_ref": {"type": ["string", "null"], "maxLength": 16},
+    },
+}
+
 _WIRE_NEW_PLAN_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
@@ -78,33 +112,7 @@ _WIRE_NEW_PLAN_SCHEMA: dict[str, Any] = {
         "actions": {
             "type": "array",
             "maxItems": 4,
-            "items": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["id", "type"],
-                "properties": {
-                    "id": {"type": "string", "maxLength": 12},
-                    "type": {
-                        "type": "string",
-                        "enum": [
-                            "calendar_create_event",
-                            "calendar_export_ics",
-                            "task_create",
-                            "task_complete",
-                            "reminder_create",
-                            "whatsapp_prepare",
-                            "email_draft",
-                        ],
-                    },
-                    "title": {"type": ["string", "null"], "maxLength": 100},
-                    "recipient": {"type": ["string", "null"], "maxLength": 64},
-                    "message": {"type": ["string", "null"], "maxLength": 300},
-                    "subject": {"type": ["string", "null"], "maxLength": 120},
-                    "offset_min": {"type": ["integer", "null"], "minimum": 0, "maximum": 10080},
-                    "task_query": {"type": ["string", "null"], "maxLength": 120},
-                    "source_ref": {"type": ["string", "null"], "maxLength": 12},
-                },
-            },
+            "items": _WIRE_ACTION_ITEM_SCHEMA,
         },
     },
 }
@@ -134,6 +142,8 @@ _WIRE_CORRECTION_SCHEMA: dict[str, Any] = {
                             "update_offset",
                             "replace_recipient",
                             "remove_action",
+                            "add_action",
+                            "revert_last",
                             "cancel_plan",
                         ],
                     },
@@ -145,6 +155,9 @@ _WIRE_CORRECTION_SCHEMA: dict[str, Any] = {
                     "offset_min": {"type": ["integer", "null"], "minimum": 0, "maximum": 10080},
                     "recipient": {"type": ["string", "null"], "maxLength": 64},
                     "exclude_recipient": {"type": ["string", "null"], "maxLength": 64},
+                    "new_action": {
+                        "anyOf": [_WIRE_ACTION_ITEM_SCHEMA, {"type": "null"}],
+                    },
                 },
             },
         },
@@ -174,9 +187,9 @@ Rules:
 1. Return the MINIMUM requested actions. NEVER duplicate an action type for the same event or recipient, and NEVER add unrequested channels/reminders/exports.
 2. Never invent reminder offset_min if omitted (use null). Never invent recipients ("unknown" if missing).
 3. Hindi/Hinglish/English calendar, task, reminder, WhatsApp draft, and email draft commands are ALL supported; ONLY use kind="unsupported" for weather, music, trivia, flights, food delivery, UPI/payments, or shell/SQL/bypass.
-4. Message body clauses ("...ki kal clinic jana hai") are message text ONLY, NOT calendar_create_event.
-5. Obey negations ("don't email", "Aman ko mat bhejna", "don't cancel, change time to 6 PM"): omit negated items and list blocked names in "excluded".
-6. When "active_plan" is present and user changes time/date/offset/recipient or removes/cancels an action, use kind="correction".
+4. Message body clauses ("...ki kal clinic jana hai" or quoted text) are message text ONLY, NOT actions or negations.
+5. Obey ALL negations ("without setting any reminder", "without exporting an ICS file", "don't email", "mat lagana", "Aman ko mat bhejna", "don't cancel, change time to 6 PM"): omit negated items and list blocked names in "excluded".
+6. When "active_plan" is present and user changes time/date/offset/recipient, adds an action to the active plan ("Also export an ICS file for it"), or removes/cancels an action, use kind="correction". Use space-separated date_expr (e.g. "day after tomorrow", "next monday").
 Examples:
 In: "कल सुबह 9 बजे डॉक्टर से मिलना है"
 Out: {"kind":"new_plan","lang":"hi","summary":"Doctor appointment","excluded":[],"unsupported_reason":null,"actions":[{"id":"a1","type":"calendar_create_event","title":"Doctor Appointment"}]}
@@ -188,6 +201,10 @@ In: "Kal subah 10 baje doctor appointment add karo, 30 min pehle reminder aur Am
 Out: {"kind":"new_plan","lang":"hinglish","summary":"Doctor appointment, reminder, WhatsApp","excluded":[],"unsupported_reason":null,"actions":[{"id":"a1","type":"calendar_create_event","title":"Doctor Appointment"},{"id":"a2","type":"reminder_create","title":"Reminder: Doctor Appointment","offset_min":30,"source_ref":"a1"},{"id":"a3","type":"whatsapp_prepare","recipient":"Aman","message":"Hi Aman, Doctor Appointment is at {datetime}.","source_ref":"a1"}]}
 In: "Don't cancel the meeting, just change the time to 6 PM" (with active_plan)
 Out: {"kind":"correction","lang":"en","summary":"Update meeting time to 6 PM","corrections":[{"op":"update_time","target":"calendar","hour":18,"minute":0,"meridiem":"pm"}],"actions":[],"unsupported_reason":null}
+In: "Send the WhatsApp message to Siddharth instead of Aman." (with active_plan)
+Out: {"kind":"correction","lang":"en","summary":"Replace WhatsApp recipient Aman with Siddharth","corrections":[{"op":"replace_recipient","target":"whatsapp","recipient":"Siddharth","exclude_recipient":"Aman"}],"actions":[],"unsupported_reason":null}
+In: "Also export an ICS file for it." (with active_plan)
+Out: {"kind":"correction","lang":"en","summary":"Add ICS export to active plan","corrections":[{"op":"add_action","target":"calendar","new_action":{"id":"a_new","type":"calendar_export_ics","title":null,"source_ref":null}}],"actions":[],"unsupported_reason":null}
 In: "What is the weather in Delhi?"
 Out: {"kind":"unsupported","lang":"en","summary":"Weather unsupported","excluded":[],"unsupported_reason":"Weather queries are outside supported local actions.","actions":[]}"""
 
@@ -213,6 +230,118 @@ class DisabledLLMProvider:
     def infer_structured(self, prompt_payload: dict) -> IntelligenceOutput | None:
         return None
 
+    def close(self) -> None:
+        return None
+
+
+def _compile_wire_action(
+    item: dict[str, Any],
+    idx: int,
+    cal_ref_id: str | None,
+    valid_wire_ids: set[str],
+    prompt_payload: dict[str, Any],
+) -> ProposedActionSpec:
+    """Compile a single compact wire action object into a validated ProposedActionSpec."""
+    tz_name = str(prompt_payload.get("timezone") or "Asia/Kolkata")
+    ref_id = str(item.get("id") or f"a{idx + 1}")[:32]
+    atype = str(item.get("type") or "")
+    raw_src = item.get("source_ref")
+    src_ref = str(raw_src).strip() if raw_src is not None else None
+    if not src_ref or src_ref.lower() in {"none", "null", "n/a"} or src_ref == ref_id or src_ref not in valid_wire_ids:
+        src_ref = None
+    if src_ref is None and cal_ref_id and cal_ref_id != ref_id and atype in {"calendar_export_ics", "reminder_create"}:
+        src_ref = cal_ref_id
+
+    deps: list[str] = []
+    data_deps: list[str] = []
+    if atype == "calendar_create_event":
+        title = str(item.get("title") or "Scheduled Event").strip()[:200] or "Scheduled Event"
+        params: dict[str, Any] = {
+            "title": title,
+            "duration_minutes": 60,
+            "timezone": tz_name,
+        }
+        htitle = f"Add calendar event: {title}"
+        hdesc = f"Create local calendar event '{title}'."
+    elif atype == "calendar_export_ics":
+        title = str(item.get("title") or "Event").strip()[:200]
+        params = {"source_action_ref": src_ref or cal_ref_id, "title": title or None}
+        if params["source_action_ref"]:
+            deps = [str(params["source_action_ref"])]
+            data_deps = [str(params["source_action_ref"])]
+        htitle = "Prepare .ics calendar export"
+        hdesc = "Generate an iCalendar (.ics) file."
+    elif atype == "task_create":
+        title = str(item.get("title") or "Follow-Up Task").strip()[:200] or "Follow-Up Task"
+        params = {"title": title, "timezone": tz_name}
+        htitle = f"Create task: {title}"
+        hdesc = f"Save local task '{title}'."
+    elif atype == "task_complete":
+        tq = str(item.get("task_query") or item.get("title") or "task").strip()[:200]
+        params = {"task_title_query": tq}
+        htitle = f"Complete task: {tq}"
+        hdesc = f"Mark task '{tq}' as completed."
+    elif atype == "reminder_create":
+        title = str(item.get("title") or "Reminder").strip()[:200] or "Reminder"
+        off = item.get("offset_min")
+        params = {
+            "title": title,
+            "offset_minutes": int(off) if off is not None else None,
+            "source_action_ref": src_ref,
+            "timezone": tz_name,
+        }
+        if src_ref:
+            deps = [str(src_ref)]
+            data_deps = [str(src_ref)]
+        htitle = f"Set reminder: {title}"
+        hdesc = f"Set local reminder '{title}'."
+    elif atype == "whatsapp_prepare":
+        rec = str(item.get("recipient") or "unknown").strip()[:120] or "unknown"
+        msg = str(item.get("message") or prompt_payload.get("instruction") or f"Update for {rec}")[:2000]
+        inline_phone = _extract_inline_phone(str(prompt_payload.get("instruction") or ""))
+        params = {
+            "recipient_query": rec,
+            "message": msg,
+            "source_action_ref": src_ref if (src_ref and "{datetime}" in msg) else (cal_ref_id if ("{datetime}" in msg or cal_ref_id) else None),
+        }
+        if inline_phone:
+            params["phone_e164"] = inline_phone
+        if params["source_action_ref"] and "{datetime}" in msg:
+            params["message_template"] = msg
+            data_deps = [str(params["source_action_ref"])]
+        htitle = f"Prepare WhatsApp message for {rec}"
+        hdesc = f"Prepare WhatsApp draft for {rec}."
+    elif atype == "email_draft":
+        rec = str(item.get("recipient") or "unknown").strip()[:120] or "unknown"
+        subj = str(item.get("subject") or item.get("title") or "Update")[:300]
+        body = str(item.get("message") or prompt_payload.get("instruction") or f"Hello {rec},\n\nRegarding update.\n")[:4000]
+        inline_email = _extract_inline_email(str(prompt_payload.get("instruction") or ""))
+        params = {
+            "recipient_query": rec,
+            "subject": subj,
+            "body": body,
+            "source_action_ref": src_ref if (src_ref and "{datetime}" in body) else (cal_ref_id if ("{datetime}" in body or cal_ref_id) else None),
+        }
+        if inline_email:
+            params["recipient_email"] = inline_email
+        if params["source_action_ref"] and "{datetime}" in body:
+            params["body_template"] = body
+            data_deps = [str(params["source_action_ref"])]
+        htitle = f"Prepare email draft for {rec}"
+        hdesc = f"Prepare email draft for {rec}."
+    else:
+        raise ValueError(f"Unsupported wire action type: {atype}")
+
+    return ProposedActionSpec(
+        ref_id=ref_id,
+        action_type=atype,  # type: ignore[arg-type]
+        params=params,
+        depends_on_refs=deps,
+        data_dependency_refs=data_deps,
+        human_title=htitle,
+        human_description=hdesc,
+    )
+
 
 def _compile_wire_output(parsed_dict: dict[str, Any], prompt_payload: dict[str, Any]) -> IntelligenceOutput:
     """Convert compact LLM wire JSON into full validated IntelligenceOutput."""
@@ -221,7 +350,6 @@ def _compile_wire_output(parsed_dict: dict[str, Any], prompt_payload: dict[str, 
     if lang not in {"en", "hi", "hinglish", "unknown"}:
         lang = "hinglish"
     summary = str(parsed_dict.get("summary") or "Parsed command.")[:500]
-    tz_name = str(prompt_payload.get("timezone") or "Asia/Kolkata")
 
     if kind == "unsupported":
         return IntelligenceOutput(
@@ -240,13 +368,26 @@ def _compile_wire_output(parsed_dict: dict[str, Any], prompt_payload: dict[str, 
 
     if kind == "correction":
         corrs: list[ProposedCorrection] = []
-        for raw_c in parsed_dict.get("corrections") or []:
+        raw_actions = parsed_dict.get("actions") or []
+        for idx, raw_c in enumerate(parsed_dict.get("corrections") or []):
             op = raw_c.get("op")
             if not op:
                 continue
             mer = raw_c.get("meridiem")
             if mer not in {"am", "pm"}:
                 mer = None
+            raw_date_expr = raw_c.get("date_expr")
+            norm_date_expr = normalize_relative_date_expr(str(raw_date_expr)) if raw_date_expr else None
+            compiled_new_action: ProposedActionSpec | None = None
+            if op == "add_action":
+                raw_na = raw_c.get("new_action")
+                if not isinstance(raw_na, dict) and idx < len(raw_actions) and isinstance(raw_actions[idx], dict):
+                    raw_na = raw_actions[idx]
+                elif not isinstance(raw_na, dict) and raw_actions and isinstance(raw_actions[0], dict):
+                    raw_na = raw_actions[0]
+                if not isinstance(raw_na, dict):
+                    raise ValueError("add_action correction missing new_action specification.")
+                compiled_new_action = _compile_wire_action(raw_na, idx, None, set(), prompt_payload)
             corrs.append(
                 ProposedCorrection(
                     operation=op,
@@ -254,20 +395,27 @@ def _compile_wire_output(parsed_dict: dict[str, Any], prompt_payload: dict[str, 
                     new_hour=raw_c.get("hour"),
                     new_minute=raw_c.get("minute"),
                     new_meridiem=mer,
-                    new_date_expr=raw_c.get("date_expr"),
+                    new_date_expr=norm_date_expr,
                     new_offset_minutes=raw_c.get("offset_min"),
                     new_recipient_query=raw_c.get("recipient"),
                     exclude_recipient_query=raw_c.get("exclude_recipient"),
+                    new_action=compiled_new_action,
                 )
             )
         if not corrs:
             raise ValueError("Correction output contained no operations.")
+        excluded_corrs = [
+            str(c.exclude_recipient_query)
+            for c in corrs
+            if c.exclude_recipient_query
+        ]
         return IntelligenceOutput(
             kind="correction",
             interpretation_mode="local_llm",
             language_detected=lang,  # type: ignore[arg-type]
             summary=summary,
             corrections=corrs,
+            excluded_recipients=excluded_corrs[:10],
         )
 
     raw_actions = parsed_dict.get("actions") or []
@@ -284,7 +432,6 @@ def _compile_wire_output(parsed_dict: dict[str, Any], prompt_payload: dict[str, 
     specs: list[ProposedActionSpec] = []
     seen_wire_keys: set[tuple[str, str]] = set()
     for idx, item in enumerate(raw_actions):
-        ref_id = str(item.get("id") or f"a{idx + 1}")[:32]
         atype = str(item.get("type") or "")
         dedupe_key = (
             atype,
@@ -295,104 +442,7 @@ def _compile_wire_output(parsed_dict: dict[str, Any], prompt_payload: dict[str, 
         ):
             continue
         seen_wire_keys.add(dedupe_key)
-        raw_src = item.get("source_ref")
-        src_ref = str(raw_src).strip() if raw_src is not None else None
-        if not src_ref or src_ref.lower() in {"none", "null", "n/a"} or src_ref == ref_id or src_ref not in valid_wire_ids:
-            src_ref = None
-        if src_ref is None and cal_ref_id and cal_ref_id != ref_id and atype in {"calendar_export_ics", "reminder_create"}:
-            src_ref = cal_ref_id
-
-        deps: list[str] = []
-        data_deps: list[str] = []
-        if atype == "calendar_create_event":
-            title = str(item.get("title") or "Scheduled Event").strip()[:200] or "Scheduled Event"
-            params: dict[str, Any] = {
-                "title": title,
-                "duration_minutes": 60,
-                "timezone": tz_name,
-            }
-            htitle = f"Add calendar event: {title}"
-            hdesc = f"Create local calendar event '{title}'."
-        elif atype == "calendar_export_ics":
-            title = str(item.get("title") or "Event").strip()[:200]
-            params = {"source_action_ref": src_ref or cal_ref_id, "title": title or None}
-            if params["source_action_ref"]:
-                deps = [str(params["source_action_ref"])]
-                data_deps = [str(params["source_action_ref"])]
-            htitle = "Prepare .ics calendar export"
-            hdesc = "Generate an iCalendar (.ics) file."
-        elif atype == "task_create":
-            title = str(item.get("title") or "Follow-Up Task").strip()[:200] or "Follow-Up Task"
-            params = {"title": title, "timezone": tz_name}
-            htitle = f"Create task: {title}"
-            hdesc = f"Save local task '{title}'."
-        elif atype == "task_complete":
-            tq = str(item.get("task_query") or item.get("title") or "task").strip()[:200]
-            params = {"task_title_query": tq}
-            htitle = f"Complete task: {tq}"
-            hdesc = f"Mark task '{tq}' as completed."
-        elif atype == "reminder_create":
-            title = str(item.get("title") or "Reminder").strip()[:200] or "Reminder"
-            off = item.get("offset_min")
-            params = {
-                "title": title,
-                "offset_minutes": int(off) if off is not None else None,
-                "source_action_ref": src_ref,
-                "timezone": tz_name,
-            }
-            if src_ref:
-                deps = [str(src_ref)]
-                data_deps = [str(src_ref)]
-            htitle = f"Set reminder: {title}"
-            hdesc = f"Set local reminder '{title}'."
-        elif atype == "whatsapp_prepare":
-            rec = str(item.get("recipient") or "unknown").strip()[:120] or "unknown"
-            msg = str(item.get("message") or prompt_payload.get("instruction") or f"Update for {rec}")[:2000]
-            inline_phone = _extract_inline_phone(str(prompt_payload.get("instruction") or ""))
-            params = {
-                "recipient_query": rec,
-                "message": msg,
-                "source_action_ref": src_ref if (src_ref and "{datetime}" in msg) else (cal_ref_id if ("{datetime}" in msg or cal_ref_id) else None),
-            }
-            if inline_phone:
-                params["phone_e164"] = inline_phone
-            if params["source_action_ref"] and "{datetime}" in msg:
-                params["message_template"] = msg
-                data_deps = [str(params["source_action_ref"])]
-            htitle = f"Prepare WhatsApp message for {rec}"
-            hdesc = f"Prepare WhatsApp draft for {rec}."
-        elif atype == "email_draft":
-            rec = str(item.get("recipient") or "unknown").strip()[:120] or "unknown"
-            subj = str(item.get("subject") or item.get("title") or "Update")[:300]
-            body = str(item.get("message") or prompt_payload.get("instruction") or f"Hello {rec},\n\nRegarding update.\n")[:4000]
-            inline_email = _extract_inline_email(str(prompt_payload.get("instruction") or ""))
-            params = {
-                "recipient_query": rec,
-                "subject": subj,
-                "body": body,
-                "source_action_ref": src_ref if (src_ref and "{datetime}" in body) else (cal_ref_id if ("{datetime}" in body or cal_ref_id) else None),
-            }
-            if inline_email:
-                params["recipient_email"] = inline_email
-            if params["source_action_ref"] and "{datetime}" in body:
-                params["body_template"] = body
-                data_deps = [str(params["source_action_ref"])]
-            htitle = f"Prepare email draft for {rec}"
-            hdesc = f"Prepare email draft for {rec}."
-        else:
-            raise ValueError(f"Unsupported wire action type: {atype}")
-
-        specs.append(
-            ProposedActionSpec(
-                ref_id=ref_id,
-                action_type=atype,  # type: ignore[arg-type]
-                params=params,
-                depends_on_refs=deps,
-                data_dependency_refs=data_deps,
-                human_title=htitle,
-                human_description=hdesc,
-            )
-        )
+        specs.append(_compile_wire_action(item, idx, cal_ref_id, valid_wire_ids, prompt_payload))
 
     return IntelligenceOutput(
         kind="new_plan",
@@ -532,6 +582,12 @@ class LlamaServerProvider:
         finally:
             self._infer_lock.release()
 
+    def close(self) -> None:
+        try:
+            self._client.close()
+        except Exception:
+            pass
+
 
 def _enrich_dates_deterministically(out: IntelligenceOutput, prompt_payload: dict) -> IntelligenceOutput:
     """Apply deterministic date/time resolution so the LLM never performs calendar arithmetic."""
@@ -663,32 +719,42 @@ def _apply_post_llm_safety_guards(
         if has_full_negative or llm_out.kind == "unsupported":
             return det_check
 
-    if llm_out.kind == "correction" and det_check.kind == "correction":
-        # Deterministic correction parser already handles negation/dates/time safely
+    if det_check.kind == "correction":
         return det_check
 
     if llm_out.kind == "new_plan":
-        block_wa, block_email, excluded = _extract_negative_constraints(bounded_text)
+        neg_c = extract_negative_constraints_detailed(bounded_text)
+        block_wa, block_email, excluded = neg_c.block_whatsapp, neg_c.block_email, neg_c.excluded_recipients
+        blocked_actions = neg_c.blocked_actions
+        pos_bounded_text = _strip_negated_clauses(bounded_text)
         excluded_l = {e.lower() for e in excluded}
         det_types = {a.action_type for a in det_check.actions} if det_check.kind == "new_plan" else set()
-        det_offset = extract_reminder_offset_minutes(bounded_text)
+        det_offset = extract_reminder_offset_minutes(pos_bounded_text)
+        allow_multi_comm = bool(re.search(r"\b(?:and|aur)\b|,", pos_bounded_text, re.IGNORECASE)) and (
+            sum(1 for a in det_check.actions if a.action_type in {"whatsapp_prepare", "email_draft"}) > 1
+        )
 
         filtered: list[ProposedActionSpec] = []
         seen_guard_keys: set[tuple[str, str]] = set()
+        seen_single_comm_channels: set[str] = set()
         for act in llm_out.actions:
+            if act.action_type in blocked_actions:
+                continue
             if block_wa and act.action_type == "whatsapp_prepare":
                 continue
             if block_email and act.action_type == "email_draft":
                 continue
-            if act.action_type == "calendar_export_ics" and "calendar_export_ics" not in det_types and not _ICS_CUES.search(bounded_text):
+            if act.action_type == "calendar_export_ics" and "calendar_export_ics" not in det_types and not _ICS_CUES.search(pos_bounded_text):
                 continue
             if act.action_type == "reminder_create" and "reminder_create" not in det_types:
                 continue
-            if act.action_type == "whatsapp_prepare" and det_types and "whatsapp_prepare" not in det_types and not _WHATSAPP_CUES.search(bounded_text):
+            if act.action_type == "whatsapp_prepare" and det_types and "whatsapp_prepare" not in det_types and not _WHATSAPP_CUES.search(pos_bounded_text):
                 continue
-            if act.action_type == "email_draft" and det_types and "email_draft" not in det_types and not _EMAIL_CUES.search(bounded_text):
+            if act.action_type == "email_draft" and det_types and "email_draft" not in det_types and not _EMAIL_CUES.search(pos_bounded_text):
                 continue
-            if act.action_type == "task_complete" and det_types and "task_complete" not in det_types and not _TASK_COMPLETE_CUES.search(bounded_text):
+            if act.action_type == "task_complete" and det_types and "task_complete" not in det_types and not _TASK_COMPLETE_CUES.search(pos_bounded_text):
+                continue
+            if act.action_type == "task_create" and det_types and "task_create" not in det_types and not _TASK_CREATE_CUES.search(pos_bounded_text):
                 continue
             if (
                 act.action_type == "calendar_create_event"
@@ -704,6 +770,10 @@ def _apply_post_llm_safety_guards(
                 # Strip ungrounded LLM-invented offset
                 act.params["offset_minutes"] = None
                 act.params.pop("remind_at_utc", None)
+            if not allow_multi_comm and act.action_type in {"whatsapp_prepare", "email_draft"}:
+                if act.action_type in seen_single_comm_channels:
+                    continue
+                seen_single_comm_channels.add(act.action_type)
             # Prevent degenerate duplicate actions (e.g. 4x repeated whatsapp_prepare/reminder_create)
             gkey = (
                 act.action_type,
@@ -714,7 +784,7 @@ def _apply_post_llm_safety_guards(
             seen_guard_keys.add(gkey)
             filtered.append(act)
 
-        _, payload_body = _split_message_payload_clause(bounded_text)
+        _, payload_body = _split_message_payload_clause(pos_bounded_text)
         if payload_body is not None and det_check.kind == "new_plan":
             if det_types <= {"whatsapp_prepare", "email_draft"}:
                 filtered = [a for a in filtered if a.action_type in det_types]
@@ -729,7 +799,7 @@ def _apply_post_llm_safety_guards(
             has_past_clause = bool(
                 re.search(
                     r"\b(yesterday|visited|went\s+to|last\s+(?:week|night|month)|already\s+(?:saw|met|visited)|kal\s+(?:gaya|gayi))\b",
-                    bounded_text,
+                    pos_bounded_text,
                     re.IGNORECASE,
                 )
             )
@@ -761,7 +831,7 @@ def _apply_post_llm_safety_guards(
                         act.params["recipient_query"] = det_rec
 
             llm_types_after = {a.action_type for a in filtered}
-            missing_types = det_types - llm_types_after
+            missing_types = det_types - llm_types_after - blocked_actions
             for da in det_check.actions:
                 if da.action_type in missing_types:
                     cloned = copy.deepcopy(da)
@@ -811,6 +881,11 @@ class IntelligenceService:
     def get_status(self) -> ModelStatusResponse:
         return self.provider.get_status()
 
+    def close(self) -> None:
+        close_fn = getattr(self.provider, "close", None)
+        if callable(close_fn):
+            close_fn()
+
     def interpret(
         self,
         text: str,
@@ -832,7 +907,7 @@ class IntelligenceService:
             )
 
         # Fast Path 2: Contextual follow-up corrections
-        det_corr = _try_parse_correction(bounded_text, active_plan_summary, known_contact_names)
+        det_corr = _try_parse_correction(bounded_text, active_plan_summary, known_contact_names, tz_name=tz_name)
         if det_corr is not None:
             return det_corr
 

@@ -15,8 +15,14 @@ from app.persistence.models import (
     Plan,
     PlanRevision,
 )
-from app.planning.datetime_resolver import apply_meridiem, get_zoneinfo, resolve_datetime
+from app.planning.datetime_resolver import (
+    apply_meridiem,
+    get_zoneinfo,
+    normalize_relative_date_expr,
+    resolve_datetime,
+)
 from app.planning.engine import (
+    _format_revision_summary,
     _propagate_downstream_dependencies,
     _refresh_action_descriptions,
     recompute_plan_states,
@@ -217,7 +223,7 @@ def _normalize_clarification_expr(raw_answer: str) -> str:
         return "tomorrow 10 am"
     if cleaned == "tomorrow_5pm":
         return "tomorrow 5 pm"
-    return cleaned
+    return normalize_relative_date_expr(cleaned)
 
 
 def resolve_clarification(
@@ -537,17 +543,16 @@ def resolve_clarification(
             a.plan_version = plan.current_version
             a.idempotency_key = f"{plan.id}:{a.id}:v{plan.current_version}"
 
+    recompute_plan_states(db, plan)
     db.add(
         PlanRevision(
             plan_id=plan.id,
             version=plan.current_version,
             source_text=f"Clarification resolved ({clr.field_name})",
             interpretation_mode="clarification",
-            change_summary=f"Resolved clarification for '{clr.field_name}'",
+            change_summary=_format_revision_summary(f"Resolved clarification for '{clr.field_name}'", plan),
         )
     )
-    db.flush()
-    recompute_plan_states(db, plan)
     db.flush()
     return plan
 
@@ -586,15 +591,15 @@ def remove_pending_action(db: Session, plan: Plan, action_id: str, expected_plan
             if action.id in data_deps:
                 invalidate_action_approvals(db, a.id, "Upstream source action cancelled")
 
+    recompute_plan_states(db, plan)
     db.add(
         PlanRevision(
             plan_id=plan.id,
             version=plan.current_version,
             source_text=f"Removed action {action.human_title}",
             interpretation_mode="manual_edit",
-            change_summary=f"Cancelled '{action.human_title}'",
+            change_summary=_format_revision_summary(f"Cancelled '{action.human_title}'", plan),
         )
     )
-    recompute_plan_states(db, plan)
     db.flush()
     return plan

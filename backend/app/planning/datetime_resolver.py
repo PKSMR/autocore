@@ -113,6 +113,22 @@ def _normalize_text(text: str) -> str:
     return text.translate(_DEVANAGARI_DIGITS)
 
 
+def normalize_relative_date_expr(text: str) -> str:
+    """Normalize underscore/hyphen/variant relative date tokens into a canonical form."""
+    norm = _normalize_text(text).strip()
+    norm = re.sub(r"(?<=[A-Za-z])[_-]+(?=[A-Za-z])", " ", norm)
+    norm = re.sub(
+        r"\b(?:tomorrow\s+future|tommorow|tomorow|tommorrow|tmrw|tmw|agla\s+din)\b",
+        "tomorrow",
+        norm,
+        flags=re.IGNORECASE,
+    )
+    norm = re.sub(r"\b(?:yesterday\s+past|beeta\s+kal)\b", "yesterday", norm, flags=re.IGNORECASE)
+    norm = re.sub(r"\b(?:day\s+after\s+tomorrow|overmorrow)\b", "day after tomorrow", norm, flags=re.IGNORECASE)
+    norm = re.sub(r"\bday\s+before\s+yesterday\b", "day before yesterday", norm, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", norm).strip()
+
+
 def _resolve_date_internal(
     text: str,
     reference_now_utc: datetime,
@@ -122,7 +138,7 @@ def _resolve_date_internal(
 
     Returns (date_resolved, date_missing, kal_ambiguous, date_invalid, invalid_reason).
     """
-    norm_text = _normalize_text(text)
+    norm_text = normalize_relative_date_expr(text)
     tz = get_zoneinfo(tz_name)
     local_now = reference_now_utc.astimezone(tz)
     today = local_now.date()
@@ -186,6 +202,9 @@ def _resolve_date_internal(
     has_future = bool(_FUTURE_ACTION_CUES.search(norm_text))
 
     # Step 4: Relative Hindi / English offsets (parso, tomorrow, yesterday, kal, today)
+    if re.search(r"\bday before yesterday\b", lower):
+        return today - timedelta(days=2), False, False, False, None
+
     if re.search(r"\b(day after tomorrow|parso|parson)\b", lower) or "परसों" in norm_text:
         if has_past and not has_future:
             return today - timedelta(days=2), False, False, False, None
@@ -253,7 +272,6 @@ def _extract_period_evidence(text: str) -> tuple[str | None, bool, str]:
     Returns (period_hint, conflict_detected, cleaned_lower_text).
     """
     norm = _normalize_text(text)
-    lower = norm.lower()
 
     neg_am = bool(_NEGATED_AM_RE.search(norm))
     neg_pm = bool(_NEGATED_PM_RE.search(norm))
@@ -297,6 +315,14 @@ def _resolve_time_internal(
     Returns (hour24, minute, meridiem, time_ambiguous, time_invalid, invalid_reason).
     """
     norm_text = _normalize_text(text)
+    # Explicit time ranges ("from 9 AM to 1 PM") resolve the start time without cross-range AM/PM conflict
+    range_m = re.search(
+        r"\bfrom\s+(\d{1,2}(?::\d{2})?\s*(?:a\.m\.|p\.m\.|am|pm))\s+to\s+(\d{1,2}(?::\d{2})?\s*(?:a\.m\.|p\.m\.|am|pm))\b",
+        norm_text,
+        re.IGNORECASE,
+    )
+    if range_m:
+        return _resolve_time_internal(range_m.group(1))
     period_hint, period_conflict, cleaned_lower = _extract_period_evidence(norm_text)
 
     # Step 1: Explicit noon / midnight expressions BEFORE generic number matches

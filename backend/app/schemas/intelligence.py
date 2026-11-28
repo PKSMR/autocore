@@ -35,6 +35,7 @@ class ProposedCorrection(StrictSchema):
         "replace_recipient",
         "remove_action",
         "add_action",
+        "revert_last",
         "cancel_plan",
     ]
     target_hint: str = Field(default="auto", max_length=64)

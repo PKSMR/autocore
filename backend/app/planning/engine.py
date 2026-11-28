@@ -22,13 +22,15 @@ from app.persistence.models import (
     new_id,
 )
 from app.planning.datetime_resolver import (
-    apply_meridiem,
+    _check_dst_transition,
     get_zoneinfo,
+    normalize_relative_date_expr,
     resolve_date_expression,
+    resolve_datetime,
     resolve_time_expression,
 )
 from app.policy.engine import evaluate_action_policy, invalidate_action_approvals
-from app.schemas.actions import ActionStatus, ActionType, compute_params_hash, validate_action_params
+from app.schemas.actions import ActionStatus, ActionType, PlanStatus, compute_params_hash, validate_action_params
 from app.schemas.intelligence import IntelligenceOutput, ProposedActionSpec, ProposedCorrection
 from app.services.contacts import resolve_contact_by_query
 
@@ -61,6 +63,36 @@ def validate_and_sort_dag(nodes: list[str], edges: dict[str, list[str]]) -> list
     if len(order) != len(nodes):
         raise ValidationDomainError("Cyclic dependency detected in action plan.")
     return order
+
+
+_SNAPSHOT_MARKER = " ||SNAPSHOT:"
+
+
+def _encode_plan_snapshot(plan: Plan) -> str:
+    snap: dict[str, Any] = {}
+    for a in plan.actions:
+        if a.status == ActionStatus.CANCELLED.value:
+            continue
+        snap[a.id] = {
+            "t": a.action_type,
+            "p": json.loads(a.params_json or "{}"),
+        }
+    return json.dumps(snap, sort_keys=True, ensure_ascii=True)
+
+
+def _format_revision_summary(summary: str, plan: Plan) -> str:
+    return f"{summary}{_SNAPSHOT_MARKER}{_encode_plan_snapshot(plan)}"
+
+
+def _extract_revision_snapshot(change_summary: str | None) -> dict[str, Any] | None:
+    if not change_summary or _SNAPSHOT_MARKER not in change_summary:
+        return None
+    raw = change_summary.split(_SNAPSHOT_MARKER, 1)[1]
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
 
 
 def _format_local_dt(dt: datetime, tz_name: str) -> str:
@@ -416,15 +448,14 @@ def create_plan_from_intelligence(
     db.add(plan)
     db.flush()
 
-    db.add(
-        PlanRevision(
-            plan_id=plan.id,
-            version=1,
-            source_text=source_text,
-            interpretation_mode=intel.interpretation_mode,
-            change_summary="Initial plan created",
-        )
+    rev1 = PlanRevision(
+        plan_id=plan.id,
+        version=1,
+        source_text=source_text,
+        interpretation_mode=intel.interpretation_mode,
+        change_summary="Initial plan created",
     )
+    db.add(rev1)
 
     ref_to_action_id: dict[str, str] = {}
     ref_to_params: dict[str, dict[str, Any]] = {}
@@ -530,6 +561,7 @@ def create_plan_from_intelligence(
 
     session.active_plan_id = plan.id
     recompute_plan_states(db, plan)
+    rev1.change_summary = _format_revision_summary("Initial plan created", plan)
     db.flush()
     return plan
 
@@ -673,6 +705,15 @@ def apply_corrections_to_plan(
     reference_now_utc: datetime,
 ) -> tuple[Plan, list[str]]:
     """Apply contextual corrections atomically, bump plan version, propagate dependencies, and invalidate stale approvals."""
+    if plan.status in {
+        PlanStatus.COMPLETED.value,
+        PlanStatus.CANCELLED.value,
+        PlanStatus.EXECUTING.value,
+    }:
+        raise ValidationDomainError(
+            "This plan has already completed, been cancelled, or is currently executing and cannot be modified. Please start a new request."
+        )
+
     editable_statuses = {
         ActionStatus.DRAFT.value,
         ActionStatus.NEEDS_CLARIFICATION.value,
@@ -701,7 +742,7 @@ def apply_corrections_to_plan(
                 version=plan.current_version,
                 source_text=source_text,
                 interpretation_mode=intel.interpretation_mode,
-                change_summary="Pending actions cancelled by user",
+                change_summary=_format_revision_summary("Pending actions cancelled by user", plan),
             )
         )
         recompute_plan_states(db, plan)
@@ -712,28 +753,35 @@ def apply_corrections_to_plan(
             "These actions have already executed and cannot be silently modified. Please start a new request."
         )
 
+    # Ensure prior revision has a snapshot for revert_last if plan was seeded without one
+    if plan.revisions:
+        last_rev = max(plan.revisions, key=lambda r: r.version)
+        if _extract_revision_snapshot(last_rev.change_summary) is None:
+            last_rev.change_summary = _format_revision_summary(last_rev.change_summary, plan)
+
     plan.current_version += 1
     changes: list[str] = []
 
     for corr in intel.corrections:
         _apply_single_correction(db, plan, editable_actions, corr, reference_now_utc, changes)
 
-    # Bump version on all editable actions and update idempotency key for unexecuted actions
+    # Bump version on all editable actions, invalidate stale approvals, and update idempotency key
     for a in plan.actions:
         if a.status in editable_statuses:
             a.plan_version = plan.current_version
             a.idempotency_key = f"{plan.id}:{a.id}:v{plan.current_version}"
+            invalidate_action_approvals(db, a.id, "Plan version incremented by correction")
 
+    recompute_plan_states(db, plan)
     db.add(
         PlanRevision(
             plan_id=plan.id,
             version=plan.current_version,
             source_text=source_text,
             interpretation_mode=intel.interpretation_mode,
-            change_summary="; ".join(changes) or "Plan updated",
+            change_summary=_format_revision_summary("; ".join(changes) or "Plan updated", plan),
         )
     )
-    recompute_plan_states(db, plan)
     db.flush()
     return plan, changes
 
@@ -742,6 +790,8 @@ def _find_target_actions(editable_actions: list[ActionRecord], target_hint: str,
     hint = target_hint.lower()
     if hint in {"calendar", "event", "appointment", "meeting"}:
         return [a for a in editable_actions if a.action_type == ActionType.CALENDAR_CREATE_EVENT.value]
+    if hint in {"ics", "export", "calendar_export_ics"}:
+        return [a for a in editable_actions if a.action_type == ActionType.CALENDAR_EXPORT_ICS.value]
     if hint in {"reminder"}:
         return [a for a in editable_actions if a.action_type == ActionType.REMINDER_CREATE.value]
     if hint in {"whatsapp"}:
@@ -752,7 +802,7 @@ def _find_target_actions(editable_actions: list[ActionRecord], target_hint: str,
         return [a for a in editable_actions if a.action_type in {ActionType.TASK_CREATE.value, ActionType.TASK_COMPLETE.value}]
 
     # Auto-infer based on operation
-    if op in {"update_time", "update_date"}:
+    if op in {"update_time", "update_date", "revert_last"}:
         cal = [a for a in editable_actions if a.action_type == ActionType.CALENDAR_CREATE_EVENT.value]
         if cal:
             return cal
@@ -774,6 +824,182 @@ def _apply_single_correction(
 ) -> None:
     tz = get_zoneinfo(plan.timezone)
     targets = _find_target_actions(editable_actions, corr.target_hint, corr.operation)
+
+    if corr.operation == "add_action":
+        if corr.new_action is None:
+            raise ValidationDomainError("No action specification provided to add to the plan.")
+        settings = get_settings()
+        active_non_cancelled = [a for a in plan.actions if a.status != ActionStatus.CANCELLED.value]
+        if len(active_non_cancelled) >= settings.max_actions_per_plan:
+            raise ValidationDomainError(
+                f"Plan exceeds maximum limit of {settings.max_actions_per_plan} actions."
+            )
+
+        spec = corr.new_action
+        registry = get_connector_registry()
+        connector = registry.get_for_action_type(spec.action_type)
+        if connector is None:
+            raise PolicyRejectionError(f"Unsupported action type: {spec.action_type}")
+
+        params = dict(spec.params)
+        params = _resolve_contact_fields_for_spec(db, spec.action_type, params)
+
+        hour_hint = params.pop("hour_hint", None)
+        minute_hint = params.pop("minute_hint", None)
+        date_hint = params.pop("date_hint", None)
+        time_hint = params.pop("time_hint", None)
+        conflict_options = params.pop("conflict_options", None)
+        uncertainty_prompt = params.pop("uncertainty_prompt", None)
+
+        cal_actions = [
+            a for a in active_non_cancelled if a.action_type == ActionType.CALENDAR_CREATE_EVENT.value
+        ]
+        target_cal: ActionRecord | None = None
+        if params.get("source_action_ref"):
+            target_cal = next((a for a in cal_actions if a.id == params["source_action_ref"]), None)
+        if target_cal is None and len(cal_actions) == 1:
+            target_cal = cal_actions[0]
+        elif target_cal is None and len(cal_actions) > 1 and spec.action_type == ActionType.CALENDAR_EXPORT_ICS.value:
+            raise ValidationDomainError(
+                "Multiple calendar events exist in this plan; please clarify which event to export as .ics."
+            )
+
+        dep_action_ids: list[str] = []
+        data_dep_ids: list[str] = []
+
+        if spec.action_type == ActionType.CALENDAR_EXPORT_ICS.value:
+            if target_cal is None and not params.get("event_id"):
+                raise ValidationDomainError(
+                    "Cannot attach an .ics export because the active plan has no calendar event."
+                )
+            if target_cal is not None:
+                cal_p = json.loads(target_cal.params_json)
+                params["title"] = params.get("title") or cal_p.get("title")
+                data_dep_ids = [target_cal.id]
+                if target_cal.status == ActionStatus.COMPLETED.value and target_cal.external_ref:
+                    params["event_id"] = target_cal.external_ref
+                    params["source_action_ref"] = None
+                else:
+                    params["source_action_ref"] = target_cal.id
+                    dep_action_ids = [target_cal.id]
+        elif spec.action_type == ActionType.REMINDER_CREATE.value:
+            params["timezone"] = params.get("timezone") or plan.timezone
+            if target_cal is not None and not params.get("remind_at_utc"):
+                cal_p = json.loads(target_cal.params_json)
+                params["source_action_ref"] = target_cal.id
+                data_dep_ids = [target_cal.id]
+                if target_cal.status != ActionStatus.COMPLETED.value:
+                    dep_action_ids = [target_cal.id]
+                if params.get("offset_minutes") is not None and cal_p.get("start_at_utc"):
+                    up_start = datetime.fromisoformat(str(cal_p["start_at_utc"]))
+                    params["remind_at_utc"] = (
+                        up_start - timedelta(minutes=int(params["offset_minutes"]))
+                    ).isoformat()
+                    params["time_ambiguous"] = bool(cal_p.get("time_ambiguous", False))
+        elif spec.action_type in {ActionType.WHATSAPP_PREPARE.value, ActionType.EMAIL_DRAFT.value}:
+            if target_cal is not None:
+                cal_p = json.loads(target_cal.params_json)
+                params["source_action_ref"] = target_cal.id
+                data_dep_ids = [target_cal.id]
+                if cal_p.get("start_at_utc"):
+                    up_dt = datetime.fromisoformat(str(cal_p["start_at_utc"]))
+                    formatted_dt = _format_local_dt(up_dt, plan.timezone)
+                    tmpl = params.get("message_template") or params.get("body_template")
+                    if tmpl:
+                        rendered = tmpl.replace("{datetime}", formatted_dt).replace(
+                            "{time}", _format_local_time_only(up_dt, plan.timezone)
+                        )
+                        if spec.action_type == ActionType.WHATSAPP_PREPARE.value:
+                            params["message"] = rendered
+                        else:
+                            params["body"] = rendered
+        elif spec.action_type == ActionType.TASK_CREATE.value:
+            params["timezone"] = params.get("timezone") or plan.timezone
+
+        validated = _validate_params_or_domain_error(spec.action_type, params)
+        dumped = validated.model_dump(mode="json")
+        dumped.pop("action_type", None)
+
+        act_id = new_id("act")
+        next_order = max((a.execution_order for a in plan.actions), default=-1) + 1
+        new_act = ActionRecord(
+            id=act_id,
+            plan_id=plan.id,
+            plan_version=plan.current_version,
+            action_type=spec.action_type,
+            execution_order=next_order,
+            params_json=json.dumps(dumped, sort_keys=True),
+            params_hash=compute_params_hash(spec.action_type, dumped),
+            depends_on_json=json.dumps(dep_action_ids),
+            data_dependencies_json=json.dumps(data_dep_ids),
+            required_capability=connector.required_capability,
+            required_permission=connector.required_permission,
+            requires_confirmation=connector.requires_confirmation,
+            risk_level=connector.risk_level,
+            status=ActionStatus.DRAFT.value,
+            idempotency_key=f"{plan.id}:{act_id}:v{plan.current_version}",
+            human_title=spec.human_title,
+            human_description=spec.human_description,
+        )
+        _refresh_action_descriptions(new_act, dumped, plan.timezone)
+        plan.actions.append(new_act)
+        editable_actions.append(new_act)
+        db.add(new_act)
+        db.flush()
+
+        clar_params = dict(dumped)
+        if hour_hint is not None:
+            clar_params["hour_hint"] = hour_hint
+            clar_params["minute_hint"] = minute_hint or 0
+        if date_hint is not None:
+            clar_params["date_hint"] = date_hint
+        if time_hint is not None:
+            clar_params["time_hint"] = time_hint
+        if conflict_options is not None:
+            clar_params["conflict_options"] = conflict_options
+        if uncertainty_prompt is not None:
+            clar_params["uncertainty_prompt"] = uncertainty_prompt
+        _create_clarification_if_needed(db, plan, new_act, clar_params)
+        changes.append(f"Added '{new_act.human_title}'")
+        return
+
+    if corr.operation == "revert_last":
+        if not targets:
+            raise ValidationDomainError("No pending scheduled event or reminder found to revert.")
+        reverted_any = False
+        revs_desc = sorted(plan.revisions, key=lambda r: r.version, reverse=True)
+        for a in targets:
+            curr_p = json.loads(a.params_json)
+            dt_field = "start_at_utc" if a.action_type == ActionType.CALENDAR_CREATE_EVENT.value else "remind_at_utc"
+            curr_ts = curr_p.get(dt_field)
+            prior_p: dict[str, Any] | None = None
+            for rev in revs_desc:
+                snap = _extract_revision_snapshot(rev.change_summary)
+                if not snap or a.id not in snap:
+                    continue
+                cand_p = snap[a.id].get("p") or {}
+                if cand_p.get(dt_field) and cand_p.get(dt_field) != curr_ts:
+                    prior_p = cand_p
+                    break
+            if prior_p is None:
+                continue
+            for key in ("start_at_utc", "end_at_utc", "remind_at_utc", "offset_minutes", "date_missing", "time_ambiguous"):
+                if key in prior_p:
+                    curr_p[key] = prior_p[key]
+            validated = validate_action_params(a.action_type, curr_p)
+            dumped = validated.model_dump(mode="json")
+            dumped.pop("action_type", None)
+            a.params_json = json.dumps(dumped, sort_keys=True)
+            a.params_hash = compute_params_hash(a.action_type, dumped)
+            _refresh_action_descriptions(a, dumped, plan.timezone)
+            invalidate_action_approvals(db, a.id, "Reverted to previous scheduled time")
+            _propagate_downstream_dependencies(db, plan, a)
+            reverted_any = True
+            restored_dt = datetime.fromisoformat(str(dumped[dt_field])).astimezone(tz)
+            changes.append(f"Reverted time to {restored_dt.strftime('%I:%M %p')}")
+        if not reverted_any:
+            raise ValidationDomainError("No previous scheduled time is available to restore.")
+        return
 
     if corr.operation == "remove_action":
         removed_any = False
@@ -829,12 +1055,12 @@ def _apply_single_correction(
                 if base_local.hour >= 12 and new_hour < 12:
                     new_hour += 12
 
-            new_local = datetime.combine(
-                base_local.date(),
-                time(hour=new_hour, minute=new_min),
-                tzinfo=tz,
+            new_utc, dst_nonexistent, _dst_ambig, dst_note, _dst_opts = _check_dst_transition(
+                base_local.date(), new_hour, new_min, tz
             )
-            new_utc = new_local.astimezone(timezone.utc)
+            if dst_nonexistent:
+                raise ValidationDomainError(dst_note or "Requested time does not exist due to a Daylight Saving Time transition.")
+            new_local = new_utc.astimezone(tz)
             p[field] = new_utc.isoformat()
             p["time_ambiguous"] = False
             if a.action_type == ActionType.CALENDAR_CREATE_EVENT.value:
@@ -857,8 +1083,12 @@ def _apply_single_correction(
         return
 
     if corr.operation == "update_date" and corr.new_date_expr:
-        new_date, date_missing, kal_ambig = resolve_date_expression(corr.new_date_expr, reference_now_utc, plan.timezone)
-        if new_date is None or date_missing or kal_ambig:
+        norm_expr = normalize_relative_date_expr(corr.new_date_expr)
+        dt_res = resolve_datetime(norm_expr, reference_now_utc, plan.timezone)
+        if dt_res.date_invalid:
+            raise ValidationDomainError(dt_res.invalid_reason or f"Invalid date '{corr.new_date_expr}'.")
+        new_date = dt_res.date_resolved
+        if new_date is None or dt_res.date_missing or dt_res.kal_ambiguous:
             raise ValidationDomainError(f"Could not unambiguously resolve date '{corr.new_date_expr}'.")
         for a in targets:
             p = json.loads(a.params_json)
@@ -869,25 +1099,21 @@ def _apply_single_correction(
                 if dt_existing.tzinfo is None:
                     dt_existing = dt_existing.replace(tzinfo=timezone.utc)
                 base_local = dt_existing.astimezone(tz)
-                new_local = datetime.combine(
-                    new_date,
-                    time(hour=base_local.hour, minute=base_local.minute),
-                    tzinfo=tz,
-                )
+                target_h, target_m = base_local.hour, base_local.minute
             else:
                 orig_h, orig_m, _orig_mer, orig_ambig = resolve_time_expression(plan.source_transcript)
                 if orig_h is None:
                     raise ValidationDomainError(
                         "No time has been set yet; please specify a time along with the new date."
                     )
-                new_local = datetime.combine(
-                    new_date,
-                    time(hour=orig_h, minute=orig_m or 0),
-                    tzinfo=tz,
-                )
+                target_h, target_m = orig_h, orig_m or 0
                 if orig_ambig:
                     p["time_ambiguous"] = True
-            new_utc = new_local.astimezone(timezone.utc)
+            new_utc, dst_nonexistent, _dst_ambig, dst_note, _dst_opts = _check_dst_transition(
+                new_date, target_h, target_m, tz
+            )
+            if dst_nonexistent:
+                raise ValidationDomainError(dst_note or "Requested date/time does not exist due to a Daylight Saving Time transition.")
             p[field] = new_utc.isoformat()
             if a.action_type == ActionType.CALENDAR_CREATE_EVENT.value:
                 p["date_missing"] = False
@@ -932,7 +1158,17 @@ def _apply_single_correction(
     if corr.operation == "replace_recipient" and corr.new_recipient_query:
         if not targets:
             raise ValidationDomainError("No pending message action found to update recipient.")
-        for a in targets:
+        matched_targets = targets
+        if corr.exclude_recipient_query and len(targets) > 1:
+            ex_q = corr.exclude_recipient_query.lower()
+            narrowed = [
+                a for a in targets
+                if ex_q in str(json.loads(a.params_json).get("recipient_query", "")).lower()
+                or ex_q in str(json.loads(a.params_json).get("recipient_name", "")).lower()
+            ]
+            if narrowed:
+                matched_targets = narrowed
+        for a in matched_targets:
             p = json.loads(a.params_json)
             old_names = [
                 str(p.get("recipient_query") or "").strip(),
@@ -1100,15 +1336,15 @@ def patch_action_params(
             a.plan_version = plan.current_version
             a.idempotency_key = f"{plan.id}:{a.id}:v{plan.current_version}"
 
+    recompute_plan_states(db, plan)
     db.add(
         PlanRevision(
             plan_id=plan.id,
             version=plan.current_version,
             source_text=f"UI edit on {action.human_title}",
             interpretation_mode="manual_edit",
-            change_summary=f"Edited parameters for '{action.human_title}'",
+            change_summary=_format_revision_summary(f"Edited parameters for '{action.human_title}'", plan),
         )
     )
-    recompute_plan_states(db, plan)
     db.flush()
     return action

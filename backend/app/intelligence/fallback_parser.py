@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from app.planning.datetime_resolver import (
     _resolve_time_internal,
     extract_reminder_offset_minutes,
+    normalize_relative_date_expr,
     resolve_datetime,
-    resolve_time_expression,
 )
 from app.schemas.intelligence import (
     IntelligenceOutput,
@@ -45,18 +46,21 @@ _NON_ACTIONABLE_CHAT_PATTERNS = re.compile(
 
 _CANCEL_PLAN_RE = re.compile(
     r"\b((?:cancel|abort|discard|drop)\s+(?:(?:this|the|entire|whole|all|current|pending|full|pura|poora|of)\s+)*plan|"
-    r"cancel\s+everything|sab\s+cancel|pura\s+plan\s+cancel|poora\s+plan\s+cancel|rehne\s+do|chhod\s+do|mat\s+karo\s+kuch|पूरा\s+प्लान\s+(?:कैंसल|रद्द))\b",
+    r"cancel\s+everything|sab\s+cancel|pura\s+plan\s+cancel|poora\s+plan\s+cancel|"
+    r"(?<!bas\s)(?<!sirf\s)rehne\s+do|chhod\s+do|mat\s+karo\s+kuch|पूरा\s+प्लान\s+(?:कैंसल|रद्द))\b",
     re.IGNORECASE,
 )
 
 _CALENDAR_CUES = re.compile(
     r"\b(calendar|calender|appointment|apointment|meeting|schedule|schedle|scedul\w*|event|doctor|clinic|dentist|hospital|interview|"
     r"checkup|check-up|consultation|standup(?!\s+comedy)|briefing|workshop|webinar|"
+    r"block\s+(?:half\s+an?\s+hour|\d+\s*(?:min|minute|minutes|hour|hours|hr|hrs)|time|slot|my\s+calendar|this|next|coming|today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|"
     r"(?:daily|team|client|weekly|morning)\s+(?:standup|sync)|"
-    r"(?:client|family|team|doctor|standup|sync|parent[- ]teacher)\s+call|call\s+with|"
-    r"dental\s+cleaning|project\s+review|"
+    r"(?:client|family|team|doctor|standup|sync|parent[- ]teacher|vendor|bank|sales|status|review)\s+call|call\s+with|"
+    r"(?:roadmap|project|quarterly|budget|sprint|performance|design|annual)\s+review|"
+    r"dental\s+cleaning|dental\s+visit|"
     r"(?:pharmacy|clinic|doctor|hospital|dentist|therapy|physio(?:therapy)?|bank|temple|branch|site|office)\s+visit|"
-    r"(?:yoga|therapy|physio(?:therapy)?|training|study|dance|music)\s+(?:class|classes|session))\b|"
+    r"(?:gym|workout|yoga|therapy|physio(?:therapy)?|training|study|dance|music)\s+(?:class|classes|session))\b|"
     r"कैलेंडर|मीटिंग|अपॉइंटमेंट|डॉक्टर|क्लीनिक|अस्पताल|बैठक|फिजियोथेरेपी|दंत\s*चिकित्सक|योग\s*कक्षा|कक्षा|प्रोजेक्ट\s*समीक्षा|समीक्षा|सेमिनार|इंटरव्यू",
     re.IGNORECASE,
 )
@@ -80,7 +84,7 @@ _TASK_COMPLETE_CUES = re.compile(
     re.IGNORECASE,
 )
 _TASK_CREATE_CUES = re.compile(
-    r"\b((?:add|create|note\s+down|write|make)\s+(?:a\s+|new\s+|two\s+|three\s+)?tasks?|task\s+add|task\s+bana\s*(?:do|dena)?|task\s+likh\s*(?:do|dena)?|"
+    r"\b((?:add|create|note\s+down|write|make)\s+(?:a\s+|new\s+|two\s+|three\s+)?(?:[\w-]+\s+)?tasks?|task(?:\s+(?:bhi|ko))?\s+(?:add|bana\s*(?:do|dena)?|likh\s*(?:do|dena)?)|"
     r"to-?do(?:\s+(?:add|bana\s*(?:do|dena)?))?|kaam\s+(?:add|bana\s*(?:do|dena)?))\b|"
     r"(?:टास्क|तास्क|काम)\s*(?:जोड़|बना|लिख|डाल)",
     re.IGNORECASE,
@@ -104,43 +108,118 @@ def _detect_language(text: str) -> str:
     return "en"
 
 
+_QUOTED_SPAN_RE = re.compile(
+    r'"[^"\n]{1,500}"|(?<![\w])\'[^\'\n]{1,500}\'(?![\w])|“[^”\n]{1,500}”'
+)
+
+
+def _mask_quoted_spans(text: str) -> tuple[str, list[str]]:
+    """Replace quoted message/title payloads with placeholders for safe cue/negation scanning."""
+    quoted: list[str] = []
+
+    def _repl(m: re.Match[str]) -> str:
+        idx = len(quoted)
+        quoted.append(m.group(0))
+        return f" __QUOTED_{idx}__ "
+
+    return _QUOTED_SPAN_RE.sub(_repl, text), quoted
+
+
+@dataclass(slots=True)
+class NegativeConstraints:
+    blocked_actions: set[str]
+    excluded_recipients: list[str]
+    block_whatsapp: bool
+    block_email: bool
+
+
+_CLAUSE_BREAK_LOOKAHEAD = (
+    r"(?:[,;.!?]|"
+    r"\b(?:just|instead|but(?!\s+not)|only|also)\b|"
+    r"\band\s+(?:add|create|schedule|book|set|send|message|whatsapp|email|draft|remind|export|mark|complete|finish|ping)\b|"
+    r"$)"
+)
+
 _NEGATED_ACTION_CLAUSE_RE = re.compile(
-    r"\b(?:don'?t|do\s+not|never)\s+(?:cancel|abort|discard|drop|remove|delete|"
-    r"send\s+(?:a\s+)?(?:whatsapp|wp|message|msg|email|mail)|"
-    r"whatsapp|message|msg|email|mail|inform|tell|"
-    r"add|create|schedule|book|export|remind)\b[^,;.!?]*(?:[,;.!?]|\b(?:just|instead|but|only)\b|$)|"
+    rf"(?:,?\s*\bwithout\b)\s+(?:(?!{_CLAUSE_BREAK_LOOKAHEAD}).)+|"
+    rf"(?:,?\s*\bbut\s+not\b)\s+(?:(?!{_CLAUSE_BREAK_LOOKAHEAD}).)+|"
+    rf"\b(?:don'?t|do\s+not|never|skip)\s+(?:cancel|abort|discard|drop|remove|delete|"
+    rf"send(?:ing)?|whatsapp|message|msg|email|mail|inform|tell|ping|"
+    rf"add(?:ing)?|creat(?:e|ing)|schedul(?:e|ing)|book(?:ing)?|export(?:ing)?|set(?:ting)?|remind(?:ing)?)\b"
+    rf"(?:(?!{_CLAUSE_BREAK_LOOKAHEAD}).)*|"
+    r"\bno\s+(?:reminder|reminders|ics|icalendar|export|email|e-?mail|whatsapp|wp|message|msg|task|tasks|calendar\s+event)\b|"
     r"\b[A-Za-z\u0900-\u097F.]+\s+ko\s+(?:whatsapp|wp|message|msg|email|mail)?\s*(?:mat|nahi)\s*(?:bhej(?:na|o)?|bata(?:na|o)?|kar(?:na|o)?)?\b|"
     r"[A-Za-z\u0900-\u097F.]+\s+को\s+(?:व्हाट्स\s*[एऐ]प|मैसेज|ईमेल)?\s*(?:मत|नहीं)\s*(?:भेज(?:ना|ो)?|बता(?:ना|ओ)?|कर(?:ना|ो|ें)?)?|"
-    r"\b(?:cancel|abort|remove|delete|hatao|hata\s+do)\s+mat\b",
+    r"\b(?:reminder|ics|export|email|e-?mail|whatsapp|wp|message|msg|task|kaam)\b[^,;.!?]{0,28}\b(?:mat|nahi)\s*(?:lagana|laga(?:o|na|dena)?|karna|kar(?:o|na|dena)?|bhejna|bhej(?:o|na)?|banana|bana(?:o|na)?|jodna)\b|"
+    r"(?:रिमाइंडर|आईसीएस|एक्सपोर्ट|ईमेल|व्हाट्स\s*[एऐ]प|मैसेज|टास्क)\s*(?:मत|नहीं)\s*(?:लगा(?:ना|ओ)?|कर(?:ना|ओ|ें)?|भेज(?:ना|ओ)?|बना(?:ना|ओ)?)?|"
+    r"\b(?:bina)\s+[^,;.!?]{1,40}?\b(?:ke|liye|kar(?:e|ke)?|lagaye)\b|"
+    r"\b(?:cancel|abort|remove|delete|hatao|hata\s+do)\s+mat(?:\s+kar(?:na|o)?)?\b",
+    re.IGNORECASE,
+)
+
+_NEGATED_CANCEL_VERB_RE = re.compile(
+    r"^\s*(?:don'?t|do\s+not|never|skip)?\s*(?:cancel|abort|discard|drop|remove|delete|hatao|hata\s+do)\b",
+    re.IGNORECASE,
+)
+_OVERRIDE_MARKER_RE = re.compile(
+    r"\b(?:actually|wait|on\s+second\s+thought|instead|balki)\b",
     re.IGNORECASE,
 )
 
 
 def _strip_negated_clauses(text: str) -> str:
     """Remove explicitly negated action clauses before positive intent/conflict detection."""
-    cleaned = _NEGATED_ACTION_CLAUSE_RE.sub(" ", text)
+    unquoted, quoted = _mask_quoted_spans(text)
+    cleaned = _NEGATED_ACTION_CLAUSE_RE.sub(" ", unquoted)
+    for idx, q in enumerate(quoted):
+        cleaned = cleaned.replace(f"__QUOTED_{idx}__", q)
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
-def _extract_negative_constraints(text: str) -> tuple[bool, bool, list[str]]:
-    """Detect explicit negative instructions like 'email mat bhejna' or 'Aman ko mat bhejna'."""
-    lower = text.lower()
+def extract_negative_constraints_detailed(text: str) -> NegativeConstraints:
+    """Detect explicit exclusions across channels, actions, and recipients (ignoring quoted payloads)."""
+    unquoted, _ = _mask_quoted_spans(text)
+    lower = unquoted.lower()
     excluded: list[str] = []
+    rec_stop = {
+        "whatsapp", "wp", "email", "mail", "message", "msg", "reminder", "reminders",
+        "sab", "koi", "kuch", "a", "an", "any", "the", "him", "her", "them",
+        "calendar", "event", "meeting", "appointment", "task", "ics", "file", "it", "this", "that",
+    }
     for pat in (
         r"\b((?:(?:dr|mr|mrs|ms)\.?\s+)?[A-Za-z]+)\s+ko\s+mat\s+bhej",
         r"\b((?:(?:dr|mr|mrs|ms)\.?\s+)?[A-Za-z]+)\s+ko\s+(?:message|whatsapp|email)\s+mat\b",
         r"\b((?:(?:dr|mr|mrs|ms)\.?\s+)?[A-Za-z]+)\s+ko\s+nahi\b",
-        r"\b(?:don'?t|do\s+not|no|never|skip)\s+(?:send(?:ing)?\s+(?:whatsapp|message|email|mail)\s+to\s+|(?:message|messag(?:e|ing)|whatsapp|email|mail|inform|tell)\s+)((?:(?:dr|mr|mrs|ms)\.?\s+)?[A-Za-z]+)\b",
+        r"\b(?:don'?t|do\s+not|no|never|skip|without)\s+(?:send(?:ing)?\s+(?:(?:a|an|the)\s+)?(?:whatsapp|wp|message|msg|email|mail)\s+to\s+|send(?:ing)?\s+|(?:message|messag(?:e|ing)|whatsapp|email|e-?mail|mail|inform|tell|ping)\s+)((?:(?:dr|mr|mrs|ms)\.?\s+)?[A-Za-z]+)(?=\s+(?:a\s+message|an?\s+email|message|email|whatsapp|msg)\b|\W|$)",
         r"((?:(?:डॉ\.?\s+)?[\u0900-\u097F]+|[A-Za-z]+))\s+को\s+(?:व्हाट्स\s*[एऐ]प|मैसेज|ईमेल)?\s*(?:मत|नहीं)\s*(?:भेज|बता|कर)",
     ):
-        for m in re.finditer(pat, lower, re.IGNORECASE):
+        for m in re.finditer(pat, unquoted, re.IGNORECASE):
             cand = m.group(1).strip()
-            if cand and cand.lower() not in {"whatsapp", "wp", "email", "mail", "message", "msg", "reminder", "sab", "koi", "kuch", "a", "the", "him", "her"}:
+            if cand and cand.lower() not in rec_stop:
                 excluded.append(cand)
 
-    # Check channel-level negative constraints ONLY if not strictly targeting a named person while another positive clause requests that channel
-    stripped_pos = _strip_negated_clauses(text)
-    neg_wa_raw = bool(
+    blocked_actions: set[str] = set()
+    for m in _NEGATED_ACTION_CLAUSE_RE.finditer(unquoted):
+        span = m.group(0)
+        span_l = span.lower()
+        # Negating cancellation ("do not cancel the appointment") must NOT block calendar_create_event
+        if _NEGATED_CANCEL_VERB_RE.search(span_l) or re.search(r"\b(?:cancel|abort|remove|delete|hatao|hata\s+do)\s+mat\b", span_l):
+            continue
+        if _REMINDER_CUES.search(span) or re.search(r"\breminders?\b|रिमाइंडर", span_l):
+            blocked_actions.add("reminder_create")
+        if _ICS_CUES.search(span) or re.search(r"\b(?:ics|icalendar|export(?:ing)?)\b|आईसीएस", span_l):
+            blocked_actions.add("calendar_export_ics")
+        if _TASK_CREATE_CUES.search(span) or re.search(r"\btasks?\b|टास्क", span_l):
+            blocked_actions.add("task_create")
+        if _WHATSAPP_CUES.search(span):
+            blocked_actions.add("whatsapp_prepare")
+        if _EMAIL_CUES.search(span) or re.search(r"\be-?mail\b|ईमेल", span_l):
+            blocked_actions.add("email_draft")
+        if _CALENDAR_CUES.search(span):
+            blocked_actions.add("calendar_create_event")
+
+    # Standalone Hindi/Hinglish channel exclusions outside clause matches
+    neg_wa_raw = ("whatsapp_prepare" in blocked_actions) or bool(
         re.search(
             r"(?:whatsapp|wp|message|msg|bata)\s+(?:mat|nahi|na|don'?t|do\s+not)\b|"
             r"\b(?:don'?t|do\s+not|no|without|mat|nahi)\s+(?:send(?:ing)?\s+)?(?:a\s+|an\s+|any\s+)?(?:whatsapp|wp|message|msg)\b|"
@@ -148,7 +227,7 @@ def _extract_negative_constraints(text: str) -> tuple[bool, bool, list[str]]:
             lower,
         )
     )
-    neg_email_raw = bool(
+    neg_email_raw = ("email_draft" in blocked_actions) or bool(
         re.search(
             r"(?:e-?mail|mail)\s+(?:mat|nahi|na|don'?t|do\s+not)\b|"
             r"\b(?:don'?t|do\s+not|no|without|mat|nahi)\s+(?:send(?:ing)?\s+)?(?:an?\s+|any\s+)?(?:e-?mail|mail)\b|"
@@ -156,28 +235,81 @@ def _extract_negative_constraints(text: str) -> tuple[bool, bool, list[str]]:
             lower,
         )
     )
+
+    stripped_pos = _NEGATED_ACTION_CLAUSE_RE.sub(" ", unquoted)
     has_other_pos_wa = bool(excluded) and bool(_WHATSAPP_CUES.search(stripped_pos))
     has_other_pos_email = bool(excluded) and bool(_EMAIL_CUES.search(stripped_pos))
     block_whatsapp = neg_wa_raw and not has_other_pos_wa
     block_email = neg_email_raw and not has_other_pos_email
-    return block_whatsapp, block_email, excluded
+    if not block_whatsapp:
+        blocked_actions.discard("whatsapp_prepare")
+    else:
+        blocked_actions.add("whatsapp_prepare")
+    if not block_email:
+        blocked_actions.discard("email_draft")
+    else:
+        blocked_actions.add("email_draft")
+
+    # Explicit override marker ("actually, do add a reminder", "instead set a reminder")
+    ovr_m = _OVERRIDE_MARKER_RE.search(unquoted)
+    if ovr_m:
+        tail = unquoted[ovr_m.end():]
+        tail_pos = _NEGATED_ACTION_CLAUSE_RE.sub(" ", tail)
+        if _REMINDER_CUES.search(tail_pos):
+            blocked_actions.discard("reminder_create")
+        if _ICS_CUES.search(tail_pos):
+            blocked_actions.discard("calendar_export_ics")
+        if _TASK_CREATE_CUES.search(tail_pos):
+            blocked_actions.discard("task_create")
+        if _CALENDAR_CUES.search(tail_pos):
+            blocked_actions.discard("calendar_create_event")
+        if _WHATSAPP_CUES.search(tail_pos):
+            blocked_actions.discard("whatsapp_prepare")
+            block_whatsapp = False
+        if _EMAIL_CUES.search(tail_pos):
+            blocked_actions.discard("email_draft")
+            block_email = False
+
+    return NegativeConstraints(
+        blocked_actions=blocked_actions,
+        excluded_recipients=list(dict.fromkeys(excluded)),
+        block_whatsapp=block_whatsapp,
+        block_email=block_email,
+    )
+
+
+def _extract_negative_constraints(text: str) -> tuple[bool, bool, list[str]]:
+    """Detect explicit negative instructions like 'email mat bhejna' or 'Aman ko mat bhejna'."""
+    nc = extract_negative_constraints_detailed(text)
+    return nc.block_whatsapp, nc.block_email, nc.excluded_recipients
 
 
 def _split_message_payload_clause(text: str) -> tuple[str, str | None]:
     """Separate a message-wrapper command clause from its reported/quoted body content.
 
     Prevents e.g. 'Aman ko WhatsApp message prepare karo ki kal 10 baje clinic jana hai'
-    from creating an unintended calendar event for the text inside the message body.
+    or 'Message Aman "do not cancel"' from triggering unintended actions/negations.
     """
+    unquoted, quoted = _mask_quoted_spans(text)
     has_explicit_multi_action = bool(
         re.search(
             r"(?:\bcalendar\s+mein\s+add|\bschedule\s+|\badd\s+.+\b(?:to\s+calendar|meeting|appointment)\b|\breminder\s+(?:laga|set)\b)",
-            text,
+            unquoted,
             re.IGNORECASE,
         )
     )
-    if not (_WHATSAPP_CUES.search(text) or _EMAIL_CUES.search(text)) or has_explicit_multi_action:
+    if not (_WHATSAPP_CUES.search(unquoted) or _EMAIL_CUES.search(unquoted)) or has_explicit_multi_action:
         return text, None
+
+    if quoted and not (_CALENDAR_CUES.search(unquoted) or _REMINDER_CUES.search(unquoted)):
+        last_q = quoted[-1]
+        header = re.sub(rf"__QUOTED_{len(quoted) - 1}__", "", unquoted)
+        for idx, q in enumerate(quoted[:-1]):
+            header = header.replace(f"__QUOTED_{idx}__", q)
+        header = re.sub(r"\s+", " ", header).strip(" :")
+        body = last_q[1:-1].strip()
+        if body:
+            return header, body
 
     m = re.search(
         r"\b(?:prepare\s+karo|bhej(?:o|na)?|send|draft|write|likho|inform|tell|bata\s+do|message)\b.{0,30}?\b(?:ki|that|saying|stating|mentioning)\b\s+(.+)$",
@@ -203,7 +335,11 @@ def _detect_conflicting_or_uncertain_intent(
     # 1. Contradictory send + suppress for the same contact/channel (strip negative span first so "Do not message Aman" does not self-conflict!)
     positive_lower = _strip_negated_clauses(text).lower()
     for ex in excluded:
-        if re.search(rf"\b(?:whatsapp|wp|message|msg|email|mail|inform|tell)\s+{re.escape(ex)}\b|\b{re.escape(ex)}\s+ko\s+(?:whatsapp|bata|bhejo|message)\b", positive_lower):
+        if re.search(
+            rf"\b(?:whatsapp|wp|message|msg|email|mail|inform|tell)\s+{re.escape(ex)}\b|\b{re.escape(ex)}\s+ko\s+(?:whatsapp|bata|bhejo|message)\b",
+            positive_lower,
+            re.IGNORECASE,
+        ):
             return (
                 {
                     "field_name": "intent_confirmation",
@@ -283,13 +419,14 @@ def _extract_recipient(
         "meeting", "task", "draft", "prepare", "write", "send", "kar", "karo", "karna",
         "bhej", "bhejo", "bhejna", "note", "new", "without", "only", "just", "regarding",
         "usko", "isko", "unko", "unhe", "sab", "koi", "him", "her", "them",
+        "uh", "uhh", "um", "umm", "er", "err", "ah", "hmm", "hmmm", "it", "this", "that", "someone", "somebody",
         "कल", "आज", "परसों", "सुबह", "शाम", "रात", "कैलेंडर", "रिमाइंडर", "ईमेल", "व्हाट्सएप", "मैसेज", "डॉक्टर", "ड्राफ्ट",
     }
 
     # Strip trailing connector words like 'at'/'for'/'about' captured next to inline email/phone
     hon_pat = (
         r"(?:^|\s)((?:dr|mr|mrs|ms|prof)\.?\s+[A-Za-z]+(?:\s+[A-Z][a-z]+)?)\s+(?:at|on|ko|to|ke\s+saath|with|without|about|regarding|for|par)\b|"
-        r"\b(?:inform|tell|message|whatsapp|email|mail|send\s+to|to)\s+((?:dr|mr|mrs|ms|prof)\.?\s+[A-Za-z]+(?:\s+[A-Z][a-z]+)?)(?=\s+(?:at|on|about|regarding|for)\b|\s|$)|"
+        r"\b(?:inform|tell|message|whatsapp|email|mail|ping|text|dm|notify|send\s+to|to)\s+((?:dr|mr|mrs|ms|prof)\.?\s+[A-Za-z]+(?:\s+[A-Z][a-z]+)?)(?=\s+(?:at|on|about|regarding|for)\b|\s|$)|"
         r"((?:डॉ\.?\s+)[\u0900-\u097F]+(?:\s+[\u0900-\u097F]+)?)\s+(?:को|से)"
     )
     hon_m = re.search(hon_pat, pos_text, re.IGNORECASE)
@@ -309,9 +446,9 @@ def _extract_recipient(
         if cand.lower() not in stop_words and cand.lower() not in excluded_l:
             return cand
 
-    # Check English patterns: "to <Name>", "inform <Name>", "tell <Name>", "message <Name>"
+    # Check English patterns: "to <Name>", "inform <Name>", "tell <Name>", "message <Name>", "ping <Name>"
     for pat in (
-        r"\b(?:inform|tell|message|whatsapp|email|mail)\s+(?:my\s+(?:son|daughter|wife|husband|brother|sister|friend)\s+)?([A-Za-z][A-Za-z]+(?:\s+[A-Z][a-z]+)?)\b",
+        r"\b(?:inform|tell|message|whatsapp|email|mail|ping|text|dm|notify)\s+(?:my\s+(?:son|daughter|wife|husband|brother|sister|friend)\s+)?([A-Za-z][A-Za-z]+(?:\s+[A-Z][a-z]+)?)\b",
         r"\bto\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b",
     ):
         m = re.search(pat, pos_text)
@@ -344,6 +481,11 @@ def _extract_recipient(
                 rec = act_info.get("recipient")
                 if rec and str(rec).lower() not in excluded_l:
                     return str(rec)
+            src_tr = str(active_plan_summary.get("source_transcript") or "")
+            if src_tr:
+                src_rec = _extract_recipient(src_tr, known_contacts, excluded, None)
+                if src_rec and src_rec.lower() not in excluded_l:
+                    return src_rec
 
     # Relationship fallback ("mere bete", "my son")
     rel_m = re.search(r"\b(son|daughter|beta|bete|wife|husband|doctor)\b", pos_lower)
@@ -362,32 +504,86 @@ def _extract_inline_email(text: str) -> str | None:
     return m.group(1).lower() if m else None
 
 
-def _extract_event_title(text: str) -> str:
+def _extract_duration_minutes(text: str) -> int:
+    """Extract explicit calendar event duration in minutes (ignoring 'before/pehle' reminder offsets)."""
     lower = text.lower()
-    if "doctor" in lower or "डॉक्टर" in text:
+    m_range = re.search(
+        r"\bfrom\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm))\s+to\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm))\b",
+        lower,
+    )
+    if m_range:
+        h1, min1, _m1, a1, _i1, _e1 = _resolve_time_internal(m_range.group(1))
+        h2, min2, _m2, a2, _i2, _e2 = _resolve_time_internal(m_range.group(2))
+        if h1 is not None and h2 is not None and not a1 and not a2:
+            diff = (h2 * 60 + (min2 or 0)) - (h1 * 60 + (min1 or 0))
+            if 5 <= diff <= 1440:
+                return diff
+
+    if re.search(r"\b(?:block|for)\s+(?:half\s+an?\s+hour|30\s*(?:min|mins|minute|minutes))\b(?!\s*(?:before|prior|pehle|pahle))", lower):
+        return 30
+    m_dur = re.search(
+        r"\b(?:block|for)\s+(\d{1,3})\s*(min|mins|minute|minutes|hour|hours|hr|hrs)\b(?!\s*(?:before|prior|pehle|pahle))",
+        lower,
+    )
+    if m_dur:
+        val = int(m_dur.group(1))
+        unit = m_dur.group(2)
+        mins = val * 60 if unit.startswith(("h")) else val
+        if 5 <= mins <= 1440:
+            return mins
+    return 60
+
+
+def _extract_multi_calendar_titles(text: str) -> list[str] | None:
+    """Detect explicit multi-meeting requests such as 'two overlapping meetings ...: X and Y'."""
+    m = re.search(
+        r"\b(?:two|2)\s+(?:overlapping\s+)?(?:meetings|events|appointments|calls|sessions)\b[^:]{0,60}:\s*(.+)$",
+        text,
+        re.IGNORECASE,
+    )
+    if not m:
+        return None
+    tail = _strip_negated_clauses(m.group(1)).strip(" .")
+    parts = [p.strip(" ,.") for p in re.split(r"\s+(?:and|&|aur)\s+|,\s*", tail, flags=re.IGNORECASE) if p.strip(" ,.")]
+    if len(parts) >= 2:
+        return [p[:80].title() for p in parts[:4]]
+    return None
+
+
+def _extract_event_title(text: str) -> str:
+    pos_text = _strip_negated_clauses(text)
+    lower = pos_text.lower()
+    if "doctor" in lower or "डॉक्टर" in pos_text:
         return "Doctor Appointment"
     if "dentist" in lower:
         return "Dentist Appointment"
-    if "meeting" in lower or "मीटिंग" in text:
-        m = re.search(r"\bmeeting\s+(?:with\s+)?([A-Za-z0-9\s]{2,40})", text, re.IGNORECASE)
+    if "meeting" in lower or "मीटिंग" in pos_text:
+        m = re.search(r"\bmeeting\s+(?:with\s+)?([A-Za-z0-9\s]{2,40})", pos_text, re.IGNORECASE)
         if m:
             snippet = m.group(1).split(",")[0].strip()
             return f"Meeting ({snippet[:40]})"
         return "Meeting"
-    if "appointment" in lower or "अपॉइंटमेंट" in text:
+    if "appointment" in lower or "अपॉइंटमेंट" in pos_text:
         return "Appointment"
 
-    # Strip scheduling boilerplate and .ics export tail to extract a clean short title
+    # Strip secondary messaging/ics clauses and 'for the <title>' patterns
+    primary = re.split(r",|\balso\b", pos_text, maxsplit=1, flags=re.IGNORECASE)[0]
+    for_m = re.search(r"\bfor\s+(?:the\s+|a\s+|an\s+)?([A-Za-z0-9][A-Za-z0-9\s-]{2,60})$", primary.strip(" ."), re.IGNORECASE)
+    if for_m:
+        cand = for_m.group(1).strip(" .,-")
+        if len(cand) >= 3:
+            return cand[:80].title()
+
     title_source = re.sub(
         r"\b(?:and|aur)?\s*(?:export|generate|download|create)\s+(?:an?\s+)?\.?ics(?:\s+file)?\b",
         " ",
-        text,
+        primary,
         flags=re.IGNORECASE,
     )
     cleaned = re.sub(
-        r"\b(kal|aaj|parso|today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
-        r"subah|shaam|raat|morning|evening|afternoon|at|on|in|mein|baje|add|karo|karna|kar\s+do|kar\s+dena|"
-        r"schedule|calendar|event|please)\b",
+        r"\b(kal|aaj|parso|today|tomorrow|next|this|coming|monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
+        r"subah|shaam|raat|morning|evening|afternoon|at|on|in|to|my|for|the|a|an|mein|baje|"
+        r"add|block|kindly|do|needful|and|half|hour|schedule|calendar|event|please|karo|karna|kar\s+do|kar\s+dena)\b",
         " ",
         title_source,
         flags=re.IGNORECASE,
@@ -403,7 +599,7 @@ def _extract_task_title(text: str) -> str:
     """Extract clean human-readable task title stripping command wrappers."""
     cleaned = _strip_negated_clauses(text)
     cleaned = re.sub(
-        r"\b(?:please|add\s+(?:a\s+)?(?:new\s+)?to-?do|add\s+(?:a\s+)?(?:new\s+)?task(?:\s+to)?|"
+        r"\b(?:please|isme|iske\s+liye|bhi|also|add\s+(?:a\s+)?(?:new\s+)?to-?do|add\s+(?:a\s+)?(?:new\s+)?task(?:\s+to)?|"
         r"create\s+(?:a\s+)?(?:new\s+)?task(?:\s+to)?|to-?do(?:\s+list)?\s*(?:mein\s+)?add\s*(?:karo|kar\s+do)?|"
         r"(?:ek\s+)?task\s+(?:bana\s*(?:do|dena)?|likh\s*(?:do|dena)?|add\s*(?:karo|kar\s+do)?)|"
         r"kaam\s+(?:add|bana\s*(?:do|dena)?))\b|"
@@ -412,7 +608,7 @@ def _extract_task_title(text: str) -> str:
         cleaned,
         flags=re.IGNORECASE,
     )
-    cleaned = re.sub(r"\b(?:karo|kar\s+do|kar\s+dena|ka|ki|ke\s+liye|please)\b", " ", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\b(?:ek|a|an|karo|kar\s+do|kar\s+dena|add|task|ka|ki|ke\s+liye|please)\b", " ", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,.-:;")
     if len(cleaned) >= 2:
         return cleaned[:120].title()
@@ -423,16 +619,69 @@ def _try_parse_correction(
     text: str,
     active_plan_summary: dict | None,
     known_contacts: list[str],
+    tz_name: str = "Asia/Kolkata",
 ) -> IntelligenceOutput | None:
     """Parse follow-up corrections when there is an active pending plan."""
     if not active_plan_summary or not active_plan_summary.get("has_editable_actions"):
         return None
 
-    pos_text = _strip_negated_clauses(text)
-    lower = text.lower()
+    unquoted, _ = _mask_quoted_spans(text)
+    pos_text = _strip_negated_clauses(unquoted)
+    lower = unquoted.lower()
     pos_lower = pos_text.lower()
     lang = _detect_language(text)
     corrections: list[ProposedCorrection] = []
+    active_actions = active_plan_summary.get("actions") or []
+    editable_types = {
+        str(a.get("action_type"))
+        for a in active_actions
+        if a.get("status") not in {"completed", "awaiting_user_action", "cancelled", "executing", "unknown_outcome"}
+    }
+
+    # Keep-only correction ("Bas calendar event rehne do", "Sirf reminder rakho")
+    keep_only_m = re.search(
+        r"^(?:bas|sirf|only|just(?:\s+keep)?|keep\s+only)\s+(.+?)\s*(?:rehne\s+do|rakho|rakhna|keep|hi\s+rakho|रखो|रहने\s+दो)\b",
+        pos_lower,
+    )
+    if keep_only_m:
+        kept_phrase = keep_only_m.group(1)
+        kept_types: set[str] = set()
+        if any(w in kept_phrase for w in ("calendar", "event", "meeting", "appointment", "कैलेंडर", "मीटिंग", "अपॉइंटमेंट")):
+            kept_types.add("calendar_create_event")
+        if "reminder" in kept_phrase or "रिमाइंडर" in kept_phrase:
+            kept_types.add("reminder_create")
+        if any(w in kept_phrase for w in ("whatsapp", "message", "msg")):
+            kept_types.add("whatsapp_prepare")
+        if "email" in kept_phrase or "mail" in kept_phrase:
+            kept_types.add("email_draft")
+        if "task" in kept_phrase:
+            kept_types.update({"task_create", "task_complete"})
+        if "ics" in kept_phrase or "export" in kept_phrase:
+            kept_types.add("calendar_export_ics")
+        hint_map = {
+            "calendar_create_event": "calendar",
+            "calendar_export_ics": "ics",
+            "reminder_create": "reminder",
+            "whatsapp_prepare": "whatsapp",
+            "email_draft": "email",
+            "task_create": "task",
+            "task_complete": "task",
+        }
+        if kept_types:
+            seen_hints: set[str] = set()
+            for atype in sorted(editable_types - kept_types):
+                h = hint_map.get(atype)
+                if h and h not in seen_hints:
+                    seen_hints.add(h)
+                    corrections.append(ProposedCorrection(operation="remove_action", target_hint=h))
+            if corrections:
+                return IntelligenceOutput(
+                    kind="correction",
+                    interpretation_mode="deterministic_fallback",
+                    language_detected=lang,  # type: ignore[arg-type]
+                    summary="Keep only requested action(s) and remove others.",
+                    corrections=corrections,
+                )
 
     if _CANCEL_PLAN_RE.search(pos_lower):
         return IntelligenceOutput(
@@ -443,18 +692,171 @@ def _try_parse_correction(
             corrections=[ProposedCorrection(operation="cancel_plan", target_hint="all")],
         )
 
+    # Revert / undo last time change ("Pehle wala time wapas kar do", "Undo last time change")
+    if re.search(
+        r"\b(?:pehle\s+wala|purana|previous|prior|original|last)\s+(?:time|samay|waqt|date|schedule|version)\s+"
+        r"(?:wapas|vaapas|restore|revert|kar\s+do|laa\s+do)\b|"
+        r"\b(?:undo|revert)\s+(?:the\s+)?(?:last\s+)?(?:time|date|change|correction|edit)\b|"
+        r"पहले\s+वाला\s+(?:टाइम|समय)\s+वापस|पुराना\s+(?:टाइम|समय)\s+वापस",
+        pos_lower,
+    ):
+        return IntelligenceOutput(
+            kind="correction",
+            interpretation_mode="deterministic_fallback",
+            language_detected=lang,  # type: ignore[arg-type]
+            summary="Revert the plan back to its previous scheduled time.",
+            corrections=[ProposedCorrection(operation="revert_last", target_hint="calendar")],
+        )
+
+    # Channel change ("Send it by email instead of WhatsApp", "WhatsApp ki jagah email kar do")
+    chan_swap_m = re.search(
+        r"\b(email|e-?mail|whatsapp|wp)\b.{0,24}\b(?:instead\s+of|rather\s+than)\s+(email|e-?mail|whatsapp|wp)\b|"
+        r"\b(email|e-?mail|whatsapp|wp)\s+(?:ki\s+jagah|ke\s+bajay)\s+(email|e-?mail|whatsapp|wp)\b",
+        pos_lower,
+    )
+    if chan_swap_m:
+        if chan_swap_m.group(1) and chan_swap_m.group(2):
+            new_ch_raw, old_ch_raw = chan_swap_m.group(1), chan_swap_m.group(2)
+        else:
+            old_ch_raw, new_ch_raw = chan_swap_m.group(3), chan_swap_m.group(4)
+        old_ch = "email" if "mail" in old_ch_raw else "whatsapp"
+        new_ch = "email" if "mail" in new_ch_raw else "whatsapp"
+        if old_ch != new_ch:
+            existing_rec = next(
+                (
+                    str(a.get("recipient"))
+                    for a in active_actions
+                    if a.get("action_type") in {"whatsapp_prepare", "email_draft"} and a.get("recipient")
+                ),
+                "unknown",
+            )
+            cal_act_info = next((a for a in active_actions if a.get("action_type") == "calendar_create_event"), None)
+            src_id = cal_act_info["id"] if cal_act_info else None
+            ev_t = cal_act_info.get("title", "Scheduled Event") if cal_act_info else "Scheduled Event"
+            new_atype = "email_draft" if new_ch == "email" else "whatsapp_prepare"
+            new_params: dict = (
+                {
+                    "recipient_query": existing_rec,
+                    "subject": f"Update: {ev_t}",
+                    "body": f"Hello {existing_rec},\n\nThis is a note regarding {ev_t} scheduled for {{datetime}}.\n\nRegards",
+                    "source_action_ref": src_id,
+                    "body_template": f"Hello {existing_rec},\n\nThis is a note regarding {ev_t} scheduled for {{datetime}}.\n\nRegards" if src_id else None,
+                }
+                if new_atype == "email_draft"
+                else {
+                    "recipient_query": existing_rec,
+                    "message": f"Hi {existing_rec}, quick update: {ev_t} is scheduled for {{datetime}}.",
+                    "source_action_ref": src_id,
+                    "message_template": f"Hi {existing_rec}, quick update: {ev_t} is scheduled for {{datetime}}." if src_id else None,
+                }
+            )
+            return IntelligenceOutput(
+                kind="correction",
+                interpretation_mode="deterministic_fallback",
+                language_detected=lang,  # type: ignore[arg-type]
+                summary=f"Switch communication channel from {old_ch} to {new_ch}.",
+                corrections=[
+                    ProposedCorrection(operation="remove_action", target_hint=old_ch),
+                    ProposedCorrection(
+                        operation="add_action",
+                        target_hint=new_ch,
+                        new_action=ProposedActionSpec(
+                            ref_id=f"add_{new_ch}",
+                            action_type=new_atype,  # type: ignore[arg-type]
+                            params=new_params,
+                            data_dependency_refs=[src_id] if src_id else [],
+                            human_title=f"Prepare {new_ch} for {existing_rec}",
+                            human_description=f"Switch draft to {new_ch} for {existing_rec}.",
+                        ),
+                    ),
+                ],
+            )
+
+    has_active_comm = bool(editable_types & {"whatsapp_prepare", "email_draft"})
+    is_msg_content_edit = bool(
+        re.search(
+            r"\b(?:change|update|edit|replace)\s+(?:the\s+)?(?:whatsapp\s+|email\s+)?(?:message|text|body|subject|content)\s+to\b",
+            pos_lower,
+        )
+    )
+    has_also_add = bool(re.search(r"\b(?:also|too|as\s+well|additionally|bhi)\b|भी", pos_lower)) and not bool(
+        re.search(r"\b(?:instead\s+of|rather\s+than|ki\s+jagah|ke\s+bajay|replace)\b|की\s+जगह", pos_lower)
+    )
+
+    rec_stop_words = {
+        "whatsapp", "wp", "email", "mail", "message", "msg", "draft", "calendar",
+        "reminder", "task", "ics", "it", "this", "that", "time", "date", "tomorrow",
+        "today", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+        "usko", "isko", "unko", "unhe", "him", "her", "them",
+    }
+
+    old_rec_hint: str | None = None
+    new_rec_cand: str | None = None
+    if has_active_comm and not is_msg_content_edit and not has_also_add:
+        # 1. "<old> ki jagah <new> [ko bhej do]" / "<old> की जगह <new>"
+        m_jagah = re.search(
+            r"\b([A-Za-z\u0900-\u097F.]+)\s+(?:ki\s+jagah|ke\s+bajay)\s+([A-Za-z\u0900-\u097F]+(?:\s+[A-Za-z\u0900-\u097F]+)?)(?=\s+(?:ko|par|pe|bhej|send|message|whatsapp|email|kar)\b|[,.!?]|$)|"
+            r"([A-Za-z\u0900-\u097F.]+)\s+(?:की\s+जगह|के\s+बजाय)\s+([A-Za-z\u0900-\u097F]+(?:\s+[A-Za-z\u0900-\u097F]+)?)(?=\s+(?:को|पर|भेज|मैसेज|ईमेल|कर)|[,.!?]|$)",
+            unquoted,
+            re.IGNORECASE,
+        )
+        if m_jagah:
+            old_rec_hint = (m_jagah.group(1) or m_jagah.group(3) or "").strip()
+            new_rec_cand = (m_jagah.group(2) or m_jagah.group(4) or "").strip()
+
+        # 2. "Send [the WhatsApp/email message] to <new> instead of <old>" / "Prepare it for <new> instead of <old>"
+        if not new_rec_cand:
+            m_instead_after = re.search(
+                r"\b(?:send|prepare|draft|message|whatsapp|email|mail|forward|make)\s+"
+                r"(?:(?:the|an?|this|that|it)\s+)?(?:(?:whatsapp|wp|email|mail)\s+)?(?:(?:message|msg|draft|note)\s+)?"
+                r"(?:to|for)\s+([A-Za-z][A-Za-z. ]{1,40}?)\s+(?:instead\s+of|rather\s+than)\s+([A-Za-z][A-Za-z. ]{1,40}?)(?=\s*[,.!?]|$)",
+                unquoted,
+                re.IGNORECASE,
+            )
+            if m_instead_after:
+                new_rec_cand = m_instead_after.group(1).strip()
+                old_rec_hint = m_instead_after.group(2).strip()
+
+        # 3. "Instead of <old>, send [it] to <new>" / "Replace <old> with <new>" / "Change recipient to <new>"
+        if not new_rec_cand:
+            m_instead_before = re.search(
+                r"\binstead\s+of\s+([A-Za-z][A-Za-z. ]{1,40}?)\s*,?\s*(?:send|prepare|message|whatsapp|email|mail|make|for|to)\s+"
+                r"(?:(?:it|the\s+message|whatsapp|email)\s+)?(?:to|for)?\s*([A-Za-z][A-Za-z. ]{1,40}?)(?=\s*[,.!?]|$)|"
+                r"\breplace\s+([A-Za-z][A-Za-z. ]{1,40}?)\s+with\s+([A-Za-z][A-Za-z. ]{1,40}?)(?=\s*[,.!?]|$)|"
+                r"\b(?:change|update|switch)\s+(?:the\s+)?recipient\s+to\s+([A-Za-z][A-Za-z. ]{1,40}?)(?=\s*[,.!?]|$)",
+                unquoted,
+                re.IGNORECASE,
+            )
+            if m_instead_before:
+                if m_instead_before.group(2):
+                    old_rec_hint, new_rec_cand = m_instead_before.group(1).strip(), m_instead_before.group(2).strip()
+                elif m_instead_before.group(4):
+                    old_rec_hint, new_rec_cand = m_instead_before.group(3).strip(), m_instead_before.group(4).strip()
+                elif m_instead_before.group(5):
+                    new_rec_cand = m_instead_before.group(5).strip()
+
+        # 4. Existing "<old> ko mat bhejna, <new> ko bhejna" / "send to <new>"
+        if not new_rec_cand:
+            m_ko = re.search(
+                r"\b([A-Za-z]+)\s+ko\s+bhej(?:na|o)?\b|"
+                r"\b(?:send\s+to|(?:prepare|send|make)\s+(?:it\s+)?(?:for|to))\s+([A-Za-z][A-Za-z. ]{1,40}?)(?=\s*\(|\s+(?:instead|not|mat)\b|[,.!?]|\s|$)",
+                pos_lower,
+                re.IGNORECASE,
+            )
+            if m_ko:
+                new_rec_cand = (m_ko.group(1) or m_ko.group(2) or "").strip()
+
+    if new_rec_cand and new_rec_cand.lower() in rec_stop_words:
+        new_rec_cand = None
+    if old_rec_hint and old_rec_hint.lower() in rec_stop_words:
+        old_rec_hint = None
+
     # Remove specific action ONLY from non-negated text ("email wala action hata do", "remove reminder")
     remove_m = re.search(
         r"\b(remove|delete|hata\s+do|hatao|cancel|drop|mat\s+bhejna|mat\s+laga)\b",
         pos_lower,
     )
-    replace_rec_m = re.search(
-        r"\b([A-Za-z]+)\s+ko\s+bhej(?:na|o)?\b|"
-        r"\b(?:instead\s+of\s+[A-Za-z]+.*?(?:to|message|email|whatsapp|for)\s+|replace\s+[A-Za-z]+\s+with\s+|send\s+to\s+|"
-        r"(?:prepare|send|make)\s+(?:it\s+)?(?:for|to)\s+)([A-Za-z][A-Za-z. ]{1,40}?)(?=\s*\(|\s+(?:instead|not|mat)\b|\s|$)",
-        lower,
-    )
-    if remove_m and not replace_rec_m:
+    if remove_m and not new_rec_cand:
         target = "auto"
         if "email" in pos_lower or "mail" in pos_lower:
             target = "email"
@@ -462,6 +864,8 @@ def _try_parse_correction(
             target = "whatsapp"
         elif "reminder" in pos_lower:
             target = "reminder"
+        elif "ics" in pos_lower or "export" in pos_lower:
+            target = "ics"
         elif "calendar" in pos_lower or "appointment" in pos_lower or "meeting" in pos_lower or "event" in pos_lower:
             target = "calendar"
         elif "task" in pos_lower:
@@ -469,24 +873,27 @@ def _try_parse_correction(
         if target != "auto":
             corrections.append(ProposedCorrection(operation="remove_action", target_hint=target))
 
-    # Recipient replacement ("Aman ko mat bhejna, Rahul ko bhejna", "prepare it for Sunita Auntie instead of Vikram")
-    _, _, excluded = _extract_negative_constraints(text)
-    if replace_rec_m:
-        raw_repl = next((g for g in replace_rec_m.groups() if g), "") or ""
-        new_rec = raw_repl.strip() or _extract_recipient(text, known_contacts, excluded, active_plan_summary)
-        if new_rec:
-            target = (
-                "email"
-                if ("email" in lower or "mail" in lower)
-                else ("whatsapp" if ("whatsapp" in lower or "wp" in lower) else "auto")
+    # Recipient replacement
+    neg_c = extract_negative_constraints_detailed(text)
+    excluded = neg_c.excluded_recipients
+    if new_rec_cand:
+        if not old_rec_hint and excluded:
+            old_rec_hint = excluded[0]
+        target = (
+            "email"
+            if ("email" in lower or "mail" in lower)
+            else ("whatsapp" if ("whatsapp" in lower or "wp" in lower) else "auto")
+        )
+        new_rec_norm = new_rec_cand.title() if new_rec_cand.islower() else new_rec_cand
+        old_rec_norm = (old_rec_hint.title() if old_rec_hint.islower() else old_rec_hint) if old_rec_hint else None
+        corrections.append(
+            ProposedCorrection(
+                operation="replace_recipient",
+                target_hint=target,
+                new_recipient_query=new_rec_norm,
+                exclude_recipient_query=old_rec_norm,
             )
-            corrections.append(
-                ProposedCorrection(
-                    operation="replace_recipient",
-                    target_hint=target,
-                    new_recipient_query=new_rec.title() if new_rec.islower() else new_rec,
-                )
-            )
+        )
     elif excluded and not corrections:
         corrections.append(
             ProposedCorrection(
@@ -501,18 +908,44 @@ def _try_parse_correction(
     if offset is not None and (
         "reminder" in pos_lower or "pehle" in pos_lower or "before" in pos_lower or "aadha" in pos_lower or "half" in pos_lower
     ):
-        corrections.append(
-            ProposedCorrection(
-                operation="update_offset",
-                target_hint="reminder",
-                new_offset_minutes=offset,
+        if "reminder_create" in editable_types:
+            corrections.append(
+                ProposedCorrection(
+                    operation="update_offset",
+                    target_hint="reminder",
+                    new_offset_minutes=offset,
+                )
             )
-        )
+        elif "calendar_create_event" in editable_types:
+            cal_act_info = next((a for a in active_actions if a.get("action_type") == "calendar_create_event"), None)
+            src_id = cal_act_info["id"] if cal_act_info else None
+            ev_t = cal_act_info.get("title", "Event") if cal_act_info else "Event"
+            corrections.append(
+                ProposedCorrection(
+                    operation="add_action",
+                    target_hint="calendar",
+                    new_action=ProposedActionSpec(
+                        ref_id="add_rem",
+                        action_type="reminder_create",
+                        params={
+                            "title": f"Reminder: {ev_t}",
+                            "offset_minutes": offset,
+                            "source_action_ref": src_id,
+                            "timezone": tz_name,
+                        },
+                        depends_on_refs=[src_id] if src_id else [],
+                        data_dependency_refs=[src_id] if src_id else [],
+                        human_title=f"Set reminder: {ev_t}",
+                        human_description=f"Set reminder {offset} min before '{ev_t}'.",
+                    ),
+                )
+            )
 
-    # Date update ("actually kal nahi, parso", "Kal nahi, agle Somwar ko shift kar do", "move it to Friday")
+    # Date update ("actually kal nahi, parso", "Shift it to day after tomorrow", "Same time tomorrow")
     wd_tok = (
-        r"(?:today|tomorrow|aaj|kal|parso|parson|"
-        r"(?:(?:this|next|coming|agle|agla|is|अगले|अगला)\s+)?(?:"
+        r"(?:day[\s_-]+after[\s_-]+tomorrow|day[\s_-]+before[\s_-]+yesterday|"
+        r"today|tomorrow|aaj|kal|parso|parson|"
+        r"(?:(?:this|next|coming|agle|agla|is|अगले|अगला)[\s_-]+)?(?:"
         r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
         r"somwar|somvar|mangalwar|mangalvar|budhwar|budhvar|guruwar|guruvar|veerwar|"
         r"shukrawar|shukravar|shaniwar|shanivar|ravivar|raviwar|"
@@ -521,26 +954,33 @@ def _try_parse_correction(
     date_corr_m = re.search(
         rf"(?:nahi|not|नहीं)\s*,?\s*({wd_tok})(?=\W|$)|"
         rf"(?:move|shift|change\s+(?:the\s+)?date|reschedule)\s+(?:(?:it|the\s+(?:event|meeting|appointment))\s+)?to\s+({wd_tok})(?=\W|$)|"
-        rf"({wd_tok})\s+(?:ko|को)\s+(?:shift|move|badal|kar\s+do|कर|शिफ्ट)",
+        rf"({wd_tok})\s+(?:ko|को)\s+(?:shift|move|badal|kar\s+do|कर|शिफ्ट)|"
+        rf"\bsame\s+time\s+(?:on\s+)?({wd_tok})(?=\W|$)|"
+        rf"({wd_tok})\s+same\s+time\b|"
+        rf"\bwahi\s+.{{2,40}}?\b({wd_tok})(?=\W|$)",
         pos_lower,
     )
     if date_corr_m:
-        expr = date_corr_m.group(1) or date_corr_m.group(2) or date_corr_m.group(3)
-        corrections.append(
-            ProposedCorrection(
-                operation="update_date",
-                target_hint="calendar",
-                new_date_expr=expr,
+        expr = next((g for g in date_corr_m.groups() if g), None)
+        if expr:
+            corrections.append(
+                ProposedCorrection(
+                    operation="update_date",
+                    target_hint="calendar",
+                    new_date_expr=normalize_relative_date_expr(expr),
+                )
             )
-        )
 
-    # Time update ("10 nahi, 11 baje", "actually 9 nahi 10 baje", "just change the time to 6 PM")
-    cleaned_for_time = re.sub(r"\b\d{1,2}(?::\d{2})?\s*(?:am|pm|baje)?\s*(?:nahi|not)\b", " ", pos_lower)
+    # Time update ("10 nahi, 11 baje", "सुबह 9 बजे की जगह दोपहर 1 बजे कर दो।", "just change the time to 6 PM")
+    cleaned_for_time = re.sub(r"\b\d{1,2}(?::\d{2})?\s*(?:am|pm|baje)?\s*(?:nahi|not)\b", " ", pos_text, flags=re.IGNORECASE)
+    cleaned_for_time = re.sub(r"^.*?(?:की\s+जगह|ki\s+jagah|ke\s+bajay)\s+", " ", cleaned_for_time, flags=re.IGNORECASE)
+    cleaned_for_time = re.sub(r"\b(?:instead\s+of|rather\s+than)\b.*$", " ", cleaned_for_time, flags=re.IGNORECASE)
     has_correction_cue = bool(
         re.search(
             r"\b(nahi|instead|actually|make\s+it|change\s+(?:the\s+|its\s+)?(?:time\s+)?to|"
             r"update\s+(?:the\s+|its\s+)?(?:time\s+)?to|shift\s+(?:the\s+)?(?:time\s+)?to|"
-            r"reschedule\s+(?:to|for)|kar\s+do|कर\s+दो)\b",
+            r"reschedule\s+(?:to|for)|kar\s+do|कर\s+दो)\b|"
+            r"(?:कर\s+दो|कर\s+देना|की\s+जगह|बदलो|नहीं)",
             pos_lower,
         )
     )
@@ -551,7 +991,6 @@ def _try_parse_correction(
             raise ValidationDomainError(t_err or "Invalid time in correction.")
         if h is not None:
             new_mer = mer if mer in {"am", "pm"} else None
-            hour_12_or_24 = h
             time_target = (
                 "reminder"
                 if ("reminder" in lower and not any(w in lower for w in ("calendar", "appointment", "meeting", "event")))
@@ -561,19 +1000,137 @@ def _try_parse_correction(
                 ProposedCorrection(
                     operation="update_time",
                     target_hint=time_target,
-                    new_hour=hour_12_or_24,
+                    new_hour=h,
                     new_minute=m or 0,
                     new_meridiem=new_mer,  # type: ignore[arg-type]
                 )
             )
 
+    # Add action to active unexecuted plan ("Also export an ICS file for it.", "Isme ek preparation task bhi add kar do.", "Usko bhi bata dena")
+    if not corrections:
+        has_additive_cue = bool(
+            re.search(
+                r"\b(also|too|as\s+well|additionally|plus|bhi|ek\s+aur|isme|iske\s+liye|iske\s+saath|for\s+(?:it|this|that))\b|"
+                r"भी|इसमें|इसके\s+लिए|इसके\s+साथ|जोड़|"
+                r"\b(?:add|include|attach|export)\s+(?:an?\s+)?(?:reminder|task|\.ics|ics|whatsapp|email)\b",
+                pos_lower,
+            )
+        )
+        if has_additive_cue:
+            cal_act_info = next((a for a in active_actions if a.get("action_type") == "calendar_create_event"), None)
+            src_id = cal_act_info["id"] if cal_act_info else None
+            ev_t = cal_act_info.get("title", "Scheduled Event") if cal_act_info else "Scheduled Event"
+
+            if _ICS_CUES.search(pos_text) and "calendar_export_ics" not in neg_c.blocked_actions:
+                corrections.append(
+                    ProposedCorrection(
+                        operation="add_action",
+                        target_hint="calendar",
+                        new_action=ProposedActionSpec(
+                            ref_id="add_ics",
+                            action_type="calendar_export_ics",
+                            params={"source_action_ref": src_id, "title": ev_t},
+                            depends_on_refs=[src_id] if src_id else [],
+                            data_dependency_refs=[src_id] if src_id else [],
+                            human_title="Prepare .ics calendar export",
+                            human_description=f"Generate .ics file for '{ev_t}'.",
+                        ),
+                    )
+                )
+            if (_TASK_CREATE_CUES.search(pos_text) or re.search(r"\btask\b|टास्क", pos_lower)) and "task_create" not in neg_c.blocked_actions:
+                t_title = _extract_task_title(pos_text)
+                corrections.append(
+                    ProposedCorrection(
+                        operation="add_action",
+                        target_hint="plan",
+                        new_action=ProposedActionSpec(
+                            ref_id="add_task",
+                            action_type="task_create",
+                            params={"title": t_title, "timezone": tz_name},
+                            human_title=f"Create task: {t_title}",
+                            human_description=f"Add local task '{t_title}'.",
+                        ),
+                    )
+                )
+            if _REMINDER_CUES.search(pos_text) and "reminder_create" not in neg_c.blocked_actions:
+                rem_title = f"Reminder: {ev_t}" if src_id else _extract_event_title(pos_text)
+                corrections.append(
+                    ProposedCorrection(
+                        operation="add_action",
+                        target_hint="calendar" if src_id else "plan",
+                        new_action=ProposedActionSpec(
+                            ref_id="add_rem",
+                            action_type="reminder_create",
+                            params={
+                                "title": rem_title,
+                                "offset_minutes": offset,
+                                "source_action_ref": src_id,
+                                "timezone": tz_name,
+                            },
+                            depends_on_refs=[src_id] if src_id else [],
+                            data_dependency_refs=[src_id] if src_id else [],
+                            human_title=f"Set reminder: {rem_title}",
+                            human_description="Configure local reminder.",
+                        ),
+                    )
+                )
+            if (_WHATSAPP_CUES.search(pos_text) or re.search(r"\b(?:ping|bata\s+dena|bata\s+do)\b", pos_lower)) and not neg_c.block_whatsapp:
+                rec = _extract_recipient(text, known_contacts, excluded, active_plan_summary) or "unknown"
+                tmpl = f"Hi {rec}, quick update: {ev_t} is scheduled for {{datetime}}."
+                wa_p: dict = {
+                    "recipient_query": rec,
+                    "message": tmpl if src_id else f"Hi {rec}, {text}",
+                    "source_action_ref": src_id,
+                    "message_template": tmpl if src_id else None,
+                }
+                corrections.append(
+                    ProposedCorrection(
+                        operation="add_action",
+                        target_hint="whatsapp",
+                        new_action=ProposedActionSpec(
+                            ref_id="add_wa",
+                            action_type="whatsapp_prepare",
+                            params=wa_p,
+                            data_dependency_refs=[src_id] if src_id else [],
+                            human_title=f"Prepare WhatsApp message for {rec}",
+                            human_description=f"Prepare WhatsApp draft for {rec} (requires your Send tap).",
+                        ),
+                    )
+                )
+            if _EMAIL_CUES.search(pos_text) and not neg_c.block_email:
+                rec = _extract_recipient(text, known_contacts, excluded, active_plan_summary) or "unknown"
+                tmpl = f"Hello {rec},\n\nThis is a note regarding {ev_t} scheduled for {{datetime}}.\n\nRegards"
+                em_p: dict = {
+                    "recipient_query": rec,
+                    "subject": f"Update: {ev_t}",
+                    "body": tmpl if src_id else f"Hello {rec},\n\n{text}\n",
+                    "source_action_ref": src_id,
+                    "body_template": tmpl if src_id else None,
+                }
+                corrections.append(
+                    ProposedCorrection(
+                        operation="add_action",
+                        target_hint="email",
+                        new_action=ProposedActionSpec(
+                            ref_id="add_email",
+                            action_type="email_draft",
+                            params=em_p,
+                            data_dependency_refs=[src_id] if src_id else [],
+                            human_title=f"Prepare email draft for {rec}",
+                            human_description="Prepare local email draft.",
+                        ),
+                    )
+                )
+
     if corrections:
+        out_excluded = list(dict.fromkeys([*excluded, *( [old_rec_hint] if (old_rec_hint and new_rec_cand) else [] )]))
         return IntelligenceOutput(
             kind="correction",
             interpretation_mode="deterministic_fallback",
             language_detected=lang,  # type: ignore[arg-type]
             summary="Update pending plan based on user's correction.",
             corrections=corrections,
+            excluded_recipients=out_excluded[:10],
         )
     return None
 
@@ -602,55 +1159,56 @@ def parse_command_deterministic(
         )
 
     # Check contextual corrections against an existing pending plan first
-    correction_result = _try_parse_correction(text, active_plan_summary, known)
+    correction_result = _try_parse_correction(text, active_plan_summary, known, tz_name=tz_name)
     if correction_result is not None:
         return correction_result
 
-    block_wa, block_email, excluded = _extract_negative_constraints(text)
+    neg_c = extract_negative_constraints_detailed(text)
+    block_wa, block_email, excluded = neg_c.block_whatsapp, neg_c.block_email, neg_c.excluded_recipients
+    blocked_actions = neg_c.blocked_actions
     pos_clause_text = _strip_negated_clauses(text)
     command_clause, payload_body = _split_message_payload_clause(pos_clause_text)
+    cue_clause, _ = _mask_quoted_spans(command_clause)
 
-    has_calendar = bool(_CALENDAR_CUES.search(command_clause))
-    has_reminder = bool(_REMINDER_CUES.search(command_clause))
-    has_whatsapp = bool(_WHATSAPP_CUES.search(command_clause)) and not block_wa
-    has_email = bool(_EMAIL_CUES.search(command_clause)) and not block_email
+    has_calendar = bool(_CALENDAR_CUES.search(cue_clause)) and "calendar_create_event" not in blocked_actions
+    has_reminder = bool(_REMINDER_CUES.search(cue_clause)) and "reminder_create" not in blocked_actions
+    has_whatsapp = bool(_WHATSAPP_CUES.search(cue_clause)) and not block_wa and "whatsapp_prepare" not in blocked_actions
+    has_email = bool(_EMAIL_CUES.search(cue_clause)) and not block_email and "email_draft" not in blocked_actions
     if has_calendar and (has_email or has_whatsapp):
         explicit_schedule_verb = bool(
             re.search(
-                r"\b(calendar|calender|schedule|schedle|book|add|create|set|put|rakh|daal|dal|jaana\s+hai|jana\s+hai|milna\s+hai)\b|"
+                r"\b(calendar|calender|schedule|schedle|book|block|add|create|set|put|rakh|daal|dal|jaana\s+hai|jana\s+hai|milna\s+hai)\b|"
                 r"(?:calendar|calender|appointment|apointment|meeting|event|briefing|session|visit|class|doctor|डॉक्टर|मीटिंग|अपॉइंटमेंट|बैठक|समीक्षा).{0,40}(?:\b(?:add|kar\s+do|kar\s+dena|karo|karna|rakh|daal|dal|book|put)\b|ऐड|एड|जोड़|बना|रख|करो|करें|डाल)|"
                 r"कैलेंडर|शेड्यूल|जोड़|लगाएं|जाना\s+है|जानी\s+है|पहुँचना\s+है|मिलना\s+है|डाल\s+(?:दो|देना)",
-                command_clause,
+                cue_clause,
                 re.IGNORECASE,
             )
         )
         if not explicit_schedule_verb:
             has_calendar = False
-    elif has_calendar:
-        # Also allow implicit Hindi/Hinglish visit statements ("कल सुबह 9 बजे डॉक्टर के पास जाना है")
-        pass
-    has_task_complete = bool(_TASK_COMPLETE_CUES.search(command_clause))
-    has_task_create = bool(_TASK_CREATE_CUES.search(command_clause)) and not has_task_complete
-    has_ics = bool(_ICS_CUES.search(command_clause))
+    has_task_complete = bool(_TASK_COMPLETE_CUES.search(cue_clause)) and "task_complete" not in blocked_actions
+    has_task_create = bool(_TASK_CREATE_CUES.search(cue_clause)) and not has_task_complete and "task_create" not in blocked_actions
+    has_ics = bool(_ICS_CUES.search(cue_clause)) and "calendar_export_ics" not in blocked_actions
 
     uncertainty_hint, conflict_note, conflict_opts = _detect_conflicting_or_uncertain_intent(
         text, known, has_whatsapp, has_email, excluded
     )
 
-    # If user says "Aman ko mat bhejna" without a replacement, don't generate a WhatsApp action for Aman
-    dt_res = resolve_datetime(text, reference_now_utc, tz_name)
+    # Resolve date/time on the positive/unquoted text when negation or quotes exist
+    dt_source = pos_clause_text if payload_body is None else command_clause
+    dt_res = resolve_datetime(dt_source, reference_now_utc, tz_name)
     if dt_res.date_invalid or dt_res.time_invalid:
         from app.core.errors import ValidationDomainError
         raise ValidationDomainError(dt_res.invalid_reason or "Invalid date or time in command.")
-    offset_min = extract_reminder_offset_minutes(text)
+    offset_min = extract_reminder_offset_minutes(pos_clause_text)
 
-    has_cal_entity = bool(_CALENDAR_CUES.search(command_clause))
+    has_cal_entity = bool(_CALENDAR_CUES.search(cue_clause)) and "calendar_create_event" not in blocked_actions
     if has_ics:
         # Distinguish "Export existing <event> to ICS" vs bare "Export .ics" (unsupported) vs "Schedule <event> and export ICS"
-        pre_ics = re.split(r"\.?\bics\b|आईसीएस", command_clause, maxsplit=1, flags=re.IGNORECASE)[0]
+        pre_ics = re.split(r"\.?\bics\b|आईसीएस", cue_clause, maxsplit=1, flags=re.IGNORECASE)[0]
         has_cal_create_verb = bool(
             re.search(
-                r"\b(add|schedule|schedle|create|book|set|put|rakh|daal|dal|banao)\b|बनाओ|जोड़|रख|डाल",
+                r"\b(add|schedule|schedle|create|book|block|set|put|rakh|daal|dal|banao)\b|बनाओ|जोड़|रख|डाल",
                 pre_ics,
                 re.IGNORECASE,
             )
@@ -663,9 +1221,10 @@ def parse_command_deterministic(
         and not has_calendar
         and not has_whatsapp
         and not has_email
+        and "calendar_create_event" not in blocked_actions
         and (
             dt_res.hour is not None
-            or re.search(r"\b(add|schedule|create|book|set)\b|बनाओ|जोड़", command_clause, re.IGNORECASE)
+            or re.search(r"\b(add|schedule|create|book|block|set)\b|बनाओ|जोड़", cue_clause, re.IGNORECASE)
         )
         and has_cal_entity
     ):
@@ -674,44 +1233,50 @@ def parse_command_deterministic(
     actions: list[ProposedActionSpec] = []
     cal_ref: str | None = None
     event_title = _extract_event_title(text)
+    duration_minutes = _extract_duration_minutes(pos_clause_text)
 
     if has_calendar:
-        cal_ref = "act_cal"
-        cal_params: dict = {
-            "title": event_title,
-            "start_at_utc": None if (conflict_note or dt_res.dst_nonexistent) else (dt_res.start_at_utc.isoformat() if dt_res.start_at_utc else None),
-            "end_at_utc": None if (conflict_note or dt_res.dst_nonexistent) else ((dt_res.start_at_utc + timedelta(minutes=60)).isoformat() if dt_res.start_at_utc else None),
-            "duration_minutes": 60,
-            "timezone": dt_res.timezone,
-            "date_missing": bool(conflict_note or dt_res.date_missing),
-            "time_ambiguous": dt_res.time_ambiguous or dt_res.kal_ambiguous,
-            "ambiguity_note": conflict_note or dt_res.ambiguity_note,
-        }
-        if conflict_opts:
-            cal_params["conflict_options"] = conflict_opts
-        elif dt_res.dst_options:
-            cal_params["conflict_options"] = dt_res.dst_options
-        if uncertainty_hint:
-            cal_params["uncertainty_prompt"] = uncertainty_hint
-        if dt_res.time_ambiguous and dt_res.hour is not None:
-            cal_params["hour_hint"] = dt_res.hour
-            cal_params["minute_hint"] = dt_res.minute or 0
-        if not conflict_note and dt_res.date_resolved is not None and dt_res.time_missing:
-            cal_params["date_hint"] = dt_res.date_resolved.isoformat()
-        if not conflict_note and dt_res.date_missing and not dt_res.time_missing and not dt_res.time_ambiguous and dt_res.hour is not None:
-            cal_params["time_hint"] = f"{dt_res.hour:02d}:{dt_res.minute or 0:02d}"
+        multi_titles = _extract_multi_calendar_titles(pos_clause_text)
+        titles_to_create = multi_titles if multi_titles else [event_title]
+        for idx_cal, cal_title in enumerate(titles_to_create):
+            ref_cal = "act_cal" if idx_cal == 0 else f"act_cal_{idx_cal + 1}"
+            if idx_cal == 0:
+                cal_ref = ref_cal
+            cal_params: dict = {
+                "title": cal_title,
+                "start_at_utc": None if (conflict_note or dt_res.dst_nonexistent) else (dt_res.start_at_utc.isoformat() if dt_res.start_at_utc else None),
+                "end_at_utc": None if (conflict_note or dt_res.dst_nonexistent) else ((dt_res.start_at_utc + timedelta(minutes=duration_minutes)).isoformat() if dt_res.start_at_utc else None),
+                "duration_minutes": duration_minutes,
+                "timezone": dt_res.timezone,
+                "date_missing": bool(conflict_note or dt_res.date_missing),
+                "time_ambiguous": dt_res.time_ambiguous or dt_res.kal_ambiguous,
+                "ambiguity_note": conflict_note or dt_res.ambiguity_note,
+            }
+            if conflict_opts:
+                cal_params["conflict_options"] = conflict_opts
+            elif dt_res.dst_options:
+                cal_params["conflict_options"] = dt_res.dst_options
+            if uncertainty_hint:
+                cal_params["uncertainty_prompt"] = uncertainty_hint
+            if dt_res.time_ambiguous and dt_res.hour is not None:
+                cal_params["hour_hint"] = dt_res.hour
+                cal_params["minute_hint"] = dt_res.minute or 0
+            if not conflict_note and dt_res.date_resolved is not None and dt_res.time_missing:
+                cal_params["date_hint"] = dt_res.date_resolved.isoformat()
+            if not conflict_note and dt_res.date_missing and not dt_res.time_missing and not dt_res.time_ambiguous and dt_res.hour is not None:
+                cal_params["time_hint"] = f"{dt_res.hour:02d}:{dt_res.minute or 0:02d}"
 
-        actions.append(
-            ProposedActionSpec(
-                ref_id=cal_ref,
-                action_type="calendar_create_event",
-                params=cal_params,
-                depends_on_refs=[],
-                data_dependency_refs=[],
-                human_title=f"Add calendar event: {event_title}",
-                human_description=f"Create local calendar event '{event_title}'.",
+            actions.append(
+                ProposedActionSpec(
+                    ref_id=ref_cal,
+                    action_type="calendar_create_event",
+                    params=cal_params,
+                    depends_on_refs=[],
+                    data_dependency_refs=[],
+                    human_title=f"Add calendar event: {cal_title}",
+                    human_description=f"Create local calendar event '{cal_title}'.",
+                )
             )
-        )
 
     if has_ics and (cal_ref or has_cal_entity):
         actions.append(
