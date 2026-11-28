@@ -10,6 +10,7 @@ import {
   Users,
   X,
 } from "lucide-react";
+import { useAccessibility } from "../../context/AccessibilityContext";
 import { IconButton } from "../ui";
 import { getNavConfig, NAV_ITEMS, type AppRoute } from "../../router/routes";
 import styles from "./AppShell.module.css";
@@ -18,7 +19,9 @@ export interface AppShellProps {
   currentRoute: AppRoute;
   onNavigate: (route: AppRoute) => void;
   statusSlot?: ReactNode;
+  pwaSlot?: ReactNode;
   authSlot?: ReactNode;
+  pwaBannerSlot?: ReactNode;
   bannerSlot?: ReactNode;
   dueReminderCount?: number;
   children: ReactNode;
@@ -44,11 +47,14 @@ export function AppShell({
   currentRoute,
   onNavigate,
   statusSlot,
+  pwaSlot,
   authSlot,
+  pwaBannerSlot,
   bannerSlot,
   dueReminderCount = 0,
   children,
 }: AppShellProps) {
+  const { uiLanguage, setUiLanguage, assistedMode, setAssistedMode, t } = useAccessibility();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const menuBtnRef = useRef<HTMLButtonElement>(null);
   const drawerRef = useRef<HTMLDivElement>(null);
@@ -126,7 +132,16 @@ export function AppShell({
   };
 
   const renderNavItems = (fromDrawer: boolean) => (
-    <nav className={styles.nav} aria-label={fromDrawer ? "Mobile navigation" : "Primary navigation"}>
+    <nav
+      className={styles.nav}
+      aria-label={
+        fromDrawer
+          ? uiLanguage === "hi"
+            ? "मोबाइल नेविगेशन"
+            : "Mobile navigation"
+          : t("nav.primaryLabel")
+      }
+    >
       <ul className={styles.navList}>
         {PRIMARY_NAV.map((item) => {
           const isCurrent = item.id === currentRoute;
@@ -141,11 +156,13 @@ export function AppShell({
                 onClick={(e) => handleLinkClick(e, item.id, fromDrawer)}
               >
                 <span aria-hidden="true">{ROUTE_ICONS[item.id]}</span>
-                <span>{item.label}</span>
+                <span>{t(item.labelKey)}</span>
                 {item.id === "reminders" && dueReminderCount > 0 && (
                   <span className={styles.navBadge}>
                     {dueReminderCount}
-                    <span className="sr-only"> due</span>
+                    <span className="sr-only">
+                      {uiLanguage === "hi" ? " देय" : " due"}
+                    </span>
                   </span>
                 )}
               </a>
@@ -169,7 +186,7 @@ export function AppShell({
               onClick={(e) => handleLinkClick(e, SETTINGS_NAV.id, fromDrawer)}
             >
               <span aria-hidden="true">{ROUTE_ICONS[SETTINGS_NAV.id]}</span>
-              <span>{SETTINGS_NAV.label}</span>
+              <span>{t(SETTINGS_NAV.labelKey)}</span>
             </a>
           </li>
         </ul>
@@ -206,11 +223,11 @@ export function AppShell({
           }
         }}
       >
-        Skip to main content
+        {t("app.skipToContent")}
       </a>
 
       {/* Persistent Desktop Navigation Rail */}
-      <aside ref={railRef} className={styles.rail} aria-label="Application navigation">
+      <aside ref={railRef} className={styles.rail} aria-label={t("nav.primaryLabel")}>
         <div className={styles.brandHeader}>
           <a
             href="#/home"
@@ -220,7 +237,7 @@ export function AppShell({
             <span className={styles.wordmarkAccent} aria-hidden="true" />
             <span>AUTOCORE</span>
           </a>
-          <div className={styles.tagline}>Your voice. Your control.</div>
+          <div className={styles.tagline}>{t("app.tagline")}</div>
         </div>
         {renderNavItems(false)}
       </aside>
@@ -247,23 +264,76 @@ export function AppShell({
             onClick={() => setDrawerOpen(true)}
           >
             <Menu size={20} strokeWidth={2} aria-hidden="true" />
-            <span>Menu</span>
+            <span>{t("nav.menu")}</span>
           </button>
         </header>
 
         {/* Compact Workspace Utility Header */}
         <div className={styles.utilityHeader}>
           <div className={styles.pageHeadingGroup}>
-            <span className={styles.utilityTitle}>{activeConfig.pageTitle}</span>
-            <span className={styles.utilitySubtitle}>{activeConfig.description}</span>
+            <span className={styles.utilityTitle}>{t(activeConfig.titleKey)}</span>
+            <span className={styles.utilitySubtitle}>{t(activeConfig.descriptionKey)}</span>
           </div>
-          {(statusSlot || authSlot) && (
-            <div className={styles.utilityStatus}>
-              {statusSlot}
-              {authSlot}
+          <div className={styles.utilityStatus}>
+            <div
+              className={styles.quickGroup}
+              role="group"
+              aria-label={t("settings.uiLanguageTitle")}
+            >
+              <button
+                type="button"
+                aria-label="English"
+                aria-pressed={uiLanguage === "en"}
+                className={[
+                  styles.quickButton,
+                  uiLanguage === "en" ? styles.quickButtonActive : "",
+                ]
+                  .filter(Boolean)
+                  .join(" ")}
+                onClick={() => setUiLanguage("en")}
+              >
+                EN
+              </button>
+              <button
+                type="button"
+                lang="hi"
+                aria-label="हिंदी (Hindi)"
+                aria-pressed={uiLanguage === "hi"}
+                className={[
+                  styles.quickButton,
+                  uiLanguage === "hi" ? styles.quickButtonActive : "",
+                ]
+                  .filter(Boolean)
+                  .join(" ")}
+                onClick={() => setUiLanguage("hi")}
+              >
+                हिं
+              </button>
             </div>
-          )}
+
+            <button
+              type="button"
+              aria-pressed={assistedMode}
+              className={[
+                styles.quickButton,
+                styles.guidedButton,
+                assistedMode ? styles.quickButtonActive : "",
+              ]
+                .filter(Boolean)
+                .join(" ")}
+              onClick={() => setAssistedMode(!assistedMode)}
+            >
+              {uiLanguage === "hi" ? "मार्गदर्शित मोड" : "Guided mode"}
+            </button>
+
+            {pwaSlot}
+            {statusSlot}
+            {authSlot}
+          </div>
         </div>
+
+        {/* PWA Offline / Update Notice Region */}
+        {pwaBannerSlot}
 
         {/* Global Nonintrusive Banner Region (e.g. Due Reminders) */}
         {bannerSlot}
@@ -290,13 +360,13 @@ export function AppShell({
             id="mobile-nav-drawer"
             role="dialog"
             aria-modal="true"
-            aria-label="Navigation menu"
+            aria-label={t("nav.navigationMenu")}
             className={styles.drawer}
           >
             <div className={styles.drawerHeader}>
               <span className={styles.drawerTitle}>AUTOCORE</span>
               <IconButton
-                aria-label="Close navigation menu"
+                aria-label={t("nav.menuClose")}
                 variant="dark"
                 icon={<X size={20} />}
                 onClick={() => {

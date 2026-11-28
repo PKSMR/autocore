@@ -215,7 +215,7 @@ describe("Due Reminders Polling, RemindersView & Settings Synchronization", () =
 
     expect(await screen.findByText(/Preferences synced with AutoCore/i)).toBeInTheDocument();
     expect(
-      screen.getByText(/Interface menus and buttons remain in English\./i),
+      screen.getByText(/Preferred input language guides speech transcription/i),
     ).toBeInTheDocument();
 
     const tzSelect = screen.getByLabelText(/Timezone/i);

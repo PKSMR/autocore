@@ -472,7 +472,7 @@ describe("HistoryView", () => {
     await screen.findByText("Plan summary 1");
     await user.click(screen.getByRole("button", { name: "Clear local history" }));
 
-    const dialog = await screen.findByRole("dialog", { name: "Clear local history?" });
+    const dialog = await screen.findByRole("dialog", { name: /Clear all local plan history\?/i });
     expect(
       within(dialog).getByText(/saved calendar events, reminders, tasks, and prepared communication drafts are not deleted/i),
     ).toBeInTheDocument();
@@ -504,7 +504,7 @@ describe("HistoryView", () => {
     await screen.findByText("Plan summary 1");
     await user.click(screen.getByRole("button", { name: "Clear local history" }));
 
-    const dialog = await screen.findByRole("dialog", { name: "Clear local history?" });
+    const dialog = await screen.findByRole("dialog", { name: /Clear all local plan history\?/i });
     expect(within(dialog).queryByText(/Active Home plan will also be cleared/i)).not.toBeInTheDocument();
   });
 

@@ -14,6 +14,9 @@ import "@fontsource/ibm-plex-mono/latin-500.css";
 import "./styles/tokens.css";
 import "./styles/base.css";
 import { App } from "./App";
+import { registerServiceWorker } from "./swRegister";
+
+void registerServiceWorker();
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

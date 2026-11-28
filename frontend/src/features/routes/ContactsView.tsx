@@ -11,7 +11,10 @@ import {
   StatusLabel,
   TextField,
 } from "../../components/ui";
+import { useAccessibility } from "../../context/AccessibilityContext";
+import { pluralize } from "../../i18n";
 import type { Contact, ContactCreateRequest, ContactUpdateRequest } from "../../types/autocore";
+import { pickLocale } from "./UndoConfirmDialog";
 import routeStyles from "./RoutePage.module.css";
 import styles from "./ContactsView.module.css";
 
@@ -21,6 +24,8 @@ interface ContactFormValues {
   email: string;
   relationship_label: string;
   aliases: string;
+  pronunciation_hint: string;
+  allow_duplicate_aliases: boolean;
 }
 
 interface ContactFormErrors {
@@ -29,6 +34,19 @@ interface ContactFormErrors {
   email?: string;
   relationship_label?: string;
   aliases?: string;
+  pronunciation_hint?: string;
+}
+
+interface AliasConflictItem {
+  alias: string;
+  conflicting_contact_id?: string;
+  conflicting_contact_name: string;
+}
+
+interface ContactErrorState {
+  message: string;
+  hint: string | null;
+  conflicts: AliasConflictItem[];
 }
 
 interface NoticeBanner {
@@ -43,79 +61,51 @@ const EMPTY_FORM: ContactFormValues = {
   email: "",
   relationship_label: "",
   aliases: "",
+  pronunciation_hint: "",
+  allow_duplicate_aliases: false,
 };
 
 const E164_PHONE_RE = /^\+[1-9]\d{6,14}$/;
 const INDIAN_MOBILE_RE = /^[6-9]\d{9}$/;
 const EMAIL_RE = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/;
 
-function formatApiError(err: unknown, fallbackMessage: string): { message: string; hint: string | null } {
+function extractConflicts(err: ApiError): AliasConflictItem[] {
+  const raw = err.details?.conflicts;
+  if (!Array.isArray(raw)) return [];
+  const items: AliasConflictItem[] = [];
+  for (const entry of raw) {
+    if (
+      typeof entry === "object" &&
+      entry !== null &&
+      typeof (entry as Record<string, unknown>).alias === "string" &&
+      typeof (entry as Record<string, unknown>).conflicting_contact_name === "string"
+    ) {
+      items.push({
+        alias: (entry as Record<string, unknown>).alias as string,
+        conflicting_contact_name: (entry as Record<string, unknown>)
+          .conflicting_contact_name as string,
+        conflicting_contact_id:
+          typeof (entry as Record<string, unknown>).conflicting_contact_id === "string"
+            ? ((entry as Record<string, unknown>).conflicting_contact_id as string)
+            : undefined,
+      });
+    }
+  }
+  return items;
+}
+
+function formatApiError(err: unknown, fallbackMessage: string): ContactErrorState {
   if (err instanceof ApiError) {
     return {
       message: err.message || fallbackMessage,
       hint: err.recoveryHint,
+      conflicts: extractConflicts(err),
     };
   }
   if (err instanceof Error && err.message) {
-    return { message: err.message, hint: null };
+    return { message: err.message, hint: null, conflicts: [] };
   }
-  return { message: fallbackMessage, hint: null };
-}
-
-function validateContactForm(values: ContactFormValues): {
-  errors: ContactFormErrors;
-  parsedAliases: string[];
-} {
-  const errors: ContactFormErrors = {};
-
-  const trimmedName = values.name.trim();
-  if (!trimmedName) {
-    errors.name = "Contact name is required.";
-  } else if (trimmedName.length > 120) {
-    errors.name = "Contact name must be 120 characters or fewer.";
-  }
-
-  const trimmedPhone = values.phone.trim();
-  if (trimmedPhone) {
-    if (trimmedPhone.length > 32) {
-      errors.phone = "Phone number must be 32 characters or fewer.";
-    } else {
-      const compactPhone = trimmedPhone.replace(/[\s\-()]/g, "");
-      const validInternational = compactPhone.startsWith("+") && E164_PHONE_RE.test(compactPhone);
-      const validIndianMobile = !compactPhone.startsWith("+") && INDIAN_MOBILE_RE.test(compactPhone);
-      if (!validInternational && !validIndianMobile) {
-        errors.phone =
-          "Enter an international number like +919800000101 or a 10-digit Indian mobile number starting with 6–9.";
-      }
-    }
-  }
-
-  const trimmedEmail = values.email.trim();
-  if (trimmedEmail) {
-    if (trimmedEmail.length > 254 || /[\r\n\0]/.test(trimmedEmail)) {
-      errors.email = "Email address must be 254 characters or fewer.";
-    } else if (!EMAIL_RE.test(trimmedEmail)) {
-      errors.email = "Enter a valid email address (for example, name@example.com).";
-    }
-  }
-
-  const trimmedRelationship = values.relationship_label.trim();
-  if (trimmedRelationship.length > 64) {
-    errors.relationship_label = "Relationship label must be 64 characters or fewer.";
-  }
-
-  const parsedAliases = values.aliases
-    .split(",")
-    .map((alias) => alias.trim())
-    .filter(Boolean);
-
-  if (parsedAliases.length > 10) {
-    errors.aliases = "Enter at most 10 comma-separated aliases.";
-  } else if (parsedAliases.some((alias) => alias.length > 64)) {
-    errors.aliases = "Each alias must be 64 characters or fewer.";
-  }
-
-  return { errors, parsedAliases };
+  return { message: fallbackMessage, hint: null, conflicts: [] };
 }
 
 function sortContactsByName(items: Contact[]): Contact[] {
@@ -123,10 +113,12 @@ function sortContactsByName(items: Contact[]): Contact[] {
 }
 
 export function ContactsView({ onBackHome }: { onBackHome: () => void }) {
+  const { uiLanguage, t } = useAccessibility();
+
   const [contacts, setContacts] = useState<Contact[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
   const [isLoading, setIsLoading] = useState(true);
-  const [loadError, setLoadError] = useState<{ message: string; hint: string | null } | null>(null);
+  const [loadError, setLoadError] = useState<ContactErrorState | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
 
   const [notice, setNotice] = useState<NoticeBanner | null>(null);
@@ -136,14 +128,112 @@ export function ContactsView({ onBackHome }: { onBackHome: () => void }) {
   const [editingContact, setEditingContact] = useState<Contact | null>(null);
   const [formValues, setFormValues] = useState<ContactFormValues>(EMPTY_FORM);
   const [formErrors, setFormErrors] = useState<ContactFormErrors>({});
-  const [submitError, setSubmitError] = useState<{ message: string; hint: string | null } | null>(null);
+  const [submitError, setSubmitError] = useState<ContactErrorState | null>(null);
   const [isSaving, setIsSaving] = useState(false);
 
   const [deletingContact, setDeletingContact] = useState<Contact | null>(null);
-  const [deleteError, setDeleteError] = useState<{ message: string; hint: string | null } | null>(null);
+  const [deleteError, setDeleteError] = useState<ContactErrorState | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
+
+  const validateContactForm = useCallback(
+    (values: ContactFormValues): { errors: ContactFormErrors; parsedAliases: string[] } => {
+      const errors: ContactFormErrors = {};
+
+      const trimmedName = values.name.trim();
+      if (!trimmedName) {
+        errors.name = t("contacts.validationNameRequired");
+      } else if (trimmedName.length > 120) {
+        errors.name = pickLocale(
+          uiLanguage,
+          "Contact name must be 120 characters or fewer.",
+          "संपर्क का नाम 120 अक्षरों या उससे कम होना चाहिए।",
+        );
+      }
+
+      const trimmedPhone = values.phone.trim();
+      if (trimmedPhone) {
+        if (trimmedPhone.length > 32) {
+          errors.phone = pickLocale(
+            uiLanguage,
+            "Phone number must be 32 characters or fewer.",
+            "फ़ोन नंबर 32 अक्षरों या उससे कम होना चाहिए।",
+          );
+        } else {
+          const compactPhone = trimmedPhone.replace(/[\s\-()]/g, "");
+          const validInternational =
+            compactPhone.startsWith("+") && E164_PHONE_RE.test(compactPhone);
+          const validIndianMobile =
+            !compactPhone.startsWith("+") && INDIAN_MOBILE_RE.test(compactPhone);
+          if (!validInternational && !validIndianMobile) {
+            errors.phone = pickLocale(
+              uiLanguage,
+              "Enter an international number like +919800000101 or a 10-digit Indian mobile number starting with 6–9.",
+              "+919800000101 जैसा अंतरराष्ट्रीय नंबर या 6–9 से शुरू होने वाला 10 अंकों का भारतीय मोबाइल नंबर दर्ज करें।",
+            );
+          }
+        }
+      }
+
+      const trimmedEmail = values.email.trim();
+      if (trimmedEmail) {
+        if (trimmedEmail.length > 254 || /[\r\n\0]/.test(trimmedEmail)) {
+          errors.email = pickLocale(
+            uiLanguage,
+            "Email address must be 254 characters or fewer.",
+            "ईमेल पता 254 अक्षरों या उससे कम होना चाहिए।",
+          );
+        } else if (!EMAIL_RE.test(trimmedEmail)) {
+          errors.email = pickLocale(
+            uiLanguage,
+            "Enter a valid email address (for example, name@example.com).",
+            "मान्य ईमेल पता दर्ज करें (उदाहरण के लिए, name@example.com)।",
+          );
+        }
+      }
+
+      const trimmedRelationship = values.relationship_label.trim();
+      if (trimmedRelationship.length > 64) {
+        errors.relationship_label = pickLocale(
+          uiLanguage,
+          "Relationship label must be 64 characters or fewer.",
+          "संबंध लेबल 64 अक्षरों या उससे कम होना चाहिए।",
+        );
+      }
+
+      const parsedAliases = values.aliases
+        .split(",")
+        .map((alias) => alias.trim())
+        .filter(Boolean);
+
+      if (parsedAliases.length > 10) {
+        errors.aliases = pickLocale(
+          uiLanguage,
+          "Enter at most 10 comma-separated aliases.",
+          "कॉमा से अलग अधिकतम 10 उपनाम दर्ज करें।",
+        );
+      } else if (parsedAliases.some((alias) => alias.length > 64)) {
+        errors.aliases = pickLocale(
+          uiLanguage,
+          "Each alias must be 64 characters or fewer.",
+          "प्रत्येक उपनाम 64 अक्षरों या उससे कम होना चाहिए।",
+        );
+      }
+
+      const trimmedHint = values.pronunciation_hint.trim();
+      if (trimmedHint.length > 120) {
+        errors.pronunciation_hint = pickLocale(
+          uiLanguage,
+          "Pronunciation hint must be 120 characters or fewer.",
+          "उच्चारण संकेत 120 अक्षरों या उससे कम होना चाहिए।",
+        );
+      }
+
+      return { errors, parsedAliases };
+    },
+    [t, uiLanguage],
+  );
 
   useEffect(() => {
     const controller = new AbortController();
@@ -160,14 +250,19 @@ export function ContactsView({ onBackHome }: { onBackHome: () => void }) {
       .catch((err) => {
         if (controller.signal.aborted) return;
         if (err instanceof ApiError && err.isAborted) return;
-        setLoadError(formatApiError(err, "Unable to load saved contacts."));
+        setLoadError(
+          formatApiError(
+            err,
+            pickLocale(uiLanguage, "Unable to load saved contacts.", "सहेजे गए संपर्क लोड नहीं हो सके।"),
+          ),
+        );
         setIsLoading(false);
       });
 
     return () => {
       controller.abort();
     };
-  }, [searchQuery, reloadToken]);
+  }, [searchQuery, reloadToken, uiLanguage]);
 
   const handleRetryLoad = useCallback(() => {
     setReloadToken((prev) => prev + 1);
@@ -194,6 +289,8 @@ export function ContactsView({ onBackHome }: { onBackHome: () => void }) {
       email: contact.email ?? "",
       relationship_label: contact.relationship_label ?? "",
       aliases: contact.aliases.join(", "),
+      pronunciation_hint: contact.pronunciation_hint ?? "",
+      allow_duplicate_aliases: false,
     });
     setFormErrors({});
     setSubmitError(null);
@@ -226,6 +323,7 @@ export function ContactsView({ onBackHome }: { onBackHome: () => void }) {
     const trimmedPhone = formValues.phone.trim() || null;
     const trimmedEmail = formValues.email.trim() || null;
     const trimmedRelationship = formValues.relationship_label.trim() || null;
+    const trimmedHint = formValues.pronunciation_hint.trim();
 
     try {
       if (editingContact) {
@@ -235,13 +333,23 @@ export function ContactsView({ onBackHome }: { onBackHome: () => void }) {
           email: trimmedEmail,
           relationship_label: trimmedRelationship,
           aliases: parsedAliases,
+          ...(trimmedHint || editingContact.pronunciation_hint
+            ? { pronunciation_hint: trimmedHint || null }
+            : {}),
+          ...(formValues.allow_duplicate_aliases ? { allow_duplicate_aliases: true } : {}),
         };
         const updated = await autoCoreApi.updateContact(editingContact.id, payload);
-        setContacts((prev) => sortContactsByName(prev.map((item) => (item.id === updated.id ? updated : item))));
+        setContacts((prev) =>
+          sortContactsByName(prev.map((item) => (item.id === updated.id ? updated : item))),
+        );
         setNotice({
           variant: "success",
-          title: "Contact updated",
-          message: `Saved changes to ${updated.name}.`,
+          title: pickLocale(uiLanguage, "Contact updated", "संपर्क अपडेट हुआ"),
+          message: pickLocale(
+            uiLanguage,
+            `Saved changes to ${updated.name}.`,
+            `${updated.name} के बदलाव सहेजे गए।`,
+          ),
         });
       } else {
         const payload: ContactCreateRequest = {
@@ -250,6 +358,8 @@ export function ContactsView({ onBackHome }: { onBackHome: () => void }) {
           email: trimmedEmail,
           relationship_label: trimmedRelationship,
           aliases: parsedAliases,
+          ...(trimmedHint ? { pronunciation_hint: trimmedHint } : {}),
+          ...(formValues.allow_duplicate_aliases ? { allow_duplicate_aliases: true } : {}),
         };
         const created = await autoCoreApi.createContact(payload);
         if (searchQuery.trim() === "") {
@@ -259,8 +369,12 @@ export function ContactsView({ onBackHome }: { onBackHome: () => void }) {
         }
         setNotice({
           variant: "success",
-          title: "Contact added",
-          message: `${created.name} is now available for WhatsApp and email drafts.`,
+          title: pickLocale(uiLanguage, "Contact added", "संपर्क जोड़ा गया"),
+          message: pickLocale(
+            uiLanguage,
+            `${created.name} is now available for WhatsApp and email drafts.`,
+            `${created.name} अब WhatsApp और ईमेल ड्राफ्ट के लिए उपलब्ध हैं।`,
+          ),
         });
       }
 
@@ -269,7 +383,12 @@ export function ContactsView({ onBackHome }: { onBackHome: () => void }) {
       setFormValues(EMPTY_FORM);
     } catch (err) {
       setSubmitError(
-        formatApiError(err, editingContact ? "Unable to save contact changes." : "Unable to add contact."),
+        formatApiError(
+          err,
+          editingContact
+            ? pickLocale(uiLanguage, "Unable to save contact changes.", "संपर्क बदलाव सहेजे नहीं जा सके।")
+            : pickLocale(uiLanguage, "Unable to add contact.", "संपर्क जोड़ा नहीं जा सका।"),
+        ),
       );
     } finally {
       setIsSaving(false);
@@ -299,11 +418,20 @@ export function ContactsView({ onBackHome }: { onBackHome: () => void }) {
       setDeletingContact(null);
       setNotice({
         variant: "info",
-        title: "Contact deleted",
-        message: `Removed ${target.name} from your contacts.`,
+        title: pickLocale(uiLanguage, "Contact deleted", "संपर्क हटाया गया"),
+        message: pickLocale(
+          uiLanguage,
+          `Removed ${target.name} from your contacts.`,
+          `${target.name} को आपके संपर्कों से हटाया गया।`,
+        ),
       });
     } catch (err) {
-      setDeleteError(formatApiError(err, `Unable to delete ${target.name}.`));
+      setDeleteError(
+        formatApiError(
+          err,
+          pickLocale(uiLanguage, `Unable to delete ${target.name}.`, `${target.name} को हटाया नहीं जा सका।`),
+        ),
+      );
     } finally {
       setIsDeleting(false);
     }
@@ -319,9 +447,12 @@ export function ContactsView({ onBackHome }: { onBackHome: () => void }) {
       if (seeded.length === 0) {
         setNotice({
           variant: "info",
-          title: "Demo contacts not added",
-          message:
+          title: pickLocale(uiLanguage, "Demo contacts not added", "डेमो संपर्क नहीं जोड़े गए"),
+          message: pickLocale(
+            uiLanguage,
             "Demo contacts are only seeded when the contact list is empty. Remove existing contacts first if you want to seed the fictional demo set.",
+            "डेमो संपर्क केवल तभी जोड़े जाते हैं जब संपर्क सूची खाली हो। काल्पनिक डेमो सेट जोड़ने के लिए पहले मौजूदा संपर्क हटाएं।",
+          ),
         });
       } else {
         if (searchQuery.trim() !== "") {
@@ -330,15 +461,31 @@ export function ContactsView({ onBackHome }: { onBackHome: () => void }) {
         setContacts(sortContactsByName(seeded));
         setNotice({
           variant: "success",
-          title: "Fictional demo contacts added",
-          message: `Added ${seeded.length} fictional demo contact${seeded.length === 1 ? "" : "s"} for testing.`,
+          title: pickLocale(
+            uiLanguage,
+            "Fictional demo contacts added",
+            "काल्पनिक डेमो संपर्क जोड़े गए",
+          ),
+          message: pluralize(uiLanguage, seeded.length, {
+            one:
+              uiLanguage === "hi"
+                ? "परीक्षण के लिए {count} काल्पनिक डेमो संपर्क जोड़ा गया।"
+                : "Added {count} fictional demo contact for testing.",
+            other:
+              uiLanguage === "hi"
+                ? "परीक्षण के लिए {count} काल्पनिक डेमो संपर्क जोड़े गए।"
+                : "Added {count} fictional demo contacts for testing.",
+          }),
         });
       }
     } catch (err) {
-      const formatted = formatApiError(err, "Unable to add demo contacts.");
+      const formatted = formatApiError(
+        err,
+        pickLocale(uiLanguage, "Unable to add demo contacts.", "डेमो संपर्क जोड़े नहीं जा सके।"),
+      );
       setNotice({
         variant: "error",
-        title: "Could not add demo contacts",
+        title: pickLocale(uiLanguage, "Could not add demo contacts", "डेमो संपर्क नहीं जोड़े जा सके"),
         message: formatted.hint ? `${formatted.message} ${formatted.hint}` : formatted.message,
       });
     } finally {
@@ -354,17 +501,15 @@ export function ContactsView({ onBackHome }: { onBackHome: () => void }) {
       <header className={routeStyles.header}>
         <div className={styles.topRow}>
           <div>
-            <h1 className={`display-section ${routeStyles.title}`}>CONTACTS</h1>
-            <p className={routeStyles.subtitle}>
-              Manage saved recipients used for WhatsApp and email draft preparation.
-            </p>
+            <h1 className={`display-section ${routeStyles.title}`}>{t("contacts.title")}</h1>
+            <p className={routeStyles.subtitle}>{t("contacts.subtitle")}</p>
           </div>
           <div className={styles.headerActions}>
             <Button variant="secondary" onClick={onBackHome}>
-              Return to Home
+              {t("common.backHome")}
             </Button>
             <Button variant="primary" leadingIcon={<Plus size={18} />} onClick={openCreateDialog}>
-              Add contact
+              {t("contacts.addButton")}
             </Button>
           </div>
         </div>
@@ -376,7 +521,7 @@ export function ContactsView({ onBackHome }: { onBackHome: () => void }) {
           title={notice.title}
           actions={
             <Button variant="secondary" onClick={() => setNotice(null)}>
-              Dismiss
+              {t("common.dismiss")}
             </Button>
           }
         >
@@ -384,22 +529,22 @@ export function ContactsView({ onBackHome }: { onBackHome: () => void }) {
         </Alert>
       )}
 
-      <section aria-label="Search saved contacts">
+      <section aria-label={pickLocale(uiLanguage, "Search saved contacts", "सहेजे गए संपर्क खोजें")}>
         <div className={styles.toolbar}>
           <div className={styles.searchFieldWrap}>
             <TextField
               ref={searchInputRef}
-              label="Search contacts"
+              label={t("contacts.searchLabel")}
               type="search"
               value={searchQuery}
               onChange={(event) => setSearchQuery(event.target.value)}
-              placeholder="Search name, relation, phone, email..."
+              placeholder={t("contacts.searchPlaceholder")}
             />
           </div>
           {searchQuery.length > 0 && (
             <div className={styles.searchActions}>
               <Button variant="secondary" leadingIcon={<X size={18} />} onClick={handleClearSearch}>
-                Clear search
+                {pickLocale(uiLanguage, "Clear search", "खोज साफ़ करें")}
               </Button>
             </div>
           )}
@@ -410,21 +555,38 @@ export function ContactsView({ onBackHome }: { onBackHome: () => void }) {
         <div className={styles.summaryRow}>
           <p className={styles.resultCount} aria-live="polite">
             {hasSearchFilter
-              ? `${contacts.length} matching contact${contacts.length === 1 ? "" : "s"} for "${trimmedSearch}"`
-              : `${contacts.length} saved contact${contacts.length === 1 ? "" : "s"}`}
+              ? pluralize(
+                  uiLanguage,
+                  contacts.length,
+                  {
+                    one:
+                      uiLanguage === "hi"
+                        ? '"{query}" के लिए {count} मेल खाता संपर्क'
+                        : '{count} matching contact for "{query}"',
+                    other:
+                      uiLanguage === "hi"
+                        ? '"{query}" के लिए {count} मेल खाते संपर्क'
+                        : '{count} matching contacts for "{query}"',
+                  },
+                  { query: trimmedSearch },
+                )
+              : pluralize(uiLanguage, contacts.length, {
+                  one: uiLanguage === "hi" ? "{count} सहेजा गया संपर्क" : "{count} saved contact",
+                  other: uiLanguage === "hi" ? "{count} सहेजे गए संपर्क" : "{count} saved contacts",
+                })}
           </p>
         </div>
       )}
 
       {isLoading ? (
-        <LoadingState label="Loading contacts…" />
+        <LoadingState label={pickLocale(uiLanguage, "Loading contacts…", "संपर्क लोड हो रहे हैं…")} />
       ) : loadError ? (
         <Alert
           variant="error"
-          title="Could not load contacts"
+          title={pickLocale(uiLanguage, "Could not load contacts", "संपर्क लोड नहीं हो सके")}
           actions={
             <Button variant="secondary" onClick={handleRetryLoad}>
-              Try again
+              {pickLocale(uiLanguage, "Try again", "पुनः प्रयास करें")}
             </Button>
           }
         >
@@ -435,14 +597,18 @@ export function ContactsView({ onBackHome }: { onBackHome: () => void }) {
         hasSearchFilter ? (
           <EmptyState
             icon={<Search size={22} />}
-            title="No matching contacts"
-            description={`No saved contacts matched "${trimmedSearch}". Try a different name, alias, or clear the search filter.`}
+            title={pickLocale(uiLanguage, "No matching contacts", "कोई मेल खाता संपर्क नहीं")}
+            description={pickLocale(
+              uiLanguage,
+              `No saved contacts matched "${trimmedSearch}". Try a different name, alias, or clear the search filter.`,
+              `"${trimmedSearch}" से कोई सहेजा गया संपर्क मेल नहीं खाया। दूसरा नाम, उपनाम आज़माएं या खोज साफ़ करें।`,
+            )}
           />
         ) : (
           <EmptyState
             icon={<Users size={22} />}
-            title="No saved contacts yet"
-            description="Use Add contact above to save a recipient for WhatsApp and email drafts, or add fictional demo contacts below to try AutoCore safely without real personal data. Demo contacts are never added automatically."
+            title={pickLocale(uiLanguage, "No saved contacts yet", "अभी कोई सहेजा गया संपर्क नहीं")}
+            description={t("contacts.empty")}
             actions={
               <Button
                 variant="secondary"
@@ -450,15 +616,20 @@ export function ContactsView({ onBackHome }: { onBackHome: () => void }) {
                 loading={isSeedingDemo}
                 onClick={handleSeedDemoContacts}
               >
-                Add demo contacts
+                {t("contacts.seedDemoButton")}
               </Button>
             }
           />
         )
       ) : (
-        <ul className={styles.contactList} aria-label="Contacts">
+        <ul className={styles.contactList} aria-label={t("contacts.title")}>
           {contacts.map((contact) => {
-            const hasChannels = Boolean(contact.phone_e164 || contact.email);
+            const hasDetails = Boolean(
+              contact.phone_e164 ||
+                contact.email ||
+                contact.aliases.length > 0 ||
+                contact.pronunciation_hint,
+            );
             return (
               <li key={contact.id}>
                 <Card className={styles.contactCard}>
@@ -467,7 +638,11 @@ export function ContactsView({ onBackHome }: { onBackHome: () => void }) {
                       <h2 className={styles.contactName}>{contact.name}</h2>
                       {(contact.is_demo || contact.relationship_label) && (
                         <div className={styles.badges}>
-                          {contact.is_demo && <StatusLabel variant="accent">Demo contact</StatusLabel>}
+                          {contact.is_demo && (
+                            <StatusLabel variant="accent">
+                              {pickLocale(uiLanguage, "Demo contact", "डेमो संपर्क")}
+                            </StatusLabel>
+                          )}
                           {contact.relationship_label && (
                             <StatusLabel variant="neutral">{contact.relationship_label}</StatusLabel>
                           )}
@@ -478,45 +653,65 @@ export function ContactsView({ onBackHome }: { onBackHome: () => void }) {
                       <Button
                         variant="secondary"
                         leadingIcon={<Pencil size={16} />}
-                        aria-label={`Edit ${contact.name}`}
+                        aria-label={`${t("common.edit")} ${contact.name}`}
                         onClick={() => openEditDialog(contact)}
                       >
-                        Edit
+                        {t("common.edit")}
                       </Button>
                       <Button
                         variant="destructive"
                         leadingIcon={<Trash2 size={16} />}
-                        aria-label={`Delete ${contact.name}`}
+                        aria-label={`${t("common.delete")} ${contact.name}`}
                         onClick={() => openDeleteDialog(contact)}
                       >
-                        Delete
+                        {t("common.delete")}
                       </Button>
                     </div>
                   </div>
 
-                  {hasChannels || contact.aliases.length > 0 ? (
+                  {hasDetails ? (
                     <dl className={styles.detailsList}>
                       {contact.phone_e164 && (
                         <div className={styles.detailItem}>
-                          <dt className={styles.detailLabel}>Phone</dt>
+                          <dt className={styles.detailLabel}>
+                            {pickLocale(uiLanguage, "Phone", "फ़ोन")}
+                          </dt>
                           <dd className={styles.detailValue}>{contact.phone_e164}</dd>
                         </div>
                       )}
                       {contact.email && (
                         <div className={styles.detailItem}>
-                          <dt className={styles.detailLabel}>Email</dt>
+                          <dt className={styles.detailLabel}>
+                            {pickLocale(uiLanguage, "Email", "ईमेल")}
+                          </dt>
                           <dd className={styles.detailValue}>{contact.email}</dd>
                         </div>
                       )}
                       {contact.aliases.length > 0 && (
                         <div className={styles.detailItem}>
-                          <dt className={styles.detailLabel}>Aliases</dt>
+                          <dt className={styles.detailLabel}>
+                            {pickLocale(uiLanguage, "Aliases", "उपनाम")}
+                          </dt>
                           <dd className={styles.detailValue}>{contact.aliases.join(", ")}</dd>
+                        </div>
+                      )}
+                      {contact.pronunciation_hint && (
+                        <div className={styles.detailItem}>
+                          <dt className={styles.detailLabel}>
+                            {pickLocale(uiLanguage, "Pronunciation hint", "उच्चारण संकेत")}
+                          </dt>
+                          <dd className={styles.detailValue}>{contact.pronunciation_hint}</dd>
                         </div>
                       )}
                     </dl>
                   ) : (
-                    <p className={styles.noChannelNote}>No phone number or email address saved.</p>
+                    <p className={styles.noChannelNote}>
+                      {pickLocale(
+                        uiLanguage,
+                        "No phone number or email address saved.",
+                        "कोई फ़ोन नंबर या ईमेल पता सहेजा नहीं गया है।",
+                      )}
+                    </p>
                   )}
                 </Card>
               </li>
@@ -528,10 +723,15 @@ export function ContactsView({ onBackHome }: { onBackHome: () => void }) {
       {!isLoading && !loadError && (contacts.length > 0 || hasSearchFilter) && (
         <Card variant="quiet" className={styles.demoCard}>
           <div className={styles.demoText}>
-            <h2 className={styles.demoTitle}>Fictional demo contacts</h2>
+            <h2 className={styles.demoTitle}>
+              {pickLocale(uiLanguage, "Fictional demo contacts", "काल्पनिक डेमो संपर्क")}
+            </h2>
             <p className={styles.demoDescription}>
-              Demo contacts are fictional sample recipients (marked as Demo contact) for trying AutoCore safely.
-              They are never added automatically and are only seeded when your contact list is empty.
+              {pickLocale(
+                uiLanguage,
+                "Demo contacts are fictional sample recipients (marked as Demo contact) for trying AutoCore safely. They are never added automatically and are only seeded when your contact list is empty.",
+                "डेमो संपर्क AutoCore को सुरक्षित रूप से आज़माने के लिए काल्पनिक नमूना प्राप्तकर्ता हैं। ये कभी स्वतः नहीं जुड़ते और केवल खाली संपर्क सूची होने पर जोड़े जाते हैं।",
+              )}
             </p>
           </div>
           <Button
@@ -540,7 +740,7 @@ export function ContactsView({ onBackHome }: { onBackHome: () => void }) {
             loading={isSeedingDemo}
             onClick={handleSeedDemoContacts}
           >
-            Add demo contacts
+            {t("contacts.seedDemoButton")}
           </Button>
         </Card>
       )}
@@ -548,19 +748,35 @@ export function ContactsView({ onBackHome }: { onBackHome: () => void }) {
       <Dialog
         open={formOpen}
         onClose={closeFormDialog}
-        title={editingContact ? "Edit contact" : "Add contact"}
+        title={editingContact ? t("contacts.editButton") : t("contacts.addButton")}
         dismissible={!isSaving}
       >
         <form className={styles.dialogForm} onSubmit={handleFormSubmit} noValidate>
           {submitError && (
-            <Alert variant="error" title="Could not save contact">
+            <Alert
+              variant="error"
+              title={pickLocale(uiLanguage, "Could not save contact", "संपर्क सहेजा नहीं जा सका")}
+            >
               <p>{submitError.message}</p>
+              {submitError.conflicts.length > 0 && (
+                <ul className={styles.conflictList}>
+                  {submitError.conflicts.map((conflict, idx) => (
+                    <li key={`${conflict.alias}-${idx}`}>
+                      {pickLocale(
+                        uiLanguage,
+                        `Duplicate alias "${conflict.alias}" conflicts with ${conflict.conflicting_contact_name}.`,
+                        `डुप्लीकेट उपनाम "${conflict.alias}" संपर्क ${conflict.conflicting_contact_name} से टकराता है।`,
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              )}
               {submitError.hint && <p>{submitError.hint}</p>}
             </Alert>
           )}
 
           <TextField
-            label="Name"
+            label={t("contacts.nameLabel")}
             required
             maxLength={120}
             value={formValues.name}
@@ -571,17 +787,21 @@ export function ContactsView({ onBackHome }: { onBackHome: () => void }) {
               setFormValues((prev) => ({ ...prev, name: nextValue }));
               if (formErrors.name) setFormErrors((prev) => ({ ...prev, name: undefined }));
             }}
-            placeholder="For example: Priya Sharma"
+            placeholder={pickLocale(uiLanguage, "For example: Priya Sharma", "उदाहरण: प्रिया शर्मा")}
           />
 
           <TextField
-            label="Phone (optional)"
+            label={t("contacts.phoneLabel")}
             type="tel"
             maxLength={32}
             value={formValues.phone}
             error={formErrors.phone}
             disabled={isSaving}
-            helpText="Use international format like +919800000101 or a 10-digit Indian mobile number starting with 6–9."
+            helpText={pickLocale(
+              uiLanguage,
+              "Optional. Use international format like +919800000101 or a 10-digit Indian mobile number starting with 6–9.",
+              "वैकल्पिक। +919800000101 जैसा अंतरराष्ट्रीय प्रारूप या 6–9 से शुरू होने वाला 10 अंकों का भारतीय मोबाइल नंबर उपयोग करें।",
+            )}
             onChange={(event) => {
               const nextValue = event.target.value;
               setFormValues((prev) => ({ ...prev, phone: nextValue }));
@@ -591,7 +811,7 @@ export function ContactsView({ onBackHome }: { onBackHome: () => void }) {
           />
 
           <TextField
-            label="Email (optional)"
+            label={t("contacts.emailLabel")}
             type="email"
             maxLength={254}
             value={formValues.email}
@@ -606,12 +826,16 @@ export function ContactsView({ onBackHome }: { onBackHome: () => void }) {
           />
 
           <TextField
-            label="Relationship (optional)"
+            label={t("contacts.relationshipLabel")}
             maxLength={64}
             value={formValues.relationship_label}
             error={formErrors.relationship_label}
             disabled={isSaving}
-            helpText="Examples: son, daughter, doctor, friend."
+            helpText={pickLocale(
+              uiLanguage,
+              "Optional. Examples: son, daughter, doctor, friend.",
+              "वैकल्पिक। उदाहरण: बेटा, बेटी, डॉक्टर, मित्र।",
+            )}
             onChange={(event) => {
               const nextValue = event.target.value;
               setFormValues((prev) => ({ ...prev, relationship_label: nextValue }));
@@ -623,11 +847,15 @@ export function ContactsView({ onBackHome }: { onBackHome: () => void }) {
           />
 
           <TextField
-            label="Aliases (optional)"
+            label={t("contacts.aliasesLabel")}
             value={formValues.aliases}
             error={formErrors.aliases}
             disabled={isSaving}
-            helpText="Comma-separated nicknames or Hindi/Hinglish terms (up to 10)."
+            helpText={pickLocale(
+              uiLanguage,
+              "Optional. Comma-separated nicknames or Hindi/Hinglish terms (up to 10).",
+              "वैकल्पिक। कॉमा से अलग निकनेम या हिंदी/हिंग्लिश शब्द (अधिकतम 10)।",
+            )}
             onChange={(event) => {
               const nextValue = event.target.value;
               setFormValues((prev) => ({ ...prev, aliases: nextValue }));
@@ -636,12 +864,50 @@ export function ContactsView({ onBackHome }: { onBackHome: () => void }) {
             placeholder="beta, amma, dr meera"
           />
 
+          <TextField
+            label={t("contacts.pronunciationHintLabel")}
+            maxLength={120}
+            value={formValues.pronunciation_hint}
+            error={formErrors.pronunciation_hint}
+            disabled={isSaving}
+            helpText={pickLocale(
+              uiLanguage,
+              "Optional phonetic guide to improve voice command contact matching.",
+              "आवाज़ निर्देशों में संपर्क पहचान बेहतर बनाने के लिए वैकल्पिक उच्चारण संकेत।",
+            )}
+            onChange={(event) => {
+              const nextValue = event.target.value;
+              setFormValues((prev) => ({ ...prev, pronunciation_hint: nextValue }));
+              if (formErrors.pronunciation_hint) {
+                setFormErrors((prev) => ({ ...prev, pronunciation_hint: undefined }));
+              }
+            }}
+            placeholder={t("contacts.pronunciationHintPlaceholder")}
+          />
+
+          <label className={styles.checkboxLabel}>
+            <input
+              type="checkbox"
+              checked={formValues.allow_duplicate_aliases}
+              disabled={isSaving}
+              onChange={(event) =>
+                setFormValues((prev) => ({
+                  ...prev,
+                  allow_duplicate_aliases: event.target.checked,
+                }))
+              }
+            />
+            <span>{t("contacts.allowDuplicateAliases")}</span>
+          </label>
+
           <div className={styles.dialogActions}>
             <Button variant="secondary" onClick={closeFormDialog} disabled={isSaving}>
-              Cancel
+              {t("common.cancel")}
             </Button>
             <Button type="submit" variant="primary" loading={isSaving}>
-              {editingContact ? "Save changes" : "Save contact"}
+              {editingContact
+                ? pickLocale(uiLanguage, "Save changes", "बदलाव सहेजें")
+                : pickLocale(uiLanguage, "Save contact", "संपर्क सहेजें")}
             </Button>
           </div>
         </form>
@@ -650,32 +916,38 @@ export function ContactsView({ onBackHome }: { onBackHome: () => void }) {
       <Dialog
         open={Boolean(deletingContact)}
         onClose={closeDeleteDialog}
-        title="Delete contact"
+        title={t("contacts.deleteConfirmTitle")}
         dismissible={!isDeleting}
         returnFocusTo={() => searchInputRef.current}
         footer={
           <>
             <Button variant="secondary" onClick={closeDeleteDialog} disabled={isDeleting}>
-              Cancel
+              {t("common.cancel")}
             </Button>
             <Button variant="destructive" loading={isDeleting} onClick={handleConfirmDelete}>
-              Delete contact
+              {t("contacts.deleteButton")}
             </Button>
           </>
         }
       >
         {deleteError && (
-          <Alert variant="error" title="Could not delete contact">
+          <Alert
+            variant="error"
+            title={pickLocale(uiLanguage, "Could not delete contact", "संपर्क हटाया नहीं जा सका")}
+          >
             <p>{deleteError.message}</p>
             {deleteError.hint && <p>{deleteError.hint}</p>}
           </Alert>
         )}
         <p className={styles.deletePrompt}>
-          Are you sure you want to delete <strong>{deletingContact?.name}</strong>?
+          {t("contacts.deleteConfirmBody", { name: deletingContact?.name ?? "" })}
         </p>
         <p className={styles.deleteNote}>
-          This removes the contact from your saved directory. Future commands mentioning this person will no
-          longer resolve to this record.
+          {pickLocale(
+            uiLanguage,
+            "This removes the contact from your saved directory. Future commands mentioning this person will no longer resolve to this record.",
+            "यह संपर्क को आपकी सहेजी गई निर्देशिका से हटा देता है। भविष्य के निर्देशों में इस व्यक्ति का उल्लेख इस रिकॉर्ड से नहीं जुड़ेगा।",
+          )}
         </p>
       </Dialog>
     </div>
