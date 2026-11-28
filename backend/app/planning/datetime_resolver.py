@@ -15,16 +15,18 @@ _NUMBER_WORDS: dict[str, int] = {
     "ek": 1, "do": 2, "teen": 3, "char": 4, "chaar": 4, "paanch": 5, "panch": 5,
     "chhe": 6, "che": 6, "saat": 7, "sat": 7, "aath": 8, "ath": 8, "nau": 9,
     "das": 10, "gyarah": 11, "barah": 12,
+    "एक": 1, "दो": 2, "तीन": 3, "चार": 4, "पाँच": 5, "पांच": 5, "छह": 6, "छे": 6,
+    "सात": 7, "आठ": 8, "नौ": 9, "दस": 10, "ग्यारह": 11, "बारह": 12,
 }
 
 _WEEKDAYS: dict[str, int] = {
-    "monday": 0, "mon": 0, "somvar": 0, "somvaar": 0,
-    "tuesday": 1, "tue": 1, "tues": 1, "mangalvar": 1, "mangalvaar": 1,
-    "wednesday": 2, "wed": 2, "budhvar": 2, "budhvaar": 2,
-    "thursday": 3, "thu": 3, "thur": 3, "thurs": 3, "guruvar": 3, "guruvaar": 3, "brihaspativar": 3,
-    "friday": 4, "fri": 4, "shukravar": 4, "shukravaar": 4,
-    "saturday": 5, "sat": 5, "shanivar": 5, "shanivaar": 5,
-    "sunday": 6, "sun": 6, "ravivar": 6, "ravivaar": 6,
+    "monday": 0, "mon": 0, "somvar": 0, "somvaar": 0, "somwar": 0,
+    "tuesday": 1, "tue": 1, "tues": 1, "mangalvar": 1, "mangalvaar": 1, "mangalwar": 1,
+    "wednesday": 2, "wed": 2, "budhvar": 2, "budhvaar": 2, "budhwar": 2,
+    "thursday": 3, "thu": 3, "thur": 3, "thurs": 3, "guruvar": 3, "guruvaar": 3, "guruwar": 3, "veerwar": 3, "brihaspativar": 3,
+    "friday": 4, "fri": 4, "shukravar": 4, "shukravaar": 4, "shukrawar": 4,
+    "saturday": 5, "sat": 5, "shanivar": 5, "shanivaar": 5, "shaniwar": 5,
+    "sunday": 6, "sun": 6, "ravivar": 6, "ravivaar": 6, "raviwar": 6, "itwar": 6, "itwaar": 6,
 }
 
 _DEVANAGARI_WEEKDAYS: dict[str, int] = {
@@ -61,14 +63,14 @@ _FUTURE_ACTION_CUES = re.compile(
 
 _NEGATED_AM_RE = re.compile(
     r"\b(?:not\s+(?:in\s+the\s+)?(?:morning|a\.m\.|am)|"
-    r"(?:am|a\.m\.|morning|subah|savere|bhor)\s+nahi|"
+    r"(?:aaj|kal|today|tomorrow)?\s*(?:am|a\.m\.|morning|subah|savere|bhor)\s+(?:matlab\s+)?(?:(?:aaj|kal|today|tomorrow)\s+)?nahi|"
     r"nahi\s+(?:am|a\.m\.|morning|subah|savere))\b(?=\W|$)|"
     r"(?:सुबह|सवेरे)\s*नहीं|नहीं\s*(?:सुबह|सवेरे)",
     re.IGNORECASE,
 )
 _NEGATED_PM_RE = re.compile(
     r"\b(?:not\s+(?:in\s+the\s+|at\s+)?(?:evening|afternoon|night|p\.m\.|pm)|"
-    r"(?:pm|p\.m\.|evening|afternoon|night|shaam|sham|raat)\s+nahi|"
+    r"(?:aaj|kal|today|tomorrow)?\s*(?:pm|p\.m\.|evening|afternoon|night|shaam|sham|raat)\s+(?:matlab\s+)?(?:(?:aaj|kal|today|tomorrow)\s+)?nahi|"
     r"nahi\s+(?:pm|p\.m\.|evening|afternoon|night|shaam|sham|raat))\b(?=\W|$)|"
     r"(?:शाम|रात)\s*नहीं|नहीं\s*(?:शाम|रात)",
     re.IGNORECASE,
@@ -189,7 +191,7 @@ def _resolve_date_internal(
             return today - timedelta(days=2), False, False, False, None
         return today + timedelta(days=2), False, False, False, None
 
-    if re.search(r"\b(tomorrow|agla\s+din)\b", lower):
+    if re.search(r"\b(tomorrow|tommorow|tomorow|tommorrow|agla\s+din)\b", lower):
         return today + timedelta(days=1), False, False, False, None
 
     if re.search(r"\b(yesterday)\b", lower):
@@ -202,20 +204,20 @@ def _resolve_date_internal(
             return None, False, True, False, None
         return today + timedelta(days=1), False, False, False, None
 
-    if re.search(r"\b(today|aaj|aj)\b", lower) or "आज" in norm_text:
+    if re.search(r"\b(today|tonight|aaj|aj)\b", lower) or "आज" in norm_text:
         return today, False, False, False, None
 
     # Step 5: Weekdays (distinguish "this <weekday>" vs "next <weekday>" vs Devanagari)
     for name, wd in _WEEKDAYS.items():
-        m_wd = re.search(rf"\b(?:(this|coming|next)\s+)?{name}\b", lower)
+        m_wd = re.search(rf"\b(?:(this|coming|next|agle|agla)\s+)?{name}\b", lower)
         if m_wd:
             mod = (m_wd.group(1) or "").lower()
             days_ahead = (wd - today.weekday()) % 7
             if mod == "this" or mod == "coming":
                 # "this Monday" refers to the upcoming occurrence (or today if today matches)
                 return today + timedelta(days=days_ahead), False, False, False, None
-            if mod == "next":
-                # "next Monday" refers strictly to the occurrence after "this" (+7 days)
+            if mod in {"next", "agle", "agla"}:
+                # "next Monday" / "agle Somwar" refers strictly to the occurrence after "this" (+7 days)
                 return today + timedelta(days=days_ahead + 7), False, False, False, None
             if days_ahead == 0:
                 days_ahead = 7
@@ -327,6 +329,29 @@ def _resolve_time_internal(
         return 0, mm, "am", False, False, None
 
     word_pat = "|".join(_NUMBER_WORDS.keys())
+
+    # Step 1.4: Hindi/Hinglish fractional hours ("saade nau", "साढ़े 9", "sava 10", "paune 8")
+    frac_m = re.search(
+        rf"(?:^|\W)(saade|sadhe|saa?dhe|sava|sawaa|paune|साढ़े|सवा|पौने)\s+(\d{{1,2}}|{word_pat})(?=\W|$)",
+        cleaned_lower,
+    )
+    if frac_m:
+        kind = frac_m.group(1)
+        tok = frac_m.group(2)
+        hour = int(tok) if tok.isdigit() else _NUMBER_WORDS[tok]
+        if hour > 23 or hour == 0:
+            return None, None, None, False, True, f"Invalid hour '{hour}' in time expression."
+        if kind in {"saade", "sadhe", "saadhe", "साढ़े"}:
+            minute = 30
+        elif kind in {"sava", "sawaa", "सवा"}:
+            minute = 15
+        else:
+            minute = 45
+            hour = 12 if hour == 1 else hour - 1
+        if period_conflict:
+            return hour, minute, None, True, False, None
+        h24, m24, mer, ambig = _resolve_with_period_hint(hour, minute, period_hint)
+        return h24, m24, mer, ambig, False, None
 
     # Step 1.5: "half past X [am/pm]" before unit_match so "half past 8 pm" -> 20:30
     half_m = re.search(

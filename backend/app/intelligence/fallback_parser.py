@@ -50,17 +50,18 @@ _CANCEL_PLAN_RE = re.compile(
 )
 
 _CALENDAR_CUES = re.compile(
-    r"\b(calendar|appointment|meeting|schedule|event|doctor|clinic|dentist|hospital|interview|"
+    r"\b(calendar|calender|appointment|apointment|meeting|schedule|schedle|scedul\w*|event|doctor|clinic|dentist|hospital|interview|"
     r"checkup|check-up|consultation|standup(?!\s+comedy)|briefing|workshop|webinar|"
     r"(?:daily|team|client|weekly|morning)\s+(?:standup|sync)|"
-    r"(?:client|family|team|doctor|standup|sync)\s+call|call\s+with|"
-    r"(?:pharmacy|clinic|doctor|hospital|dentist|therapy|physio)\s+visit|"
-    r"(?:therapy|physio|training|study)\s+session)\b|"
-    r"कैलेंडर|मीटिंग|अपॉइंटमेंट|डॉक्टर|क्लीनिक|अस्पताल",
+    r"(?:client|family|team|doctor|standup|sync|parent[- ]teacher)\s+call|call\s+with|"
+    r"dental\s+cleaning|project\s+review|"
+    r"(?:pharmacy|clinic|doctor|hospital|dentist|therapy|physio(?:therapy)?|bank|temple|branch|site|office)\s+visit|"
+    r"(?:yoga|therapy|physio(?:therapy)?|training|study|dance|music)\s+(?:class|classes|session))\b|"
+    r"कैलेंडर|मीटिंग|अपॉइंटमेंट|डॉक्टर|क्लीनिक|अस्पताल|बैठक|फिजियोथेरेपी|दंत\s*चिकित्सक|योग\s*कक्षा|कक्षा|प्रोजेक्ट\s*समीक्षा|समीक्षा|सेमिनार|इंटरव्यू",
     re.IGNORECASE,
 )
 _REMINDER_CUES = re.compile(
-    r"\b(remind(?:er)?|yaad\s+dila(?:na|o|dena)?|alert|notify\s+me|ping\s+me|laga\s+dena|laga\s+do)\b|रिमाइंडर|याद",
+    r"\b(remin\w*|yaad\s+dila(?:na|o|dena)?|alert|notify\s+me|ping\s+(?:me|kar(?:na|o|\s+dena|\s+do)?)|laga\s+dena|laga\s+do)\b|रिमाइंडर|याद|अलर्ट",
     re.IGNORECASE,
 )
 _WHATSAPP_CUES = re.compile(
@@ -68,18 +69,18 @@ _WHATSAPP_CUES = re.compile(
     re.IGNORECASE,
 )
 _EMAIL_CUES = re.compile(
-    r"\b(e-?mail|mail\s+(?:kar|bhej|draft|send|to))\b|ईमेल",
+    r"\b(e-?mail|mail\s+(?:kar\w*|bhej\w*|likh\w*|draft\w*|send|to)|mail\b[^.]{0,30}\bdraft|draft\s+(?:an?\s+)?mail)\b|ईमेल",
     re.IGNORECASE,
 )
 _TASK_COMPLETE_CUES = re.compile(
     r"\b((?:mark|complete|finish|done)\s+(?:the\s+)?task|task\s+(?:complete|done|kar\s+do|ho\s+gaya))\b|"
-    r"टास्क\s*(?:पूरा|कम्प्लीट|खत्म)",
+    r"(?:टास्क|तास्क|काम)\s*(?:पूरा|कम्प्लीट|खत्म|हो\s*गया)",
     re.IGNORECASE,
 )
 _TASK_CREATE_CUES = re.compile(
-    r"\b(add\s+(?:a\s+)?task|create\s+(?:a\s+)?task|task\s+add|task\s+bana\s*(?:do|dena)?|task\s+likh\s*(?:do|dena)?|"
+    r"\b((?:add|create|note\s+down|write|make)\s+(?:a\s+|new\s+|two\s+|three\s+)?tasks?|task\s+add|task\s+bana\s*(?:do|dena)?|task\s+likh\s*(?:do|dena)?|"
     r"to-?do(?:\s+(?:add|bana\s*(?:do|dena)?))?|kaam\s+(?:add|bana\s*(?:do|dena)?))\b|"
-    r"(?:टास्क|काम)\s*(?:जोड़|बना|लिख)",
+    r"(?:टास्क|तास्क|काम)\s*(?:जोड़|बना|लिख|डाल)",
     re.IGNORECASE,
 )
 _ICS_CUES = re.compile(r"\b(\.ics|ics|icalendar|export\s+calendar)\b", re.IGNORECASE)
@@ -140,7 +141,7 @@ def _extract_negative_constraints(text: str) -> tuple[bool, bool, list[str]]:
     neg_wa_raw = bool(
         re.search(
             r"(?:whatsapp|wp|message|msg|bata)\s+(?:mat|nahi|na|don'?t|do\s+not)\b|"
-            r"\b(?:don'?t|do\s+not|no|without|mat|nahi)\s+(?:send\s+)?(?:a\s+)?(?:whatsapp|wp|message|msg)\b|"
+            r"\b(?:don'?t|do\s+not|no|without|mat|nahi)\s+(?:send(?:ing)?\s+)?(?:a\s+|an\s+|any\s+)?(?:whatsapp|wp|message|msg)\b|"
             r"(?:व्हाट्सएप|मैसेज)\s*(?:मत|नहीं)\s*(?:भेजना|करना)",
             lower,
         )
@@ -148,7 +149,7 @@ def _extract_negative_constraints(text: str) -> tuple[bool, bool, list[str]]:
     neg_email_raw = bool(
         re.search(
             r"(?:e-?mail|mail)\s+(?:mat|nahi|na|don'?t|do\s+not)\b|"
-            r"\b(?:don'?t|do\s+not|no|without|mat|nahi)\s+(?:send\s+)?(?:an?\s+)?(?:e-?mail|mail)\b|"
+            r"\b(?:don'?t|do\s+not|no|without|mat|nahi)\s+(?:send(?:ing)?\s+)?(?:an?\s+|any\s+)?(?:e-?mail|mail)\b|"
             r"ईमेल\s*(?:मत|नहीं)\s*(?:भेजना|करना)",
             lower,
         )
@@ -276,15 +277,17 @@ def _extract_recipient(
 
     stop_words = {
         "kal", "aaj", "parso", "subah", "shaam", "raat", "morning", "evening",
-        "calendar", "reminder", "email", "whatsapp", "message", "doctor", "appointment",
-        "meeting", "task", "usko", "isko", "unko", "unhe", "sab", "koi", "him", "her", "them",
-        "कल", "आज", "परसों", "सुबह", "शाम", "रात", "कैलेंडर", "रिमाइंडर", "ईमेल", "व्हाट्सएप", "मैसेज", "डॉक्टर",
+        "calendar", "reminder", "email", "mail", "whatsapp", "message", "doctor", "appointment",
+        "meeting", "task", "draft", "prepare", "write", "send", "kar", "karo", "karna",
+        "bhej", "bhejo", "bhejna", "note", "new", "without", "only", "just", "regarding",
+        "usko", "isko", "unko", "unhe", "sab", "koi", "him", "her", "them",
+        "कल", "आज", "परसों", "सुबह", "शाम", "रात", "कैलेंडर", "रिमाइंडर", "ईमेल", "व्हाट्सएप", "मैसेज", "डॉक्टर", "ड्राफ्ट",
     }
 
     # Check honorific + name first in Hindi or English ("Dr. Meera ko", "message Dr. Meera Nair", "डॉ. मीरा को")
     hon_pat = (
-        r"(?:^|\s)((?:dr|mr|mrs|ms|prof)\.?\s+[A-Za-z]+(?:\s+[A-Za-z]+)?)\s+(?:ko|to|ke\s+saath|with)\b|"
-        r"\b(?:inform|tell|message|whatsapp|email|mail|send\s+to|to)\s+((?:dr|mr|mrs|ms|prof)\.?\s+[A-Za-z]+(?:\s+[A-Za-z]+)?)\b|"
+        r"(?:^|\s)((?:dr|mr|mrs|ms|prof)\.?\s+[A-Za-z]+(?:\s+[A-Z][a-z]+)?)\s+(?:ko|to|ke\s+saath|with|without|about|regarding|for|par|on)\b|"
+        r"\b(?:inform|tell|message|whatsapp|email|mail|send\s+to|to)\s+((?:dr|mr|mrs|ms|prof)\.?\s+[A-Za-z]+(?:\s+[A-Z][a-z]+)?)\b|"
         r"((?:डॉ\.?\s+)[\u0900-\u097F]+(?:\s+[\u0900-\u097F]+)?)\s+(?:को|से)"
     )
     hon_m = re.search(hon_pat, pos_text, re.IGNORECASE)
@@ -487,14 +490,23 @@ def _try_parse_correction(
             )
         )
 
-    # Date update ("actually kal nahi, parso", "change date to Friday")
+    # Date update ("actually kal nahi, parso", "Kal nahi, agle Somwar ko shift kar do", "move it to Friday")
+    wd_tok = (
+        r"(?:today|tomorrow|aaj|kal|parso|parson|"
+        r"(?:(?:this|next|coming|agle|agla|is|अगले|अगला)\s+)?(?:"
+        r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
+        r"somwar|somvar|mangalwar|mangalvar|budhwar|budhvar|guruwar|guruvar|veerwar|"
+        r"shukrawar|shukravar|shaniwar|shanivar|ravivar|raviwar|"
+        r"सोमवार|मंगलवार|बुधवार|गुरुवार|शुक्रवार|शनिवार|रविवार)|\d{4}-\d{2}-\d{2})"
+    )
     date_corr_m = re.search(
-        r"(?:nahi|not)\s*,?\s*(today|tomorrow|aaj|kal|parso|parson|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{4}-\d{2}-\d{2})\b|"
-        r"\b(?:move|shift|change\s+(?:the\s+)?date)\s+(?:it\s+)?to\s+(today|tomorrow|parso|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{4}-\d{2}-\d{2})\b",
+        rf"(?:nahi|not|नहीं)\s*,?\s*({wd_tok})(?=\W|$)|"
+        rf"(?:move|shift|change\s+(?:the\s+)?date|reschedule)\s+(?:(?:it|the\s+(?:event|meeting|appointment))\s+)?to\s+({wd_tok})(?=\W|$)|"
+        rf"({wd_tok})\s+(?:ko|को)\s+(?:shift|move|badal|kar\s+do|कर|शिफ्ट)",
         pos_lower,
     )
     if date_corr_m:
-        expr = date_corr_m.group(1) or date_corr_m.group(2)
+        expr = date_corr_m.group(1) or date_corr_m.group(2) or date_corr_m.group(3)
         corrections.append(
             ProposedCorrection(
                 operation="update_date",
@@ -586,9 +598,9 @@ def parse_command_deterministic(
     if has_calendar and (has_email or has_whatsapp):
         explicit_schedule_verb = bool(
             re.search(
-                r"\b(calendar|schedule|book|add|create|set|jaana\s+hai|jana\s+hai|milna\s+hai)\b|"
-                r"(?:calendar|appointment|meeting|event|doctor|डॉक्टर|मीटिंग|अपॉइंटमेंट).{0,40}(?:\b(?:add|kar\s+do|kar\s+dena|karo|karna|rakh)\b|ऐड|एड|जोड़|बना|रख|करो|करें|डाल)|"
-                r"कैलेंडर|शेड्यूल|जोड़ें|जोड़|लगाएं|जाना\s+है|जानी\s+है|पहुँचना\s+है|मिलना\s+है",
+                r"\b(calendar|calender|schedule|schedle|book|add|create|set|put|rakh|daal|dal|jaana\s+hai|jana\s+hai|milna\s+hai)\b|"
+                r"(?:calendar|calender|appointment|apointment|meeting|event|briefing|session|visit|class|doctor|डॉक्टर|मीटिंग|अपॉइंटमेंट|बैठक|समीक्षा).{0,40}(?:\b(?:add|kar\s+do|kar\s+dena|karo|karna|rakh|daal|dal|book|put)\b|ऐड|एड|जोड़|बना|रख|करो|करें|डाल)|"
+                r"कैलेंडर|शेड्यूल|जोड़|लगाएं|जाना\s+है|जानी\s+है|पहुँचना\s+है|मिलना\s+है|डाल\s+(?:दो|देना)",
                 command_clause,
                 re.IGNORECASE,
             )

@@ -216,7 +216,7 @@ def main() -> int:
         "--model", str(model_path),
         "--host", "127.0.0.1",
         "--port", "8090",
-        "--ctx-size", "1024",
+        "--ctx-size", "2048",
         "--parallel", "1",
         "--threads", "6",
         "--threads-batch", "8",
@@ -248,8 +248,8 @@ def main() -> int:
                 llm_base_url="http://127.0.0.1:8090",
                 llm_model_name="LFM3-1.7B-Q4_K_M.gguf",
                 llm_timeout_seconds=30.0,
-                llm_max_tokens=512,
-                llm_context_size=1024,
+                llm_max_tokens=600,
+                llm_context_size=2048,
                 enable_deterministic_fast_path=False,
             )
         )
@@ -259,8 +259,8 @@ def main() -> int:
                 llm_base_url="http://127.0.0.1:8090",
                 llm_model_name="LFM3-1.7B-Q4_K_M.gguf",
                 llm_timeout_seconds=30.0,
-                llm_max_tokens=512,
-                llm_context_size=1024,
+                llm_max_tokens=600,
+                llm_context_size=2048,
                 enable_deterministic_fast_path=True,
             )
         )

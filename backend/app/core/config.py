@@ -52,8 +52,8 @@ class Settings(BaseSettings):
     llm_model_name: str = "LFM3-1.7B-Q4_K_M.gguf"
     llm_model_path: str = "./models/llm/LFM3-1.7B-Q4_K_M.gguf"
     llm_timeout_seconds: float = 25.0
-    llm_max_tokens: int = 512
-    llm_context_size: int = 1024
+    llm_max_tokens: int = 600
+    llm_context_size: int = 2048
     enable_deterministic_fast_path: bool = True
 
     # Resource & Security Bounds
