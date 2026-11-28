@@ -73,7 +73,7 @@ class _ImportPreferences(_ImportStrictModel):
     input_language: str = Field(default="auto", min_length=1, max_length=16)
     assisted_mode: bool = False
     onboarding_completed: bool = False
-    default_reminder_offset_minutes: int = Field(default=60, ge=0, le=10080)
+    default_reminder_offset_minutes: int | None = Field(default=None, ge=0, le=10080)
     default_event_duration_minutes: int = Field(default=60, ge=5, le=1440)
     briefing_on_startup: bool = False
 

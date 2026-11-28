@@ -104,10 +104,18 @@ def evaluate_action_policy(
         if not raw_params.get("start_at_utc") or raw_params.get("date_missing") or raw_params.get("time_ambiguous"):
             if "start_at_utc" not in missing_fields:
                 missing_fields.append("start_at_utc")
+    elif action.action_type == ActionType.CALENDAR_RESCHEDULE.value:
+        if not raw_params.get("new_start_at_utc"):
+            if "new_start_at_utc" not in missing_fields:
+                missing_fields.append("new_start_at_utc")
     elif action.action_type == ActionType.REMINDER_CREATE.value:
         if (not raw_params.get("remind_at_utc") and raw_params.get("offset_minutes") is None) or raw_params.get("time_ambiguous"):
             if "remind_at_utc" not in missing_fields:
                 missing_fields.append("remind_at_utc")
+    elif action.action_type == ActionType.REMINDER_RESCHEDULE.value:
+        if not raw_params.get("new_remind_at_utc") and raw_params.get("offset_minutes") is None:
+            if "new_remind_at_utc" not in missing_fields:
+                missing_fields.append("new_remind_at_utc")
     elif action.action_type == ActionType.WHATSAPP_PREPARE.value:
         if not raw_params.get("phone_e164"):
             if "recipient" not in missing_fields:

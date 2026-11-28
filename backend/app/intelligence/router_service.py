@@ -9,6 +9,7 @@ from app.intelligence.fallback_parser import (
     _UNSUPPORTED_PATTERNS,
     _detect_language,
     _mask_quoted_spans,
+    parse_record_edit_intent,
 )
 from app.planning.datetime_resolver import resolve_datetime
 from app.schemas.intelligence import (
@@ -430,7 +431,7 @@ def _try_route_undo(unquoted: str, lang: str, has_active_plan: bool) -> RouterRe
 
 
 def _try_route_record_edit(
-    unquoted: str,
+    raw_text: str,
     lang: str,
     has_active_plan: bool,
     active_plan_summary: dict[str, Any] | None,
@@ -445,64 +446,46 @@ def _try_route_record_edit(
             if str(a.get("status") or "") not in _NON_PENDING_STATUSES
         }
 
-    # 1. task_reopen
-    m_reopen = (
-        re.search(r"\breopen\s+(?:the\s+|my\s+)?task\s+(.+)$", unquoted, re.IGNORECASE)
-        or re.search(r"\btask\s+(.+?)\s+(?:ko\s+)?(?:reopen|phir\s+se\s+open|dobara\s+kholo)\s*(?:karo|kar\s+do)?$", unquoted, re.IGNORECASE)
-        or re.search(r"\bmark\s+(?:the\s+|my\s+)?task\s+(.+?)\s+(?:as\s+)?pending$", unquoted, re.IGNORECASE)
+    parsed = parse_record_edit_intent(
+        raw_text,
+        has_active_plan=has_active_plan,
+        active_types=active_types,
     )
-    if m_reopen:
-        q = m_reopen.group(1).strip(" .?!")
+    if parsed is None:
+        return None
+
+    edit_type = parsed["edit_type"]
+    q = parsed["target_query"]
+
+    if edit_type == "task_reopen":
         return RouterResult(
             route_type="record_edit",
             language_detected=lang,  # type: ignore[arg-type]
             record_edit=RecordEditPayload(edit_type="task_reopen", target_query=q, timezone=tz_name),
             spoken_feedback=f"Reopening task '{q}'.",
         )
-
-    # 2. task_rename
-    m_rename = (
-        re.search(r"\brename\s+(?:the\s+|my\s+)?task\s+(.+?)\s+to\s+(.+)$", unquoted, re.IGNORECASE)
-        or re.search(r"\bchange\s+(?:the\s+|my\s+)?task\s+(.+?)\s+title\s+to\s+(.+)$", unquoted, re.IGNORECASE)
-        or re.search(r"\btask\s+(.+?)\s+(?:ka\s+naam|title)\s+(.+?)\s+(?:kar\s+do|karo|rakh\s+do)$", unquoted, re.IGNORECASE)
-    )
-    if m_rename:
-        old_q = m_rename.group(1).strip(" .?!'\"")
-        new_t = m_rename.group(2).strip(" .?!'\"")
+    if edit_type == "task_rename":
+        new_t = parsed["new_title"]
         return RouterResult(
             route_type="record_edit",
             language_detected=lang,  # type: ignore[arg-type]
             record_edit=RecordEditPayload(
                 edit_type="task_rename",
-                target_query=old_q,
+                target_query=q,
                 new_title=new_t,
                 timezone=tz_name,
             ),
-            spoken_feedback=f"Renaming task '{old_q}' to '{new_t}'.",
+            spoken_feedback=f"Renaming task '{q}' to '{new_t}'.",
         )
-
-    # 3. reminder_cancel (avoid hijacking active-plan removal when active plan has an editable reminder without a specific stored query)
-    m_rem_cancel = (
-        re.search(r"\b(?:cancel|delete)\s+(?:my\s+|the\s+)?reminder\s+(?:for\s+|about\s+)?(.+)$", unquoted, re.IGNORECASE)
-        or re.search(r"\breminder\s+(.+?)\s+(?:ko\s+)?(?:cancel|hata\s+do|hatao)\s*(?:karo|kar\s+do)?$", unquoted, re.IGNORECASE)
-    )
-    if m_rem_cancel and "reminder_create" not in active_types:
-        q = m_rem_cancel.group(1).strip(" .?!'\"")
+    if edit_type == "reminder_cancel":
         return RouterResult(
             route_type="record_edit",
             language_detected=lang,  # type: ignore[arg-type]
             record_edit=RecordEditPayload(edit_type="reminder_cancel", target_query=q, timezone=tz_name),
             spoken_feedback=f"Cancelling reminder '{q}'.",
         )
-
-    # 4. reminder_reschedule
-    m_rem_resched = (
-        re.search(r"\breschedule\s+(?:my\s+|the\s+)?reminder\s+(?:for\s+|about\s+)?(.+?)\s+(?:to|for)\s+(.+)$", unquoted, re.IGNORECASE)
-        or re.search(r"\bmove\s+(?:my\s+|the\s+)?reminder\s+(?:for\s+|about\s+)?(.+?)\s+to\s+(.+)$", unquoted, re.IGNORECASE)
-    )
-    if m_rem_resched and "reminder_create" not in active_types:
-        q = m_rem_resched.group(1).strip(" .?!'\"")
-        dt_expr = m_rem_resched.group(2).strip(" .?!")
+    if edit_type == "reminder_reschedule":
+        dt_expr = parsed["dt_expr"]
         payload = _build_reschedule_payload("reminder_reschedule", q, dt_expr, reference_now_utc, tz_name)
         return RouterResult(
             route_type="record_edit",
@@ -510,38 +493,15 @@ def _try_route_record_edit(
             record_edit=payload,
             spoken_feedback=f"Rescheduling reminder '{q}' to {dt_expr}.",
         )
-
-    # 5. calendar_reschedule (avoid hijacking active-plan correction on pronoun "it" or active editable event)
-    is_active_pronoun = bool(re.search(r"\b(?:reschedule|move|shift)\s+it\b", unquoted, re.IGNORECASE))
-    if not (has_active_plan and (is_active_pronoun or "calendar_create_event" in active_types)):
-        m_cal_resched = (
-            re.search(
-                r"\b(?:reschedule|move|shift)\s+(?:my\s+|the\s+)?(.+?)\s+(?:appointment|meeting|event)\s+(?:to|for)\s+(.+)$",
-                unquoted,
-                re.IGNORECASE,
-            )
-            or re.search(
-                r"\b(?:reschedule|move|shift)\s+(?:my\s+|the\s+)?(appointment|meeting|event)\s+(?:to|for)\s+(.+)$",
-                unquoted,
-                re.IGNORECASE,
-            )
-            or re.search(
-                r"\b(.+?)\s+(?:appointment|meeting|event)\s+ko\s+(.+?)\s+(?:par|pe|ko|mein)?\s*(?:shift|reschedule)\s*(?:karo|kar\s+do)?$",
-                unquoted,
-                re.IGNORECASE,
-            )
+    if edit_type == "calendar_reschedule":
+        dt_expr = parsed["dt_expr"]
+        payload = _build_reschedule_payload("calendar_reschedule", q, dt_expr, reference_now_utc, tz_name)
+        return RouterResult(
+            route_type="record_edit",
+            language_detected=lang,  # type: ignore[arg-type]
+            record_edit=payload,
+            spoken_feedback=f"Rescheduling '{q}' to {dt_expr}.",
         )
-        if m_cal_resched:
-            q = m_cal_resched.group(1).strip(" .?!'\"")
-            dt_expr = m_cal_resched.group(2).strip(" .?!")
-            payload = _build_reschedule_payload("calendar_reschedule", q, dt_expr, reference_now_utc, tz_name)
-            return RouterResult(
-                route_type="record_edit",
-                language_detected=lang,  # type: ignore[arg-type]
-                record_edit=payload,
-                spoken_feedback=f"Rescheduling '{q}' to {dt_expr}.",
-            )
-
     return None
 
 
@@ -764,7 +724,7 @@ def route_utterance(
             return undo_res
 
         edit_res = _try_route_record_edit(
-            unquoted=unquoted,
+            raw_text=raw,
             lang=lang,
             has_active_plan=has_active_plan,
             active_plan_summary=active_plan_summary,

@@ -169,7 +169,7 @@ def test_migration_0002_fresh_and_upgrade_with_existing_rows(tmp_path: Path):
             assert pref.input_language == "auto"
             assert pref.assisted_mode is False
             assert pref.onboarding_completed is False
-            assert pref.default_reminder_offset_minutes == 60
+            assert pref.default_reminder_offset_minutes is None
             assert pref.default_event_duration_minutes == 60
             assert pref.briefing_on_startup is False
 

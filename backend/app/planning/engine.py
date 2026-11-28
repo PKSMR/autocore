@@ -23,6 +23,8 @@ from app.persistence.models import (
     InstallationPreference,
     Plan,
     PlanRevision,
+    ReminderItem,
+    TaskItem,
     new_id,
 )
 from app.planning.datetime_resolver import (
@@ -113,7 +115,12 @@ def _format_local_time_only(dt: datetime, tz_name: str) -> str:
     return dt.astimezone(tz).strftime("%I:%M %p").lstrip("0")
 
 
-def _refresh_action_descriptions(action: ActionRecord, params: dict[str, Any], tz_name: str) -> None:
+def _refresh_action_descriptions(
+    action: ActionRecord,
+    params: dict[str, Any],
+    tz_name: str,
+    record_ctx: dict[str, Any] | None = None,
+) -> None:
     atype = action.action_type
     if atype == ActionType.CALENDAR_CREATE_EVENT.value:
         title = params.get("title", "Calendar Event")
@@ -123,6 +130,22 @@ def _refresh_action_descriptions(action: ActionRecord, params: dict[str, Any], t
             action.human_description = f"Create local calendar event '{title}' on {_format_local_dt(dt, tz_name)} ({params.get('duration_minutes', 60)} min)."
         else:
             action.human_description = f"Create local calendar event '{title}' (date/time needs clarification)."
+    elif atype == ActionType.CALENDAR_RESCHEDULE.value:
+        prev = (record_ctx or {}).get("previous") or {}
+        title = prev.get("title") or params.get("event_title_query") or params.get("event_id") or "Calendar Event"
+        action.human_title = f"Reschedule event: {title}"
+        if params.get("new_start_at_utc") and not params.get("time_ambiguous") and not params.get("date_missing"):
+            new_dt = _to_utc_dt(str(params["new_start_at_utc"]))
+            if prev.get("start_at_utc"):
+                prev_dt = _to_utc_dt(str(prev["start_at_utc"]))
+                action.human_description = (
+                    f"Reschedule calendar event '{title}' from {_format_local_dt(prev_dt, tz_name)} "
+                    f"to {_format_local_dt(new_dt, tz_name)}."
+                )
+            else:
+                action.human_description = f"Reschedule calendar event '{title}' to {_format_local_dt(new_dt, tz_name)}."
+        else:
+            action.human_description = f"Reschedule calendar event '{title}' (new date/time needs clarification)."
     elif atype == ActionType.REMINDER_CREATE.value:
         title = params.get("title", "Reminder")
         action.human_title = f"Set reminder: {title}"
@@ -132,6 +155,31 @@ def _refresh_action_descriptions(action: ActionRecord, params: dict[str, Any], t
             action.human_description = f"Set local reminder '{title}' for {_format_local_dt(dt, tz_name)}{offset_note}."
         else:
             action.human_description = f"Set local reminder '{title}' (time needs clarification)."
+    elif atype == ActionType.REMINDER_RESCHEDULE.value:
+        prev = (record_ctx or {}).get("previous") or {}
+        title = prev.get("title") or params.get("reminder_title_query") or params.get("reminder_id") or "Reminder"
+        action.human_title = f"Reschedule reminder: {title}"
+        if params.get("new_remind_at_utc") and not params.get("time_ambiguous") and not params.get("date_missing"):
+            new_dt = _to_utc_dt(str(params["new_remind_at_utc"]))
+            if prev.get("remind_at_utc"):
+                prev_dt = _to_utc_dt(str(prev["remind_at_utc"]))
+                action.human_description = (
+                    f"Reschedule reminder '{title}' from {_format_local_dt(prev_dt, tz_name)} "
+                    f"to {_format_local_dt(new_dt, tz_name)}."
+                )
+            else:
+                action.human_description = f"Reschedule reminder '{title}' to {_format_local_dt(new_dt, tz_name)}."
+        else:
+            action.human_description = f"Reschedule reminder '{title}' (new date/time needs clarification)."
+    elif atype == ActionType.REMINDER_CANCEL.value:
+        prev = (record_ctx or {}).get("previous") or {}
+        title = prev.get("title") or params.get("reminder_title_query") or params.get("reminder_id") or "Reminder"
+        prev_status = prev.get("status")
+        action.human_title = f"Cancel reminder: {title}"
+        if prev_status:
+            action.human_description = f"Cancel reminder '{title}' (previous status: {prev_status} -> proposed status: cancelled)."
+        else:
+            action.human_description = f"Cancel reminder '{title}'."
     elif atype == ActionType.TASK_CREATE.value:
         title = params.get("title", "Task")
         action.human_title = f"Create task: {title}"
@@ -140,6 +188,21 @@ def _refresh_action_descriptions(action: ActionRecord, params: dict[str, Any], t
         q = params.get("task_title_query") or params.get("task_id") or "task"
         action.human_title = f"Complete task: {q}"
         action.human_description = f"Mark task '{q}' as completed."
+    elif atype == ActionType.TASK_REOPEN.value:
+        prev = (record_ctx or {}).get("previous") or {}
+        title = prev.get("title") or params.get("task_title_query") or params.get("task_id") or "task"
+        prev_status = prev.get("status")
+        action.human_title = f"Reopen task: {title}"
+        if prev_status:
+            action.human_description = f"Reopen task '{title}' (previous status: {prev_status} -> proposed status: pending)."
+        else:
+            action.human_description = f"Reopen task '{title}' as pending."
+    elif atype == ActionType.TASK_RENAME.value:
+        prev = (record_ctx or {}).get("previous") or {}
+        old_title = prev.get("title") or params.get("task_title_query") or params.get("task_id") or "task"
+        new_title = params.get("new_title") or old_title
+        action.human_title = f"Rename task: {old_title} -> {new_title}"
+        action.human_description = f"Rename task from '{old_title}' to '{new_title}'."
     elif atype == ActionType.WHATSAPP_PREPARE.value:
         rec = params.get("recipient_name") or params.get("recipient_query") or "recipient"
         action.human_title = f"Prepare WhatsApp message for {rec}"
@@ -384,6 +447,83 @@ def _create_clarification_if_needed(
             )
         )
 
+    record_clr = params.get("record_clarification")
+    if isinstance(record_clr, dict) and record_clr.get("question"):
+        db.add(
+            ClarificationRecord(
+                plan_id=plan.id,
+                plan_version=plan.current_version,
+                action_id=action.id,
+                field_name=str(record_clr["field_name"]),
+                question=str(record_clr["question"])[:500],
+                options_json=json.dumps(record_clr.get("options") or []),
+                allowed_format=str(record_clr.get("allowed_format") or "choice"),
+                status="pending",
+            )
+        )
+
+    if atype == ActionType.CALENDAR_RESCHEDULE.value:
+        if params.get("date_missing") or not params.get("new_start_at_utc"):
+            note = params.get("ambiguity_note")
+            if params.get("time_ambiguous") and params.get("hour_hint") is not None:
+                h = int(params["hour_hint"])
+                m = int(params.get("minute_hint") or 0)
+                question = note or f"Should '{h}:{m:02d}' be in the morning (AM) or evening (PM)?"
+                options = [
+                    {"value": "am", "label": f"{h}:{m:02d} AM (Morning)"},
+                    {"value": "pm", "label": f"{h}:{m:02d} PM (Evening)"},
+                ]
+                field_name = "meridiem"
+            else:
+                question = note or f"What new date and time should '{params.get('event_title_query', 'this event')}' be rescheduled to?"
+                options = _build_date_time_clarification_options(params)
+                field_name = "start_at_utc"
+            db.add(
+                ClarificationRecord(
+                    plan_id=plan.id,
+                    plan_version=plan.current_version,
+                    action_id=action.id,
+                    field_name=field_name,
+                    question=question,
+                    options_json=json.dumps(options),
+                    allowed_format="choice_or_text",
+                    status="pending",
+                )
+            )
+    elif atype == ActionType.REMINDER_RESCHEDULE.value:
+        if params.get("date_missing") or not params.get("new_remind_at_utc"):
+            if params.get("time_ambiguous") and params.get("hour_hint") is not None:
+                h = int(params["hour_hint"])
+                m = int(params.get("minute_hint") or 0)
+                db.add(
+                    ClarificationRecord(
+                        plan_id=plan.id,
+                        plan_version=plan.current_version,
+                        action_id=action.id,
+                        field_name="meridiem",
+                        question=f"Time '{h}:{m:02d}' is ambiguous (AM or PM not specified).",
+                        options_json=json.dumps([
+                            {"value": "am", "label": f"{h}:{m:02d} AM (Morning)"},
+                            {"value": "pm", "label": f"{h}:{m:02d} PM (Evening)"},
+                        ]),
+                        allowed_format="choice_or_text",
+                        status="pending",
+                    )
+                )
+            else:
+                db.add(
+                    ClarificationRecord(
+                        plan_id=plan.id,
+                        plan_version=plan.current_version,
+                        action_id=action.id,
+                        field_name="reminder_offset_or_time",
+                        question=f"What new date and time should I reschedule '{params.get('reminder_title_query', 'this reminder')}' to?",
+                        options_json=json.dumps(_build_date_time_clarification_options(params)),
+                        allowed_format="choice_or_text",
+                        status="pending",
+                    )
+                )
+
 
 def _resolve_contact_fields_for_spec(db: Session, action_type: str, params: dict[str, Any]) -> dict[str, Any]:
     if action_type not in {ActionType.WHATSAPP_PREPARE.value, ActionType.EMAIL_DRAFT.value}:
@@ -478,13 +618,238 @@ def get_effective_preferences(db: Session) -> dict[str, Any]:
     prefs = db.scalars(select(InstallationPreference).limit(1)).first()
     tz_val, _ = resolve_effective_timezone(prefs=prefs, safe_default=settings.default_timezone)
     dur_val, _ = resolve_effective_duration_minutes(prefs=prefs, safe_default=settings.default_event_duration_minutes)
-    rem_val, _ = resolve_effective_reminder_offset(prefs=prefs, safe_default=60)
+    rem_val, _ = resolve_effective_reminder_offset(prefs=prefs, safe_default=None)
     return {
         "timezone": tz_val,
         "default_event_duration_minutes": dur_val,
         "default_reminder_offset_minutes": rem_val,
         "raw_prefs": prefs,
     }
+
+
+_RECORD_EDIT_ACTION_TYPES = frozenset({
+    ActionType.TASK_REOPEN.value,
+    ActionType.TASK_RENAME.value,
+    ActionType.CALENDAR_RESCHEDULE.value,
+    ActionType.REMINDER_RESCHEDULE.value,
+    ActionType.REMINDER_CANCEL.value,
+})
+
+
+def resolve_record_edit_target(
+    db: Session,
+    action_type: str,
+    params: dict[str, Any],
+    tz_name: str,
+) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
+    """Look up target TaskItem/CalendarEvent/ReminderItem, disambiguate if multiple match, and capture prev vs proposed."""
+    if action_type not in _RECORD_EDIT_ACTION_TYPES:
+        return params, None, None
+
+    if action_type in {ActionType.TASK_REOPEN.value, ActionType.TASK_RENAME.value}:
+        task_id = params.get("task_id")
+        query = str(params.get("task_title_query") or "").strip()
+        task: TaskItem | None = db.get(TaskItem, task_id) if task_id else None
+        if task is not None and task.status != "cancelled":
+            params["task_title_query"] = params.get("task_title_query") or task.title
+            ctx = {
+                "target_type": "task",
+                "target_id": task.id,
+                "previous": {"title": task.title, "status": task.status},
+                "proposed": {
+                    "title": params.get("new_title") or task.title,
+                    "status": "pending" if action_type == ActionType.TASK_REOPEN.value else task.status,
+                },
+            }
+            return params, ctx, None
+
+        if query:
+            candidates = list(
+                db.scalars(
+                    select(TaskItem)
+                    .where(TaskItem.status != "cancelled")
+                    .order_by(TaskItem.created_at.desc())
+                ).all()
+            )
+            ql = query.lower()
+            if action_type == ActionType.TASK_REOPEN.value:
+                comp = [
+                    t
+                    for t in candidates
+                    if t.status == "completed"
+                    and (ql in t.title.lower() or ql in {"task", "last task", "my task"})
+                ]
+                matches = comp if comp else [t for t in candidates if ql in t.title.lower()]
+            else:
+                matches = [t for t in candidates if ql in t.title.lower()]
+
+            if len(matches) == 1:
+                t = matches[0]
+                params["task_id"] = t.id
+                params["task_title_query"] = t.title
+                ctx = {
+                    "target_type": "task",
+                    "target_id": t.id,
+                    "previous": {"title": t.title, "status": t.status},
+                    "proposed": {
+                        "title": params.get("new_title") or t.title,
+                        "status": "pending" if action_type == ActionType.TASK_REOPEN.value else t.status,
+                    },
+                }
+                return params, ctx, None
+            if len(matches) > 1:
+                verb = "reopen" if action_type == ActionType.TASK_REOPEN.value else "rename"
+                clr = {
+                    "field_name": "task_id",
+                    "question": f"Multiple tasks match '{query}'. Which task should I {verb}?",
+                    "options": [
+                        {
+                            "value": t.id,
+                            "label": f"{t.title} ({t.status})",
+                            "description": t.description or f"Status: {t.status}",
+                        }
+                        for t in matches[:8]
+                    ],
+                    "allowed_format": "choice",
+                }
+                return params, None, clr
+        return params, None, None
+
+    if action_type == ActionType.CALENDAR_RESCHEDULE.value:
+        def _cal_ctx(ev: CalendarEvent) -> dict[str, Any]:
+            ev_s = _to_utc_dt(ev.start_at_utc)
+            ev_e = _to_utc_dt(ev.end_at_utc)
+            dur_mins = params.get("duration_minutes") or max(
+                5, min(1440, int((ev_e - ev_s).total_seconds() // 60) or 60)
+            )
+            params["duration_minutes"] = int(dur_mins)
+            if params.get("new_start_at_utc") and not params.get("new_end_at_utc"):
+                ns = _to_utc_dt(str(params["new_start_at_utc"]))
+                params["new_end_at_utc"] = (ns + timedelta(minutes=int(dur_mins))).isoformat()
+            return {
+                "target_type": "calendar_event",
+                "target_id": ev.id,
+                "previous": {
+                    "title": ev.title,
+                    "start_at_utc": ev_s.isoformat(),
+                    "end_at_utc": ev_e.isoformat(),
+                    "status": ev.status,
+                },
+                "proposed": {
+                    "title": ev.title,
+                    "start_at_utc": params.get("new_start_at_utc"),
+                    "end_at_utc": params.get("new_end_at_utc"),
+                    "duration_minutes": int(dur_mins),
+                },
+            }
+
+        event_id = params.get("event_id")
+        query = str(params.get("event_title_query") or "").strip()
+        ev: CalendarEvent | None = db.get(CalendarEvent, event_id) if event_id else None
+        if ev is not None and ev.status != "cancelled":
+            params["event_title_query"] = params.get("event_title_query") or ev.title
+            return params, _cal_ctx(ev), None
+
+        if query:
+            candidates = list(
+                db.scalars(
+                    select(CalendarEvent)
+                    .where(CalendarEvent.status != "cancelled")
+                    .order_by(CalendarEvent.start_at_utc)
+                ).all()
+            )
+            ql = query.lower()
+            matches = (
+                candidates
+                if ql in {"appointment", "meeting", "event", "calendar event"}
+                else [e for e in candidates if ql in e.title.lower()]
+            )
+            if len(matches) == 1:
+                ev = matches[0]
+                params["event_id"] = ev.id
+                params["event_title_query"] = ev.title
+                return params, _cal_ctx(ev), None
+            if len(matches) > 1:
+                clr = {
+                    "field_name": "event_id",
+                    "question": f"Multiple calendar events match '{query}'. Which event should I reschedule?",
+                    "options": [
+                        {
+                            "value": e.id,
+                            "label": f"{e.title} ({_format_local_dt(e.start_at_utc, tz_name)})",
+                            "description": e.location or "Local calendar event",
+                        }
+                        for e in matches[:8]
+                    ],
+                    "allowed_format": "choice",
+                }
+                return params, None, clr
+        return params, None, None
+
+    # reminder_reschedule & reminder_cancel
+    def _rem_ctx(rem: ReminderItem) -> dict[str, Any]:
+        rem_at = _to_utc_dt(rem.remind_at_utc)
+        return {
+            "target_type": "reminder",
+            "target_id": rem.id,
+            "previous": {
+                "title": rem.title,
+                "remind_at_utc": rem_at.isoformat(),
+                "status": rem.status,
+            },
+            "proposed": {
+                "title": rem.title,
+                "remind_at_utc": params.get("new_remind_at_utc"),
+                "status": "cancelled" if action_type == ActionType.REMINDER_CANCEL.value else "scheduled",
+            },
+        }
+
+    reminder_id = params.get("reminder_id")
+    query = str(params.get("reminder_title_query") or "").strip()
+    rem: ReminderItem | None = db.get(ReminderItem, reminder_id) if reminder_id else None
+    if rem is not None and rem.status != "cancelled":
+        params["reminder_title_query"] = params.get("reminder_title_query") or rem.title
+        return params, _rem_ctx(rem), None
+
+    if query:
+        candidates = list(
+            db.scalars(
+                select(ReminderItem)
+                .where(ReminderItem.status != "cancelled")
+                .order_by(ReminderItem.remind_at_utc)
+            ).all()
+        )
+        ql = query.lower()
+        sched = [
+            r
+            for r in candidates
+            if r.status == "scheduled"
+            and (ql in r.title.lower() or ql in {"reminder", "my reminder"})
+        ]
+        matches = sched if sched else [r for r in candidates if ql in r.title.lower()]
+        if len(matches) == 1:
+            rem = matches[0]
+            params["reminder_id"] = rem.id
+            params["reminder_title_query"] = rem.title
+            return params, _rem_ctx(rem), None
+        if len(matches) > 1:
+            verb = "cancel" if action_type == ActionType.REMINDER_CANCEL.value else "reschedule"
+            clr = {
+                "field_name": "reminder_id",
+                "question": f"Multiple reminders match '{query}'. Which reminder should I {verb}?",
+                "options": [
+                    {
+                        "value": r.id,
+                        "label": f"{r.title} ({_format_local_dt(r.remind_at_utc, tz_name)})",
+                        "description": f"Status: {r.status}",
+                    }
+                    for r in matches[:8]
+                ],
+                "allowed_format": "choice",
+            }
+            return params, None, clr
+
+    return params, None, None
 
 
 def check_plan_calendar_conflicts(
@@ -665,8 +1030,22 @@ def create_plan_from_intelligence(
         conflict_options = params.pop("conflict_options", None)
         uncertainty_prompt = params.pop("uncertainty_prompt", None)
         duration_explicit = params.pop("duration_explicit", None)
+        resched_date_missing = params.pop("date_missing", None) if spec.action_type in {
+            ActionType.CALENDAR_RESCHEDULE.value,
+            ActionType.REMINDER_RESCHEDULE.value,
+        } else None
+        resched_time_ambiguous = params.pop("time_ambiguous", None) if spec.action_type in {
+            ActionType.CALENDAR_RESCHEDULE.value,
+            ActionType.REMINDER_RESCHEDULE.value,
+        } else None
+        resched_ambiguity_note = params.pop("ambiguity_note", None) if spec.action_type in {
+            ActionType.CALENDAR_RESCHEDULE.value,
+            ActionType.REMINDER_RESCHEDULE.value,
+        } else None
         params.pop("conflict_warning", None)
         params.pop("conflicting_events", None)
+
+        params, record_ctx, record_clr = resolve_record_edit_target(db, spec.action_type, params, tz_name)
 
         # Apply preference precedence without ever overriding explicit user numbers
         if spec.action_type == ActionType.CALENDAR_CREATE_EVENT.value:
@@ -757,7 +1136,7 @@ def create_plan_from_intelligence(
             human_title=spec.human_title,
             human_description=spec.human_description,
         )
-        _refresh_action_descriptions(action, dumped_params, tz_name)
+        _refresh_action_descriptions(action, dumped_params, tz_name, record_ctx=record_ctx)
         db.add(action)
         db.flush()
 
@@ -773,6 +1152,14 @@ def create_plan_from_intelligence(
             clar_params["conflict_options"] = conflict_options
         if uncertainty_prompt is not None:
             clar_params["uncertainty_prompt"] = uncertainty_prompt
+        if resched_date_missing is not None:
+            clar_params["date_missing"] = resched_date_missing
+        if resched_time_ambiguous is not None:
+            clar_params["time_ambiguous"] = resched_time_ambiguous
+        if resched_ambiguity_note is not None:
+            clar_params["ambiguity_note"] = resched_ambiguity_note
+        if record_clr is not None:
+            clar_params["record_clarification"] = record_clr
         _create_clarification_if_needed(db, plan, action, clar_params)
 
     session.active_plan_id = plan.id
@@ -1104,6 +1491,12 @@ def _apply_single_correction(
                     dep_action_ids = [target_cal.id]
         elif spec.action_type == ActionType.REMINDER_CREATE.value:
             params["timezone"] = params.get("timezone") or plan.timezone
+            if params.get("offset_minutes") is None and target_cal is not None:
+                prefs = db.scalars(select(InstallationPreference).limit(1)).first()
+                if prefs is not None and getattr(prefs, "default_reminder_offset_minutes", None) is not None:
+                    eff_off, _ = resolve_effective_reminder_offset(prefs=prefs, safe_default=None)
+                    if eff_off is not None:
+                        params["offset_minutes"] = eff_off
             if target_cal is not None and not params.get("remind_at_utc"):
                 cal_p = json.loads(target_cal.params_json)
                 params["source_action_ref"] = target_cal.id
@@ -1469,7 +1862,7 @@ def patch_action_params(
     sanitized_new = {
         k: v
         for k, v in new_params.items()
-        if k not in {"conflict_warning", "conflicting_events", "explanation", "duration_explicit"}
+        if k not in {"conflict_warning", "conflicting_events", "explanation", "duration_explicit", "metadata"}
     }
     if not sanitized_new:
         raise ValidationDomainError("At least one editable parameter must be provided to update an action.")
@@ -1513,7 +1906,8 @@ def patch_action_params(
     action.params_json = json.dumps(dumped, sort_keys=True)
     action.params_hash = compute_params_hash(action.action_type, dumped)
     action.idempotency_key = f"{plan.id}:{action.id}:v{plan.current_version}"
-    _refresh_action_descriptions(action, dumped, plan.timezone)
+    _, record_ctx, _ = resolve_record_edit_target(db, action.action_type, dict(dumped), plan.timezone)
+    _refresh_action_descriptions(action, dumped, plan.timezone, record_ctx=record_ctx)
     invalidate_action_approvals(db, action.id, "Action parameters edited")
 
     now_utc = datetime.now(timezone.utc)

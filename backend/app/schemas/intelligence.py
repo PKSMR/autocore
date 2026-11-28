@@ -14,9 +14,14 @@ class ProposedActionSpec(StrictSchema):
     action_type: Literal[
         "calendar_create_event",
         "calendar_export_ics",
+        "calendar_reschedule",
         "task_create",
         "task_complete",
+        "task_reopen",
+        "task_rename",
         "reminder_create",
+        "reminder_reschedule",
+        "reminder_cancel",
         "whatsapp_prepare",
         "email_draft",
     ]

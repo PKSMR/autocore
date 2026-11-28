@@ -948,9 +948,12 @@ class IntelligenceService:
             active_plan_summary=active_plan_summary,
         )
 
-        # Fast Path 3: Conflicting / uncertain intentions trigger clarification deterministically
+        # Fast Path 3: Conflicting / uncertain intentions or Stage B record edits stay deterministic
         if det_check.kind == "new_plan" and any(
-            "conflict_options" in a.params or "uncertainty_prompt" in a.params for a in det_check.actions
+            "conflict_options" in a.params
+            or "uncertainty_prompt" in a.params
+            or a.action_type in {"task_reopen", "task_rename", "calendar_reschedule", "reminder_reschedule", "reminder_cancel"}
+            for a in det_check.actions
         ):
             return det_check
 

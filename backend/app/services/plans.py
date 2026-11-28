@@ -11,10 +11,13 @@ from app.core.errors import NotFoundError, StalePlanVersionError, ValidationDoma
 from app.core.security import sanitize_single_line_text
 from app.persistence.models import (
     ActionRecord,
+    CalendarEvent,
     ClarificationRecord,
     Contact,
     Plan,
     PlanRevision,
+    ReminderItem,
+    TaskItem,
 )
 from app.planning.datetime_resolver import (
     apply_meridiem,
@@ -23,11 +26,13 @@ from app.planning.datetime_resolver import (
     resolve_datetime,
 )
 from app.planning.engine import (
+    _RECORD_EDIT_ACTION_TYPES,
     _format_revision_summary,
     _propagate_downstream_dependencies,
     _refresh_action_descriptions,
     check_plan_calendar_conflicts,
     recompute_plan_states,
+    resolve_record_edit_target,
 )
 from app.policy.engine import invalidate_action_approvals
 from app.schemas.actions import ActionStatus, ActionType, compute_params_hash, validate_action_params
@@ -334,20 +339,54 @@ def serialize_plan(plan: Plan) -> PlanResponse:
         else {}
     )
     actions_by_id = {a.id: a for a in plan.actions}
+    plan_explanation = build_plan_explanation(plan, db=session_obj)
 
     actions_out: list[ActionResponseItem] = []
+    plan_conflicts: list[dict[str, Any]] = []
     for a in sorted(plan.actions, key=lambda x: x.execution_order):
         params_out = json.loads(a.params_json)
         conflict_info = conflicts_by_id.get(a.id)
+        conflict_warning: str | None = None
+        action_conflicts: list[dict[str, Any]] = []
         if conflict_info:
-            params_out["conflict_warning"] = conflict_info["conflict_warning"]
-            params_out["conflicting_events"] = conflict_info["conflicting_events"]
-        params_out["explanation"] = build_action_explanation(
+            conflict_warning = conflict_info["conflict_warning"]
+            action_conflicts = list(conflict_info["conflicting_events"])
+            params_out["conflict_warning"] = conflict_warning
+            params_out["conflicting_events"] = action_conflicts
+            plan_conflicts.append(
+                {
+                    "action_id": a.id,
+                    "action_type": a.action_type,
+                    "conflict_warning": conflict_warning,
+                    "conflicting_events": action_conflicts,
+                }
+            )
+        explanation_dict = build_action_explanation(
             a,
             actions_by_id,
             plan.timezone,
             conflict_info=conflict_info,
         )
+        params_out["explanation"] = explanation_dict
+
+        res_payload = json.loads(a.result_payload_json) if a.result_payload_json else None
+        action_metadata: dict[str, Any] = {}
+        if a.action_type in _RECORD_EDIT_ACTION_TYPES and session_obj is not None:
+            if a.status == ActionStatus.COMPLETED.value and res_payload:
+                action_metadata["record_edit"] = {
+                    "target_type": (
+                        "task"
+                        if a.action_type in {ActionType.TASK_REOPEN.value, ActionType.TASK_RENAME.value}
+                        else ("calendar_event" if a.action_type == ActionType.CALENDAR_RESCHEDULE.value else "reminder")
+                    ),
+                    "target_id": a.external_ref,
+                    "result": res_payload,
+                }
+            else:
+                _, record_ctx, _ = resolve_record_edit_target(session_obj, a.action_type, dict(params_out), plan.timezone)
+                if record_ctx is not None:
+                    action_metadata["record_edit"] = record_ctx
+
         actions_out.append(
             ActionResponseItem(
                 id=a.id,
@@ -371,9 +410,13 @@ def serialize_plan(plan: Plan) -> PlanResponse:
                 human_title=a.human_title,
                 human_description=a.human_description,
                 result_summary=a.result_summary,
-                result_payload=json.loads(a.result_payload_json) if a.result_payload_json else None,
+                result_payload=res_payload,
                 error_code=a.error_code,
                 error_message=a.error_message,
+                conflicts=action_conflicts,
+                conflict_warning=conflict_warning,
+                explanation=explanation_dict,
+                metadata=action_metadata,
                 created_at=a.created_at,
                 updated_at=a.updated_at,
             )
@@ -408,6 +451,8 @@ def serialize_plan(plan: Plan) -> PlanResponse:
         actions=actions_out,
         pending_clarifications=clarifications_out,
         spoken_summary=build_spoken_summary(plan),
+        conflicts=plan_conflicts,
+        explanation=plan_explanation,
         created_at=plan.created_at,
         updated_at=plan.updated_at,
     )
@@ -563,7 +608,35 @@ def resolve_clarification(
     tz = get_zoneinfo(plan.timezone)
     now_utc = datetime.now(timezone.utc)
 
-    if clr.field_name == "contact_id":
+    if clr.field_name == "task_id":
+        task = db.get(TaskItem, raw_answer)
+        if task is None or task.status == "cancelled":
+            raise ValidationDomainError("Selected task was not found. Please pick a listed task.")
+        params["task_id"] = task.id
+        params["task_title_query"] = task.title
+
+    elif clr.field_name == "event_id":
+        ev = db.get(CalendarEvent, raw_answer)
+        if ev is None or ev.status == "cancelled":
+            raise ValidationDomainError("Selected calendar event was not found. Please pick a listed event.")
+        params["event_id"] = ev.id
+        params["event_title_query"] = ev.title
+        if action.action_type == ActionType.CALENDAR_RESCHEDULE.value and params.get("new_start_at_utc") and not params.get("new_end_at_utc"):
+            ev_s = ev.start_at_utc.replace(tzinfo=timezone.utc) if ev.start_at_utc.tzinfo is None else ev.start_at_utc.astimezone(timezone.utc)
+            ev_e = ev.end_at_utc.replace(tzinfo=timezone.utc) if ev.end_at_utc.tzinfo is None else ev.end_at_utc.astimezone(timezone.utc)
+            dur = params.get("duration_minutes") or max(5, min(1440, int((ev_e - ev_s).total_seconds() // 60) or 60))
+            params["duration_minutes"] = int(dur)
+            ns = datetime.fromisoformat(str(params["new_start_at_utc"]))
+            params["new_end_at_utc"] = (ns + timedelta(minutes=int(dur))).isoformat()
+
+    elif clr.field_name == "reminder_id":
+        rem = db.get(ReminderItem, raw_answer)
+        if rem is None or rem.status == "cancelled":
+            raise ValidationDomainError("Selected reminder was not found. Please pick a listed reminder.")
+        params["reminder_id"] = rem.id
+        params["reminder_title_query"] = rem.title
+
+    elif clr.field_name == "contact_id":
         contact = db.get(Contact, raw_answer)
         if contact is None:
             raise ValidationDomainError("Selected contact was not found. Please pick a listed contact.")
@@ -597,7 +670,14 @@ def resolve_clarification(
         mer = raw_answer.strip().lower()
         if mer not in {"am", "pm"}:
             raise ValidationDomainError("Please choose either 'am' or 'pm'.")
-        dt_field = "remind_at_utc" if action.action_type == ActionType.REMINDER_CREATE.value else "start_at_utc"
+        if action.action_type == ActionType.REMINDER_CREATE.value:
+            dt_field = "remind_at_utc"
+        elif action.action_type == ActionType.REMINDER_RESCHEDULE.value:
+            dt_field = "new_remind_at_utc"
+        elif action.action_type == ActionType.CALENDAR_RESCHEDULE.value:
+            dt_field = "new_start_at_utc"
+        else:
+            dt_field = "start_at_utc"
         existing_start = params.get(dt_field)
         if existing_start:
             dt_existing = datetime.fromisoformat(str(existing_start))
@@ -615,7 +695,11 @@ def resolve_clarification(
             if action.action_type == ActionType.CALENDAR_CREATE_EVENT.value:
                 params["end_at_utc"] = (new_utc + timedelta(minutes=int(params.get("duration_minutes") or 60))).isoformat()
                 params["date_missing"] = False
-            params["time_ambiguous"] = False
+                params["time_ambiguous"] = False
+            elif action.action_type == ActionType.CALENDAR_RESCHEDULE.value:
+                params["new_end_at_utc"] = (new_utc + timedelta(minutes=int(params.get("duration_minutes") or 60))).isoformat()
+            elif action.action_type == ActionType.REMINDER_CREATE.value:
+                params["time_ambiguous"] = False
         else:
             ref_utc = _plan_reference_utc(plan, now_utc)
             dt_res = resolve_datetime(plan.source_transcript, ref_utc, plan.timezone, fallback_meridiem=mer)
@@ -648,17 +732,24 @@ def resolve_clarification(
                         new_utc + timedelta(minutes=int(params.get("duration_minutes") or 60))
                     ).isoformat()
                     params["date_missing"] = False
-                params["time_ambiguous"] = False
+                    params["time_ambiguous"] = False
+                elif action.action_type == ActionType.CALENDAR_RESCHEDULE.value:
+                    params["new_end_at_utc"] = (
+                        new_utc + timedelta(minutes=int(params.get("duration_minutes") or 60))
+                    ).isoformat()
+                elif action.action_type == ActionType.REMINDER_CREATE.value:
+                    params["time_ambiguous"] = False
             else:
                 # Date was omitted in the original instruction: keep time_ambiguous=False and ask for the date explicitly
                 h12_disp = hour_24 % 12 or 12
                 t_label = f"{h12_disp}:{minute_val:02d} {mer.upper()}"
                 follow_up_field = (
                     "reminder_offset_or_time"
-                    if action.action_type == ActionType.REMINDER_CREATE.value
+                    if action.action_type in {ActionType.REMINDER_CREATE.value, ActionType.REMINDER_RESCHEDULE.value}
                     else "start_at_utc"
                 )
-                params["time_ambiguous"] = False
+                if action.action_type in {ActionType.CALENDAR_CREATE_EVENT.value, ActionType.REMINDER_CREATE.value}:
+                    params["time_ambiguous"] = False
                 if action.action_type == ActionType.CALENDAR_CREATE_EVENT.value:
                     params["date_missing"] = True
                 plan.clarifications.append(
@@ -667,7 +758,7 @@ def resolve_clarification(
                         plan_version=plan.current_version + 1,
                         action_id=action.id,
                         field_name=follow_up_field,
-                        question=f"What date should '{params.get('title', 'this action')}' at {t_label} be scheduled for?",
+                        question=f"What date should '{params.get('title') or params.get('event_title_query') or params.get('reminder_title_query') or 'this action'}' at {t_label} be scheduled for?",
                         options_json=json.dumps([
                             {"value": f"today {t_label.lower()}", "label": f"Today at {t_label}"},
                             {"value": f"tomorrow {t_label.lower()}", "label": f"Tomorrow at {t_label}"},
@@ -707,13 +798,19 @@ def resolve_clarification(
                     dt_res.ambiguity_note or "Please provide a clear date and time (e.g., 'tomorrow 10 AM')."
                 )
             chosen_utc = dt_res.start_at_utc
-        params["start_at_utc"] = chosen_utc.isoformat()
-        params["end_at_utc"] = (
-            chosen_utc + timedelta(minutes=int(params.get("duration_minutes") or 60))
-        ).isoformat()
-        params["date_missing"] = False
-        params["time_ambiguous"] = False
-        params["ambiguity_note"] = None
+        if action.action_type == ActionType.CALENDAR_RESCHEDULE.value:
+            params["new_start_at_utc"] = chosen_utc.isoformat()
+            params["new_end_at_utc"] = (
+                chosen_utc + timedelta(minutes=int(params.get("duration_minutes") or 60))
+            ).isoformat()
+        else:
+            params["start_at_utc"] = chosen_utc.isoformat()
+            params["end_at_utc"] = (
+                chosen_utc + timedelta(minutes=int(params.get("duration_minutes") or 60))
+            ).isoformat()
+            params["date_missing"] = False
+            params["time_ambiguous"] = False
+            params["ambiguity_note"] = None
 
     elif clr.field_name == "reminder_offset_or_time":
         raw_clean = raw_answer.strip()
@@ -747,8 +844,11 @@ def resolve_clarification(
                 raise ValidationDomainError(
                     dt_res.ambiguity_note or "Please provide an offset in minutes (e.g. 30) or a clear date and time."
                 )
-            params["remind_at_utc"] = dt_res.start_at_utc.isoformat()
-            params["time_ambiguous"] = False
+            if action.action_type == ActionType.REMINDER_RESCHEDULE.value:
+                params["new_remind_at_utc"] = dt_res.start_at_utc.isoformat()
+            else:
+                params["remind_at_utc"] = dt_res.start_at_utc.isoformat()
+                params["time_ambiguous"] = False
 
     elif clr.field_name == "intent_confirmation":
         choice = raw_answer.strip().lower()
@@ -801,7 +901,8 @@ def resolve_clarification(
     action.params_json = json.dumps(dumped, sort_keys=True)
     action.params_hash = compute_params_hash(action.action_type, dumped)
     action.idempotency_key = f"{plan.id}:{action.id}:v{plan.current_version}"
-    _refresh_action_descriptions(action, dumped, plan.timezone)
+    _, record_ctx, _ = resolve_record_edit_target(db, action.action_type, dict(dumped), plan.timezone)
+    _refresh_action_descriptions(action, dumped, plan.timezone, record_ctx=record_ctx)
     invalidate_action_approvals(db, action.id, "Resolved clarification")
     _propagate_downstream_dependencies(db, plan, action)
 

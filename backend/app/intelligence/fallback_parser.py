@@ -1141,6 +1141,202 @@ def _try_parse_correction(
     return None
 
 
+def _restore_quoted_capture(value: str, quoted: list[str]) -> str:
+    """Restore masked quoted placeholders cleanly for entity queries/titles."""
+    restored = value
+    for idx, q in enumerate(quoted):
+        inner = q[1:-1].strip() if len(q) >= 2 else q
+        restored = restored.replace(f"__QUOTED_{idx}__", inner)
+    return re.sub(r"\s+", " ", restored).strip(" .?!'\"“”")
+
+
+def parse_record_edit_intent(
+    raw_text: str,
+    *,
+    has_active_plan: bool = False,
+    active_types: set[str] | None = None,
+) -> dict[str, str] | None:
+    """Extract deterministic record-edit intent (5 Stage B record-edit types) without quoted-text hijacking."""
+    unquoted, quoted = _mask_quoted_spans(raw_text)
+    unquoted = re.sub(r"\s+", " ", unquoted).strip()
+    if not unquoted:
+        return None
+    active_set = active_types or set()
+
+    # 1. task_reopen
+    m_reopen = (
+        re.search(r"\breopen\s+(?:the\s+|my\s+)?task\s+(.+)$", unquoted, re.IGNORECASE)
+        or re.search(r"\btask\s+(.+?)\s+(?:ko\s+)?(?:reopen|phir\s+se\s+open|dobara\s+kholo)\s*(?:karo|kar\s+do)?$", unquoted, re.IGNORECASE)
+        or re.search(r"\bmark\s+(?:the\s+|my\s+)?task\s+(.+?)\s+(?:as\s+)?pending$", unquoted, re.IGNORECASE)
+        or re.search(r"(?:टास्क|तास्क)\s+(.+?)\s+(?:को\s+)?(?:दोबारा\s+खोलो|फिर\s+से\s+खोलो|रीओपन\s+करो)$", unquoted)
+    )
+    if m_reopen:
+        q = _restore_quoted_capture(m_reopen.group(1), quoted)
+        if q:
+            return {"edit_type": "task_reopen", "target_query": q}
+
+    # 2. task_rename
+    m_rename = (
+        re.search(r"\brename\s+(?:the\s+|my\s+)?task\s+(.+?)\s+to\s+(.+)$", unquoted, re.IGNORECASE)
+        or re.search(r"\bchange\s+(?:the\s+|my\s+)?task\s+(.+?)\s+title\s+to\s+(.+)$", unquoted, re.IGNORECASE)
+        or re.search(r"\btask\s+(.+?)\s+(?:ka\s+naam|title)\s+(.+?)\s+(?:kar\s+do|karo|rakh\s+do)$", unquoted, re.IGNORECASE)
+    )
+    if m_rename:
+        old_q = _restore_quoted_capture(m_rename.group(1), quoted)
+        new_t = _restore_quoted_capture(m_rename.group(2), quoted)
+        if old_q and new_t:
+            return {"edit_type": "task_rename", "target_query": old_q, "new_title": new_t}
+
+    # 3. reminder_cancel
+    m_rem_cancel = (
+        re.search(r"\b(?:cancel|delete)\s+(?:my\s+|the\s+)?reminder\s+(?:for\s+|about\s+)?(.+)$", unquoted, re.IGNORECASE)
+        or re.search(r"\breminder\s+(.+?)\s+(?:ko\s+)?(?:cancel|hata\s+do|hatao)\s*(?:karo|kar\s+do)?$", unquoted, re.IGNORECASE)
+        or re.search(r"रिमाइंडर\s+(.+?)\s+(?:को\s+)?(?:कैंसल|रद्द|हटा)\s*(?:करो|दो)?$", unquoted)
+    )
+    if m_rem_cancel and "reminder_create" not in active_set:
+        q = _restore_quoted_capture(m_rem_cancel.group(1), quoted)
+        if q:
+            return {"edit_type": "reminder_cancel", "target_query": q}
+
+    # 4. reminder_reschedule
+    m_rem_resched = (
+        re.search(r"\breschedule\s+(?:my\s+|the\s+)?reminder\s+(?:for\s+|about\s+)?(.+?)\s+(?:to|for)\s+(.+)$", unquoted, re.IGNORECASE)
+        or re.search(r"\bmove\s+(?:my\s+|the\s+)?reminder\s+(?:for\s+|about\s+)?(.+?)\s+to\s+(.+)$", unquoted, re.IGNORECASE)
+    )
+    if m_rem_resched and "reminder_create" not in active_set:
+        q = _restore_quoted_capture(m_rem_resched.group(1), quoted)
+        dt_expr = _restore_quoted_capture(m_rem_resched.group(2), quoted)
+        if q and dt_expr:
+            return {"edit_type": "reminder_reschedule", "target_query": q, "dt_expr": dt_expr}
+
+    # 5. calendar_reschedule
+    is_active_pronoun = bool(re.search(r"\b(?:reschedule|move|shift)\s+it\b", unquoted, re.IGNORECASE))
+    if not (has_active_plan and (is_active_pronoun or "calendar_create_event" in active_set)):
+        m_cal_resched = (
+            re.search(
+                r"\b(?:reschedule|move|shift)\s+(?:my\s+|the\s+)?(.+?)\s+(?:appointment|meeting|event)\s+(?:to|for)\s+(.+)$",
+                unquoted,
+                re.IGNORECASE,
+            )
+            or re.search(
+                r"\b(?:reschedule|move|shift)\s+(?:my\s+|the\s+)?(appointment|meeting|event)\s+(?:to|for)\s+(.+)$",
+                unquoted,
+                re.IGNORECASE,
+            )
+            or re.search(
+                r"\b(.+?)\s+(?:appointment|meeting|event)\s+ko\s+(.+?)\s+(?:par|pe|ko|mein)?\s*(?:shift|reschedule)\s*(?:karo|kar\s+do)?$",
+                unquoted,
+                re.IGNORECASE,
+            )
+        )
+        if m_cal_resched:
+            q = _restore_quoted_capture(m_cal_resched.group(1), quoted)
+            dt_expr = _restore_quoted_capture(m_cal_resched.group(2), quoted)
+            if q and dt_expr:
+                return {"edit_type": "calendar_reschedule", "target_query": q, "dt_expr": dt_expr}
+
+    return None
+
+
+def _build_record_edit_spec(
+    parsed: dict[str, str],
+    reference_now_utc: datetime,
+    tz_name: str,
+) -> ProposedActionSpec:
+    edit_type = parsed["edit_type"]
+    q = parsed["target_query"]
+    if edit_type == "task_reopen":
+        return ProposedActionSpec(
+            ref_id="act_task_reopen",
+            action_type="task_reopen",
+            params={"task_title_query": q},
+            human_title=f"Reopen task: {q}",
+            human_description=f"Reopen task matching '{q}' as pending.",
+        )
+    if edit_type == "task_rename":
+        new_title = parsed["new_title"]
+        return ProposedActionSpec(
+            ref_id="act_task_rename",
+            action_type="task_rename",
+            params={"task_title_query": q, "new_title": new_title},
+            human_title=f"Rename task: {q} -> {new_title}",
+            human_description=f"Rename task matching '{q}' to '{new_title}'.",
+        )
+    if edit_type == "reminder_cancel":
+        return ProposedActionSpec(
+            ref_id="act_rem_cancel",
+            action_type="reminder_cancel",
+            params={"reminder_title_query": q},
+            human_title=f"Cancel reminder: {q}",
+            human_description=f"Cancel reminder matching '{q}'.",
+        )
+
+    dt_expr = parsed["dt_expr"]
+    dt_res = resolve_datetime(dt_expr, reference_now_utc, tz_name)
+    if dt_res.date_invalid or dt_res.time_invalid:
+        from app.core.errors import ValidationDomainError
+        raise ValidationDomainError(dt_res.invalid_reason or "Invalid date or time in reschedule command.")
+
+    if edit_type == "reminder_reschedule":
+        rem_params: dict = {
+            "reminder_title_query": q,
+            "new_remind_at_utc": None if (dt_res.dst_nonexistent or dt_res.time_ambiguous or dt_res.kal_ambiguous) else (dt_res.start_at_utc.isoformat() if dt_res.start_at_utc else None),
+            "timezone": dt_res.timezone,
+            "date_missing": dt_res.date_missing,
+            "time_ambiguous": dt_res.time_ambiguous or dt_res.kal_ambiguous,
+            "ambiguity_note": dt_res.ambiguity_note,
+        }
+        if dt_res.dst_options:
+            rem_params["conflict_options"] = dt_res.dst_options
+        if dt_res.time_ambiguous and dt_res.hour is not None:
+            rem_params["hour_hint"] = dt_res.hour
+            rem_params["minute_hint"] = dt_res.minute or 0
+        if dt_res.date_resolved is not None and dt_res.time_missing:
+            rem_params["date_hint"] = dt_res.date_resolved.isoformat()
+        if dt_res.date_missing and not dt_res.time_missing and not dt_res.time_ambiguous and dt_res.hour is not None:
+            rem_params["time_hint"] = f"{dt_res.hour:02d}:{dt_res.minute or 0:02d}"
+        return ProposedActionSpec(
+            ref_id="act_rem_resched",
+            action_type="reminder_reschedule",
+            params=rem_params,
+            human_title=f"Reschedule reminder: {q}",
+            human_description=f"Reschedule reminder matching '{q}' to {dt_expr}.",
+        )
+
+    # calendar_reschedule
+    dur_mins, dur_explicit = _extract_duration_minutes_with_flag(dt_expr)
+    cal_params: dict = {
+        "event_title_query": q,
+        "new_start_at_utc": None if (dt_res.dst_nonexistent or dt_res.time_ambiguous or dt_res.kal_ambiguous) else (dt_res.start_at_utc.isoformat() if dt_res.start_at_utc else None),
+        "new_end_at_utc": (
+            (dt_res.start_at_utc + timedelta(minutes=dur_mins)).isoformat()
+            if (dur_explicit and dt_res.start_at_utc and not dt_res.dst_nonexistent and not dt_res.time_ambiguous and not dt_res.kal_ambiguous)
+            else None
+        ),
+        "duration_minutes": dur_mins if dur_explicit else None,
+        "timezone": dt_res.timezone,
+        "date_missing": dt_res.date_missing,
+        "time_ambiguous": dt_res.time_ambiguous or dt_res.kal_ambiguous,
+        "ambiguity_note": dt_res.ambiguity_note,
+    }
+    if dt_res.dst_options:
+        cal_params["conflict_options"] = dt_res.dst_options
+    if dt_res.time_ambiguous and dt_res.hour is not None:
+        cal_params["hour_hint"] = dt_res.hour
+        cal_params["minute_hint"] = dt_res.minute or 0
+    if dt_res.date_resolved is not None and dt_res.time_missing:
+        cal_params["date_hint"] = dt_res.date_resolved.isoformat()
+    if dt_res.date_missing and not dt_res.time_missing and not dt_res.time_ambiguous and dt_res.hour is not None:
+        cal_params["time_hint"] = f"{dt_res.hour:02d}:{dt_res.minute or 0:02d}"
+    return ProposedActionSpec(
+        ref_id="act_cal_resched",
+        action_type="calendar_reschedule",
+        params=cal_params,
+        human_title=f"Reschedule event: {q}",
+        human_description=f"Reschedule calendar event matching '{q}' to {dt_expr}.",
+    )
+
+
 def parse_command_deterministic(
     text: str,
     reference_now_utc: datetime,
@@ -1168,6 +1364,32 @@ def parse_command_deterministic(
     correction_result = _try_parse_correction(text, active_plan_summary, known, tz_name=tz_name)
     if correction_result is not None:
         return correction_result
+
+    # Check Stage B record-edit intents (task_reopen, task_rename, calendar_reschedule, reminder_reschedule, reminder_cancel)
+    has_active_plan = bool(active_plan_summary and active_plan_summary.get("has_editable_actions"))
+    active_types = (
+        {
+            str(a.get("action_type"))
+            for a in (active_plan_summary.get("actions") or [])
+            if str(a.get("status") or "") not in {"completed", "awaiting_user_action", "cancelled", "executing", "unknown_outcome"}
+        }
+        if has_active_plan and active_plan_summary
+        else set()
+    )
+    record_edit_parsed = parse_record_edit_intent(
+        text,
+        has_active_plan=has_active_plan,
+        active_types=active_types,
+    )
+    if record_edit_parsed is not None:
+        edit_spec = _build_record_edit_spec(record_edit_parsed, reference_now_utc, tz_name)
+        return IntelligenceOutput(
+            kind="new_plan",
+            interpretation_mode="deterministic_fallback",
+            language_detected=lang,  # type: ignore[arg-type]
+            summary=f"Prepared record edit: {edit_spec.human_title}.",
+            actions=[edit_spec],
+        )
 
     neg_c = extract_negative_constraints_detailed(text)
     block_wa, block_email, excluded = neg_c.block_whatsapp, neg_c.block_email, neg_c.excluded_recipients
@@ -1488,6 +1710,10 @@ def is_high_confidence_fast_path(text: str, out: IntelligenceOutput) -> bool:
         if "conflict_options" in act.params or "uncertainty_prompt" in act.params:
             return False
         if act.action_type == "calendar_create_event" and act.params.get("date_missing"):
+            return False
+        if act.action_type == "calendar_reschedule" and (not act.params.get("new_start_at_utc") or act.params.get("date_missing") or act.params.get("time_ambiguous")):
+            return False
+        if act.action_type == "reminder_reschedule" and (not act.params.get("new_remind_at_utc") or act.params.get("date_missing") or act.params.get("time_ambiguous")):
             return False
         if act.action_type == "reminder_create" and not act.params.get("remind_at_utc") and act.params.get("offset_minutes") is None:
             return False

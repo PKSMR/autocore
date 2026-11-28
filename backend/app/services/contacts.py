@@ -278,7 +278,7 @@ def resolve_contact_by_query(db: Session, query: str) -> ContactResolutionResult
 
 
 def to_contact_response(contact: Contact) -> ContactResponse:
-    aliases, _ = parse_aliases_payload(contact.aliases_json)
+    aliases, hint = parse_aliases_payload(contact.aliases_json)
     return ContactResponse(
         id=contact.id,
         name=contact.name,
@@ -286,6 +286,7 @@ def to_contact_response(contact: Contact) -> ContactResponse:
         email=contact.email,
         relationship_label=contact.relationship_label,
         aliases=aliases,
+        pronunciation_hint=hint,
         is_demo=contact.is_demo,
         created_at=contact.created_at,
         updated_at=contact.updated_at,
@@ -300,6 +301,13 @@ def create_contact(db: Session, req: ContactCreateRequest) -> Contact:
     email = sanitize_single_line_text(str(req.email), 254).lower() if req.email else None
     rel = sanitize_single_line_text(req.relationship_label, 64) if req.relationship_label else None
     aliases = [sanitize_single_line_text(a, 64) for a in req.aliases if sanitize_single_line_text(a, 64)]
+    if aliases and not getattr(req, "allow_duplicate_aliases", False):
+        conflicts = find_duplicate_aliases(db, aliases)
+        if conflicts:
+            raise ValidationDomainError(
+                f"Alias '{conflicts[0]['alias']}' is already used by another contact ({conflicts[0]['conflicting_contact_name']}).",
+                details={"conflicts": conflicts},
+            )
 
     contact = Contact(
         name=name,
@@ -307,7 +315,7 @@ def create_contact(db: Session, req: ContactCreateRequest) -> Contact:
         phone_e164=phone_e164,
         email=email,
         relationship_label=rel,
-        aliases_json=json.dumps(aliases),
+        aliases_json=serialize_aliases_payload(aliases, getattr(req, "pronunciation_hint", None)),
         is_demo=req.is_demo,
     )
     db.add(contact)
@@ -331,9 +339,22 @@ def update_contact(db: Session, contact_id: str, req: ContactUpdateRequest) -> C
         contact.email = sanitize_single_line_text(str(req.email), 254).lower() if req.email else None
     if req.relationship_label is not None:
         contact.relationship_label = sanitize_single_line_text(req.relationship_label, 64) or None
+
+    existing_aliases, existing_hint = parse_aliases_payload(contact.aliases_json)
+    next_aliases = existing_aliases
     if req.aliases is not None:
-        _, existing_hint = parse_aliases_payload(contact.aliases_json)
-        contact.aliases_json = serialize_aliases_payload(req.aliases, existing_hint)
+        next_aliases = [sanitize_single_line_text(a, 64) for a in req.aliases if sanitize_single_line_text(a, 64)]
+        if next_aliases and not getattr(req, "allow_duplicate_aliases", False):
+            conflicts = find_duplicate_aliases(db, next_aliases, exclude_contact_id=contact.id)
+            if conflicts:
+                raise ValidationDomainError(
+                    f"Alias '{conflicts[0]['alias']}' is already used by another contact ({conflicts[0]['conflicting_contact_name']}).",
+                    details={"conflicts": conflicts},
+                )
+    hint_set = "pronunciation_hint" in getattr(req, "model_fields_set", set())
+    next_hint = req.pronunciation_hint if hint_set else existing_hint
+    if req.aliases is not None or hint_set:
+        contact.aliases_json = serialize_aliases_payload(next_aliases, next_hint)
     db.flush()
     return contact
 

@@ -41,7 +41,7 @@ class InstallationPreference(Base):
     input_language: Mapped[str] = mapped_column(String(16), default="auto", nullable=False)
     assisted_mode: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     onboarding_completed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    default_reminder_offset_minutes: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
+    default_reminder_offset_minutes: Mapped[int | None] = mapped_column(Integer, default=None, nullable=True)
     default_event_duration_minutes: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
     briefing_on_startup: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)

@@ -82,6 +82,8 @@ class ContactCreateRequest(StrictAPIModel):
     email: ValidatedEmail | None = None
     relationship_label: str | None = Field(default=None, max_length=64)
     aliases: list[str] = Field(default_factory=list, max_length=10)
+    pronunciation_hint: str | None = Field(default=None, max_length=120)
+    allow_duplicate_aliases: bool = False
     is_demo: bool = False
 
 
@@ -91,6 +93,8 @@ class ContactUpdateRequest(StrictAPIModel):
     email: ValidatedEmail | None = None
     relationship_label: str | None = Field(default=None, max_length=64)
     aliases: list[str] | None = Field(default=None, max_length=10)
+    pronunciation_hint: str | None = Field(default=None, max_length=120)
+    allow_duplicate_aliases: bool = False
 
 
 class ContactResponse(BaseModel):
@@ -100,6 +104,7 @@ class ContactResponse(BaseModel):
     email: str | None
     relationship_label: str | None
     aliases: list[str]
+    pronunciation_hint: str | None = None
     is_demo: bool
     created_at: UTCDatetime
     updated_at: UTCDatetime
@@ -177,6 +182,10 @@ class ActionResponseItem(BaseModel):
     result_payload: dict[str, Any] | None
     error_code: str | None
     error_message: str | None
+    conflicts: list[dict[str, Any]] = Field(default_factory=list)
+    conflict_warning: str | None = None
+    explanation: dict[str, Any] | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
     created_at: UTCDatetime
     updated_at: UTCDatetime
 
@@ -194,6 +203,8 @@ class PlanResponse(BaseModel):
     actions: list[ActionResponseItem]
     pending_clarifications: list[ClarificationResponseItem]
     spoken_summary: str
+    conflicts: list[dict[str, Any]] = Field(default_factory=list)
+    explanation: dict[str, Any] | None = None
     created_at: UTCDatetime
     updated_at: UTCDatetime
 
@@ -253,6 +264,7 @@ class CalendarEventResponse(BaseModel):
     location: str | None
     description: str | None
     ics_uid: str
+    status: str = "confirmed"
     created_at: UTCDatetime
 
 
@@ -311,6 +323,13 @@ class PreferencesResponse(BaseModel):
     text_scale: str
     reduced_motion: bool
     demo_mode_enabled: bool
+    ui_language: str = "en"
+    input_language: str = "auto"
+    assisted_mode: bool = False
+    onboarding_completed: bool = False
+    default_reminder_offset_minutes: int | None = None
+    default_event_duration_minutes: int = 60
+    briefing_on_startup: bool = False
 
 
 class PreferencesUpdateRequest(StrictAPIModel):
@@ -320,3 +339,179 @@ class PreferencesUpdateRequest(StrictAPIModel):
     text_scale: Literal["normal", "large", "xl"] | None = None
     reduced_motion: bool | None = None
     demo_mode_enabled: bool | None = None
+    ui_language: Literal["en", "hi", "hinglish"] | None = None
+    input_language: Literal["auto", "en", "hi", "hinglish"] | None = None
+    assisted_mode: bool | None = None
+    onboarding_completed: bool | None = None
+    default_reminder_offset_minutes: int | None = Field(default=None, ge=0, le=10080)
+    default_event_duration_minutes: int | None = Field(default=None, ge=5, le=1440)
+    briefing_on_startup: bool | None = None
+
+
+# --- Stage B Assistant Routing, Briefing, Templates, Undo, Portability, Conflicts ---
+
+
+class AssistantRouteRequest(StrictAPIModel):
+    text: str = Field(min_length=1, max_length=1000)
+    session_id: str | None = Field(default=None, max_length=32)
+    timezone: str | None = Field(default=None, max_length=64)
+    input_source: Literal["voice_stt", "wispr_flow", "manual_text"] = "manual_text"
+    force_new_plan: bool = False
+    active_plan_id: str | None = Field(default=None, max_length=32)
+    active_plan_version: int | None = Field(default=None, ge=1)
+    explicit_confirmation_context: bool = False
+
+
+class AssistantRouteResponse(BaseModel):
+    route_type: Literal[
+        "navigate",
+        "voice_auth",
+        "retrieve",
+        "briefing",
+        "undo",
+        "record_edit",
+        "plan_or_correction",
+    ]
+    language_detected: str = "en"
+    is_read_only: bool = False
+    requires_confirmation: bool = False
+    message: str
+    spoken_feedback: str
+    rejection_reason: str | None = None
+    navigate: dict[str, Any] | None = None
+    voice_auth: dict[str, Any] | None = None
+    retrieval: dict[str, Any] | None = None
+    briefing: dict[str, Any] | None = None
+    undo: dict[str, Any] | None = None
+    undo_candidates: list[dict[str, Any]] = Field(default_factory=list)
+    record_edit: dict[str, Any] | None = None
+    interpret: InterpretResponse | None = None
+    plan: PlanResponse | None = None
+
+
+class DailyBriefingResponse(BaseModel):
+    date_local: str
+    timezone: str
+    language: str
+    appointments_today: list[dict[str, Any]]
+    next_upcoming_event: dict[str, Any] | None = None
+    due_tasks: list[dict[str, Any]]
+    overdue_tasks: list[dict[str, Any]]
+    reminders: list[dict[str, Any]]
+    overdue_reminders: list[dict[str, Any]]
+    counts: dict[str, int]
+    summary_en: str
+    summary_hi: str
+    summary: str
+
+
+class TemplateCreateRequest(StrictAPIModel):
+    name: str = Field(min_length=1, max_length=120)
+    command_text: str = Field(min_length=1, max_length=1000)
+    description: str | None = Field(default=None, max_length=1000)
+    preferred_language: Literal["auto", "en", "hi", "hinglish"] = "auto"
+    recurrence_rule: Literal["none", "daily", "weekly"] = "none"
+    recurrence_interval: int = Field(default=1, ge=1, le=365)
+    recurrence_count: int | None = Field(default=None, ge=1, le=365)
+
+
+class TemplateUpdateRequest(StrictAPIModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    command_text: str | None = Field(default=None, min_length=1, max_length=1000)
+    description: str | None = Field(default=None, max_length=1000)
+    preferred_language: Literal["auto", "en", "hi", "hinglish"] | None = None
+    recurrence_rule: Literal["none", "daily", "weekly"] | None = None
+    recurrence_interval: int | None = Field(default=None, ge=1, le=365)
+    recurrence_count: int | None = Field(default=None, ge=1, le=365)
+
+
+class TemplateInvokeRequest(StrictAPIModel):
+    session_id: str | None = Field(default=None, max_length=32)
+    timezone: str | None = Field(default=None, max_length=64)
+
+
+class TemplateResponse(BaseModel):
+    id: str
+    name: str
+    description: str | None
+    command_text: str
+    preferred_language: str
+    recurrence_rule: str
+    recurrence_interval: int
+    recurrence_count: int | None
+    created_at: UTCDatetime
+    updated_at: UTCDatetime
+
+
+class TemplateInvokeResponse(InterpretResponse):
+    template_id: str
+
+
+class UndoEligibleTargetResponse(BaseModel):
+    action_id: str
+    plan_id: str
+    action_type: str
+    human_title: str
+    target_type: str
+    target_id: str
+    target_title: str | None = None
+    target_updated_at: str | None = None
+    completed_at: str
+
+
+class UndoExecuteRequest(StrictAPIModel):
+    action_id: str = Field(min_length=1, max_length=32)
+    expected_target_updated_at: datetime | None = None
+    cancel_linked_reminders: bool = False
+
+
+class UndoExecuteResponse(BaseModel):
+    status: Literal["completed", "already_reverted", "rejected"]
+    reversible: bool
+    already_reverted: bool
+    compensating_action_id: str
+    action_id: str
+    plan_id: str
+    target_type: str
+    target_id: str
+    summary: str | None = None
+    reason_code: str | None = None
+    explanation: str | None = None
+
+
+class ImportPreviewResponse(BaseModel):
+    schema_version: str
+    valid: bool
+    counts: dict[str, Any]
+    duplicates: dict[str, Any]
+
+
+class ImportApplyResponse(BaseModel):
+    schema_version: str
+    replace_existing: bool
+    created: dict[str, int]
+    updated: dict[str, int]
+    skipped: dict[str, int]
+
+
+class CalendarConflictCheckRequest(StrictAPIModel):
+    start_at_utc: datetime
+    end_at_utc: datetime | None = None
+    duration_minutes: int | None = Field(default=None, ge=5, le=1440)
+    exclude_event_id: str | None = Field(default=None, max_length=32)
+    timezone: str = Field(default="Asia/Kolkata", max_length=64)
+
+
+class CalendarConflictItem(BaseModel):
+    event_id: str
+    title: str
+    start_at_utc: UTCDatetime
+    end_at_utc: UTCDatetime
+    timezone: str
+    status: str
+
+
+class CalendarConflictCheckResponse(BaseModel):
+    has_conflict: bool
+    conflict_warning: str | None = None
+    conflicts: list[CalendarConflictItem]

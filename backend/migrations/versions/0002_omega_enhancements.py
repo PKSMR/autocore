@@ -37,8 +37,8 @@ def upgrade() -> None:
         sa.Column(
             "default_reminder_offset_minutes",
             sa.Integer(),
-            nullable=False,
-            server_default=sa.text("60"),
+            nullable=True,
+            server_default=None,
         ),
     )
     op.add_column(

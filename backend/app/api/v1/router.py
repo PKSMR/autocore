@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hmac
+import json
+from typing import Any
 
-from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi import APIRouter, Body, Depends, Query, Request, Response
 from fastapi.responses import JSONResponse
 from sqlalchemy import desc, select, text
 from sqlalchemy.orm import Session
 from starlette.formparsers import MultiPartException, MultiPartParser
 
-from app.connectors.local_calendar import generate_ics_content
+from app.connectors.local_calendar import find_calendar_conflicts, generate_ics_content
 from app.connectors.registry import get_connector_registry
 from app.core.config import Settings, get_settings
 from app.core.errors import NotFoundError, PolicyRejectionError, StalePlanVersionError, ValidationDomainError
@@ -26,6 +28,7 @@ from app.orchestration.engine import execute_plan, record_plan_approvals, retry_
 from app.persistence.database import get_db, transactional_session
 from app.persistence.models import (
     CalendarEvent,
+    CommandTemplate,
     CommunicationDraft,
     Contact,
     ConversationSession,
@@ -34,12 +37,18 @@ from app.persistence.models import (
     ReminderItem,
     TaskItem,
 )
+from app.planning.datetime_resolver import get_zoneinfo
 from app.planning.engine import apply_corrections_to_plan, create_plan_from_intelligence, patch_action_params
 from app.schemas.api import (
     ActionPatchRequest,
     ActionRetryRequest,
+    AssistantRouteRequest,
+    AssistantRouteResponse,
     AuthSessionCreateRequest,
     AuthSessionResponse,
+    CalendarConflictCheckRequest,
+    CalendarConflictCheckResponse,
+    CalendarConflictItem,
     CalendarEventResponse,
     CapabilitiesResponse,
     ClarificationResolveRequest,
@@ -47,6 +56,9 @@ from app.schemas.api import (
     ContactCreateRequest,
     ContactResponse,
     ContactUpdateRequest,
+    DailyBriefingResponse,
+    ImportApplyResponse,
+    ImportPreviewResponse,
     InterpretRequest,
     InterpretResponse,
     PlanApprovalRequest,
@@ -57,8 +69,18 @@ from app.schemas.api import (
     ReminderResponse,
     TaskResponse,
     TaskUpdateRequest,
+    TemplateCreateRequest,
+    TemplateInvokeRequest,
+    TemplateInvokeResponse,
+    TemplateResponse,
+    TemplateUpdateRequest,
     TranscriptionResponse,
+    UndoEligibleTargetResponse,
+    UndoExecuteRequest,
+    UndoExecuteResponse,
 )
+from app.schemas.intelligence import IntelligenceOutput, ProposedCorrection
+from app.services.briefing import build_daily_briefing
 from app.services.contacts import (
     create_contact,
     delete_contact,
@@ -73,6 +95,23 @@ from app.services.plans import (
     resolve_clarification,
     serialize_plan,
 )
+from app.services.portability import (
+    MAX_IMPORT_BYTES,
+    apply_import_json,
+    export_entities_csv,
+    export_user_data_json,
+    preview_import_json,
+)
+from app.services.retrieval import query_personal_data
+from app.services.templates import (
+    _UNSET,
+    create_template,
+    delete_template,
+    get_template,
+    list_templates,
+    update_template,
+)
+from app.services.undo import execute_compensating_undo, list_eligible_undo_targets
 from app.speech.engine import SpeechBusyError, SpeechTimeoutError, get_speech_service
 
 router = APIRouter(prefix="/api/v1")
@@ -336,28 +375,33 @@ async def transcribe_audio(
         )
 
 
-# --- Intent Interpretation & Contextual Corrections ---
+# --- Intent Interpretation, Assistant Routing & Contextual Corrections ---
 
 
-@router.post("/commands/interpret", response_model=InterpretResponse)
-def interpret_command(
-    req: InterpretRequest,
+def interpret_and_plan(
+    *,
+    db: Session,
     request: Request,
-    db: Session = Depends(get_db),
+    text: str,
+    session_id: str | None = None,
+    timezone_name: str | None = None,
+    input_source: str = "manual_text",
+    force_new_plan: bool = False,
 ) -> InterpretResponse | JSONResponse:
+    """Shared 3-phase interpretation and deterministic planning flow."""
     settings = _app_settings(request)
-    clean_text = sanitize_single_line_text(req.text, settings.max_command_chars)
+    clean_text = sanitize_single_line_text(text, settings.max_command_chars)
     if not clean_text:
         raise ValidationDomainError("Command text cannot be empty.")
 
     # Phase 1 (read-only snapshot, no SQLite BEGIN IMMEDIATE write lock held during slow LLM I/O)
     prefs = db.scalars(select(InstallationPreference).limit(1)).first()
-    tz_name = req.timezone or (prefs.timezone if prefs else None) or settings.default_timezone
-    existing_session = db.get(ConversationSession, req.session_id) if req.session_id else None
+    tz_name = timezone_name or (prefs.timezone if prefs else None) or settings.default_timezone
+    existing_session = db.get(ConversationSession, session_id) if session_id else None
     snap_plan_id: str | None = None
     snap_plan_version: int | None = None
     active_context: dict | None = None
-    if existing_session is not None and not req.force_new_plan and existing_session.active_plan_id:
+    if existing_session is not None and not force_new_plan and existing_session.active_plan_id:
         snap_plan = db.get(Plan, existing_session.active_plan_id)
         if snap_plan is not None:
             snap_plan_id = snap_plan.id
@@ -412,14 +456,14 @@ def interpret_command(
     # Phase 3 (atomic transactional write commit with optimistic version check for corrections)
     with transactional_session(db):
         _get_or_create_preferences(db)
-        session = db.get(ConversationSession, req.session_id) if req.session_id else None
+        session = db.get(ConversationSession, session_id) if session_id else None
         if session is None:
             session = ConversationSession(title=clean_text[:80])
             db.add(session)
             db.flush()
 
         active_plan: Plan | None = None
-        if not req.force_new_plan and snap_plan_id:
+        if not force_new_plan and snap_plan_id:
             active_plan = db.get(Plan, snap_plan_id)
             if intel.kind == "correction":
                 if active_plan is None or active_plan.current_version != snap_plan_version:
@@ -463,6 +507,320 @@ def interpret_command(
             spoken_feedback=serialized.spoken_summary,
             plan=serialized,
         )
+
+
+@router.post("/commands/interpret", response_model=InterpretResponse)
+def interpret_command(
+    req: InterpretRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> InterpretResponse | JSONResponse:
+    return interpret_and_plan(
+        db=db,
+        request=request,
+        text=req.text,
+        session_id=req.session_id,
+        timezone_name=req.timezone,
+        input_source=req.input_source,
+        force_new_plan=req.force_new_plan,
+    )
+
+
+@router.post("/assistant/route", response_model=AssistantRouteResponse)
+def route_assistant_command(
+    req: AssistantRouteRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> AssistantRouteResponse | JSONResponse:
+    settings = _app_settings(request)
+    clean_text = sanitize_single_line_text(req.text, settings.max_command_chars)
+    if not clean_text:
+        raise ValidationDomainError("Command text cannot be empty.")
+
+    prefs = db.scalars(select(InstallationPreference).limit(1)).first()
+    tz_name = req.timezone or (prefs.timezone if prefs else None) or settings.default_timezone
+    get_zoneinfo(tz_name)
+    pref_lang = (getattr(prefs, "ui_language", None) or getattr(prefs, "preferred_language", None) or "en")
+    if pref_lang == "auto":
+        pref_lang = "en"
+
+    snap_plan: Plan | None = None
+    if req.active_plan_id and not req.force_new_plan:
+        snap_plan = db.get(Plan, req.active_plan_id)
+    elif req.session_id and not req.force_new_plan:
+        existing_session = db.get(ConversationSession, req.session_id)
+        if existing_session is not None and existing_session.active_plan_id:
+            snap_plan = db.get(Plan, existing_session.active_plan_id)
+
+    has_active_plan = snap_plan is not None and snap_plan.status not in {"completed", "cancelled"}
+    active_plan_id = snap_plan.id if has_active_plan else None
+    active_context = build_active_plan_context(snap_plan) if has_active_plan else None
+    now_utc = datetime.now(timezone.utc)
+
+    intel_service = get_intelligence_service()
+    route_res = intel_service.route(
+        clean_text,
+        has_active_plan=has_active_plan,
+        active_plan_id=active_plan_id,
+        active_plan_summary=active_context,
+        explicit_confirmation_context=req.explicit_confirmation_context,
+        reference_now_utc=now_utc,
+        tz_name=tz_name,
+    )
+
+    if route_res.route_type == "navigate":
+        db.rollback()
+        nav_dict = route_res.navigate.model_dump() if route_res.navigate else None
+        msg = route_res.spoken_feedback or (f"Opening {nav_dict['target']}." if nav_dict else "Navigating.")
+        return AssistantRouteResponse(
+            route_type="navigate",
+            language_detected=route_res.language_detected,
+            is_read_only=True,
+            requires_confirmation=False,
+            message=msg,
+            spoken_feedback=msg,
+            navigate=nav_dict,
+        )
+
+    if route_res.route_type == "retrieve" and route_res.retrieve is not None:
+        ret = query_personal_data(
+            db,
+            query_type=route_res.retrieve.query_domain,
+            date_scope=route_res.retrieve.date_scope,
+            search_text=route_res.retrieve.entity_query,
+            timezone_name=tz_name,
+            reference_now_utc=now_utc,
+        )
+        items = list(ret["items"])
+        if route_res.retrieve.channel_filter:
+            items = [i for i in items if i.get("channel") == route_res.retrieve.channel_filter]
+        if route_res.retrieve.status_filter and route_res.retrieve.status_filter != "overdue":
+            items = [i for i in items if i.get("status") == route_res.retrieve.status_filter]
+        ret["items"] = items
+        ret["total_count"] = len(items)
+        db.rollback()
+        msg = ret["summary_hi"] if route_res.language_detected == "hi" else ret["summary_en"]
+        return AssistantRouteResponse(
+            route_type="retrieve",
+            language_detected=route_res.language_detected,
+            is_read_only=True,
+            requires_confirmation=False,
+            message=msg,
+            spoken_feedback=msg,
+            retrieval=ret,
+        )
+
+    if route_res.route_type == "briefing":
+        brief_lang = "hi" if route_res.language_detected == "hi" else ("hi" if pref_lang == "hi" else "en")
+        briefing = build_daily_briefing(
+            db,
+            timezone_name=tz_name,
+            language=brief_lang,
+            reference_now_utc=now_utc,
+        )
+        db.rollback()
+        return AssistantRouteResponse(
+            route_type="briefing",
+            language_detected=route_res.language_detected,
+            is_read_only=True,
+            requires_confirmation=False,
+            message=briefing["summary"],
+            spoken_feedback=briefing["summary"],
+            briefing=briefing,
+        )
+
+    if route_res.route_type == "undo" and route_res.undo is not None:
+        eligible = list_eligible_undo_targets(db)
+        if route_res.undo.target_type != "last_action":
+            filtered = [e for e in eligible if e.get("target_type") == route_res.undo.target_type]
+            if filtered:
+                eligible = filtered
+        if route_res.undo.entity_query:
+            ql = route_res.undo.entity_query.lower()
+            q_filtered = [
+                e
+                for e in eligible
+                if ql in str(e.get("target_title") or "").lower()
+                or ql in str(e.get("human_title") or "").lower()
+            ]
+            if q_filtered:
+                eligible = q_filtered
+        db.rollback()
+        msg = (
+            f"Found {len(eligible)} eligible action(s) to undo. Confirm the target to execute undo."
+            if eligible
+            else "No recent completed actions are currently eligible for bounded undo."
+        )
+        return AssistantRouteResponse(
+            route_type="undo",
+            language_detected=route_res.language_detected,
+            is_read_only=True,
+            requires_confirmation=True,
+            message=msg,
+            spoken_feedback=msg,
+            undo=route_res.undo.model_dump(),
+            undo_candidates=eligible,
+        )
+
+    if route_res.route_type == "voice_auth" and route_res.voice_auth is not None:
+        if not req.active_plan_id or req.active_plan_version is None:
+            raise ValidationDomainError(
+                "Voice authorization requires explicit active_plan_id and active_plan_version."
+            )
+        bound_plan = db.get(Plan, req.active_plan_id)
+        if bound_plan is None:
+            raise NotFoundError("Plan", req.active_plan_id)
+        if bound_plan.current_version != req.active_plan_version:
+            raise StalePlanVersionError(req.active_plan_version, bound_plan.current_version)
+
+        va = route_res.voice_auth
+        va_dict = va.model_dump()
+        if va.decision == "rejected":
+            serialized_ro = serialize_plan(bound_plan)
+            db.rollback()
+            msg = va.rejected_reason or route_res.rejection_reason or "Voice authorization rejected."
+            return AssistantRouteResponse(
+                route_type="voice_auth",
+                language_detected=route_res.language_detected,
+                is_read_only=True,
+                requires_confirmation=True,
+                message=msg,
+                spoken_feedback=msg,
+                rejection_reason=msg,
+                voice_auth=va_dict,
+                plan=serialized_ro,
+            )
+        if va.decision in {"read_again", "defer_execute"} or va.needs_disambiguation:
+            serialized_ro = serialize_plan(bound_plan)
+            spoken = (
+                serialized_ro.spoken_summary
+                if va.decision == "read_again"
+                else (va.clarification_question or route_res.spoken_feedback or "Awaiting clarification.")
+            )
+            db.rollback()
+            return AssistantRouteResponse(
+                route_type="voice_auth",
+                language_detected=route_res.language_detected,
+                is_read_only=True,
+                requires_confirmation=va.decision != "read_again",
+                message=spoken,
+                spoken_feedback=spoken,
+                voice_auth=va_dict,
+                plan=serialized_ro,
+            )
+
+        db.rollback()
+        if va.decision == "execute_plan":
+            plan_exec = db.get(Plan, req.active_plan_id)
+            if plan_exec is None:
+                raise NotFoundError("Plan", req.active_plan_id)
+            updated = execute_plan(
+                db=db,
+                plan=plan_exec,
+                expected_plan_version=req.active_plan_version,
+            )
+            if db.in_transaction():
+                db.commit()
+            serialized_after = serialize_plan(updated)
+            return AssistantRouteResponse(
+                route_type="voice_auth",
+                language_detected=route_res.language_detected,
+                is_read_only=False,
+                requires_confirmation=False,
+                message=serialized_after.spoken_summary,
+                spoken_feedback=serialized_after.spoken_summary,
+                voice_auth=va_dict,
+                plan=serialized_after,
+            )
+
+        with transactional_session(db):
+            plan_mut = db.get(Plan, req.active_plan_id)
+            if plan_mut is None:
+                raise NotFoundError("Plan", req.active_plan_id)
+            if va.decision == "cancel_plan":
+                cancel_intel = IntelligenceOutput(
+                    kind="correction",
+                    interpretation_mode="deterministic_fallback",
+                    language_detected=route_res.language_detected,  # type: ignore[arg-type]
+                    summary="Cancel the pending plan.",
+                    corrections=[ProposedCorrection(operation="cancel_plan", target_hint="all")],
+                )
+                updated, _ = apply_corrections_to_plan(
+                    db=db,
+                    plan=plan_mut,
+                    source_text=clean_text,
+                    intel=cancel_intel,
+                    reference_now_utc=now_utc,
+                )
+            elif va.decision == "approve_all":
+                updated = record_plan_approvals(
+                    db=db,
+                    plan=plan_mut,
+                    expected_plan_version=req.active_plan_version,
+                    action_ids=None,
+                    decision="approved",
+                    approved_via="voice_in_context",
+                )
+            else:
+                decision_val = "approved" if va.decision == "approve_action" else "rejected"
+                updated = record_plan_approvals(
+                    db=db,
+                    plan=plan_mut,
+                    expected_plan_version=req.active_plan_version,
+                    action_ids=va.target_action_ids,
+                    decision=decision_val,
+                    approved_via="voice_in_context",
+                )
+            serialized_after = serialize_plan(updated)
+            spoken_after = route_res.spoken_feedback or serialized_after.spoken_summary
+            return AssistantRouteResponse(
+                route_type="voice_auth",
+                language_detected=route_res.language_detected,
+                is_read_only=False,
+                requires_confirmation=True,
+                message=spoken_after,
+                spoken_feedback=spoken_after,
+                voice_auth=va_dict,
+                plan=serialized_after,
+            )
+
+    # Rejection guard for bare affirmations outside explicit confirmation context or missing active plan
+    if route_res.rejection_reason:
+        db.rollback()
+        msg = route_res.rejection_reason
+        return AssistantRouteResponse(
+            route_type=route_res.route_type,
+            language_detected=route_res.language_detected,
+            is_read_only=True,
+            requires_confirmation=False,
+            message=msg,
+            spoken_feedback=route_res.spoken_feedback or msg,
+            rejection_reason=msg,
+        )
+
+    plan_result = interpret_and_plan(
+        db=db,
+        request=request,
+        text=clean_text,
+        session_id=req.session_id,
+        timezone_name=tz_name,
+        input_source=req.input_source,
+        force_new_plan=req.force_new_plan,
+    )
+    if isinstance(plan_result, JSONResponse):
+        return plan_result
+
+    return AssistantRouteResponse(
+        route_type=route_res.route_type,
+        language_detected=route_res.language_detected,
+        is_read_only=False,
+        requires_confirmation=True,
+        message=plan_result.message,
+        spoken_feedback=plan_result.spoken_feedback,
+        record_edit=route_res.record_edit.model_dump() if route_res.record_edit else None,
+        interpret=plan_result,
+        plan=plan_result.plan,
+    )
 
 
 # --- Plan Management, Clarifications, Approvals & Execution ---
@@ -651,11 +1009,13 @@ def seed_demo_contacts_endpoint(db: Session = Depends(get_db)) -> list[ContactRe
 @router.get("/calendar/events", response_model=list[CalendarEventResponse])
 def list_calendar_events(
     limit: int = Query(default=50, ge=1, le=200),
+    include_cancelled: bool = Query(default=False),
     db: Session = Depends(get_db),
 ) -> list[CalendarEventResponse]:
-    events = list(
-        db.scalars(select(CalendarEvent).order_by(CalendarEvent.start_at_utc).limit(limit)).all()
-    )
+    stmt = select(CalendarEvent).order_by(CalendarEvent.start_at_utc)
+    if not include_cancelled:
+        stmt = stmt.where(CalendarEvent.status != "cancelled")
+    events = list(db.scalars(stmt.limit(limit)).all())
     return [
         CalendarEventResponse(
             id=e.id,
@@ -667,6 +1027,7 @@ def list_calendar_events(
             location=e.location,
             description=e.description,
             ics_uid=e.ics_uid,
+            status=e.status,
             created_at=e.created_at,
         )
         for e in events
@@ -688,7 +1049,65 @@ def get_calendar_event(event_id: str, db: Session = Depends(get_db)) -> Calendar
         location=e.location,
         description=e.description,
         ics_uid=e.ics_uid,
+        status=e.status,
         created_at=e.created_at,
+    )
+
+
+@router.post("/calendar/check-conflicts", response_model=CalendarConflictCheckResponse)
+def check_calendar_conflicts_endpoint(
+    req: CalendarConflictCheckRequest,
+    db: Session = Depends(get_db),
+) -> CalendarConflictCheckResponse:
+    tz = get_zoneinfo(req.timezone)
+    start_utc = (
+        req.start_at_utc.replace(tzinfo=timezone.utc)
+        if req.start_at_utc.tzinfo is None
+        else req.start_at_utc.astimezone(timezone.utc)
+    )
+    if req.end_at_utc is not None:
+        end_utc = (
+            req.end_at_utc.replace(tzinfo=timezone.utc)
+            if req.end_at_utc.tzinfo is None
+            else req.end_at_utc.astimezone(timezone.utc)
+        )
+    else:
+        prefs = db.scalars(select(InstallationPreference).limit(1)).first()
+        dur = req.duration_minutes or (prefs.default_event_duration_minutes if prefs else None) or 60
+        end_utc = start_utc + timedelta(minutes=int(dur))
+
+    if end_utc <= start_utc:
+        raise ValidationDomainError("end_at_utc must be strictly after start_at_utc.")
+
+    matches = find_calendar_conflicts(
+        db,
+        start_utc,
+        end_utc,
+        exclude_event_id=req.exclude_event_id,
+    )
+    warning: str | None = None
+    if matches:
+        first = matches[0]
+        fs = (first.start_at_utc.replace(tzinfo=timezone.utc) if first.start_at_utc.tzinfo is None else first.start_at_utc).astimezone(tz).strftime("%I:%M %p").lstrip("0")
+        fe = (first.end_at_utc.replace(tzinfo=timezone.utc) if first.end_at_utc.tzinfo is None else first.end_at_utc).astimezone(tz).strftime("%I:%M %p").lstrip("0")
+        extra = f" (+{len(matches) - 1} more)" if len(matches) > 1 else ""
+        warning = (
+            f"Overlaps with existing calendar event '{first.title}' ({fs} - {fe}){extra}."
+        )
+    return CalendarConflictCheckResponse(
+        has_conflict=bool(matches),
+        conflict_warning=warning,
+        conflicts=[
+            CalendarConflictItem(
+                event_id=ev.id,
+                title=ev.title,
+                start_at_utc=ev.start_at_utc,
+                end_at_utc=ev.end_at_utc,
+                timezone=ev.timezone,
+                status=ev.status,
+            )
+            for ev in matches
+        ],
     )
 
 
@@ -915,18 +1334,29 @@ def clear_local_history(db: Session = Depends(get_db)) -> dict:
     }
 
 
+def _serialize_preferences(p: InstallationPreference) -> PreferencesResponse:
+    return PreferencesResponse(
+        timezone=p.timezone,
+        preferred_language=p.preferred_language,
+        tts_enabled=p.tts_enabled,
+        text_scale=p.text_scale,
+        reduced_motion=p.reduced_motion,
+        demo_mode_enabled=p.demo_mode_enabled,
+        ui_language=p.ui_language,
+        input_language=p.input_language,
+        assisted_mode=p.assisted_mode,
+        onboarding_completed=p.onboarding_completed,
+        default_reminder_offset_minutes=p.default_reminder_offset_minutes,
+        default_event_duration_minutes=p.default_event_duration_minutes,
+        briefing_on_startup=p.briefing_on_startup,
+    )
+
+
 @router.get("/preferences", response_model=PreferencesResponse)
 def get_preferences(db: Session = Depends(get_db)) -> PreferencesResponse:
     with transactional_session(db):
         p = _get_or_create_preferences(db)
-        return PreferencesResponse(
-            timezone=p.timezone,
-            preferred_language=p.preferred_language,
-            tts_enabled=p.tts_enabled,
-            text_scale=p.text_scale,
-            reduced_motion=p.reduced_motion,
-            demo_mode_enabled=p.demo_mode_enabled,
-        )
+        return _serialize_preferences(p)
 
 
 @router.patch("/preferences", response_model=PreferencesResponse)
@@ -934,12 +1364,8 @@ def update_preferences(req: PreferencesUpdateRequest, db: Session = Depends(get_
     with transactional_session(db):
         p = _get_or_create_preferences(db)
         if req.timezone is not None:
-            from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-            try:
-                ZoneInfo(req.timezone)
-                p.timezone = req.timezone
-            except ZoneInfoNotFoundError as exc:
-                raise ValidationDomainError(f"Unknown timezone: {req.timezone}") from exc
+            get_zoneinfo(req.timezone)
+            p.timezone = req.timezone
         if req.preferred_language is not None:
             p.preferred_language = req.preferred_language
         if req.tts_enabled is not None:
@@ -950,12 +1376,249 @@ def update_preferences(req: PreferencesUpdateRequest, db: Session = Depends(get_
             p.reduced_motion = req.reduced_motion
         if req.demo_mode_enabled is not None:
             p.demo_mode_enabled = req.demo_mode_enabled
+        if req.ui_language is not None:
+            p.ui_language = req.ui_language
+        if req.input_language is not None:
+            p.input_language = req.input_language
+        if req.assisted_mode is not None:
+            p.assisted_mode = req.assisted_mode
+        if req.onboarding_completed is not None:
+            p.onboarding_completed = req.onboarding_completed
+        if "default_reminder_offset_minutes" in req.model_fields_set:
+            p.default_reminder_offset_minutes = req.default_reminder_offset_minutes
+        if req.default_event_duration_minutes is not None:
+            p.default_event_duration_minutes = req.default_event_duration_minutes
+        if req.briefing_on_startup is not None:
+            p.briefing_on_startup = req.briefing_on_startup
         db.flush()
-        return PreferencesResponse(
-            timezone=p.timezone,
-            preferred_language=p.preferred_language,
-            tts_enabled=p.tts_enabled,
-            text_scale=p.text_scale,
-            reduced_motion=p.reduced_motion,
-            demo_mode_enabled=p.demo_mode_enabled,
+        return _serialize_preferences(p)
+
+
+@router.post("/preferences/reset", response_model=PreferencesResponse)
+def reset_preferences(request: Request, db: Session = Depends(get_db)) -> PreferencesResponse:
+    settings = _app_settings(request)
+    with transactional_session(db):
+        p = _get_or_create_preferences(db)
+        p.timezone = settings.default_timezone
+        p.preferred_language = "auto"
+        p.tts_enabled = True
+        p.text_scale = "normal"
+        p.reduced_motion = False
+        p.demo_mode_enabled = True
+        p.ui_language = "en"
+        p.input_language = "auto"
+        p.assisted_mode = False
+        p.onboarding_completed = False
+        p.default_reminder_offset_minutes = None
+        p.default_event_duration_minutes = 60
+        p.briefing_on_startup = False
+        db.flush()
+        return _serialize_preferences(p)
+
+
+# --- Daily Briefing ---
+
+
+@router.get("/briefing/daily", response_model=DailyBriefingResponse)
+def get_daily_briefing(
+    request: Request,
+    timezone_name: str | None = Query(default=None, alias="timezone", max_length=64),
+    language: str | None = Query(default=None, max_length=16),
+    db: Session = Depends(get_db),
+) -> DailyBriefingResponse:
+    settings = _app_settings(request)
+    prefs = db.scalars(select(InstallationPreference).limit(1)).first()
+    tz_val = timezone_name or (prefs.timezone if prefs else None) or settings.default_timezone
+    get_zoneinfo(tz_val)
+    lang_val = language or (prefs.ui_language if prefs else None) or "en"
+    briefing = build_daily_briefing(db, timezone_name=tz_val, language=lang_val)
+    return DailyBriefingResponse(**briefing)
+
+
+# --- Command Templates ---
+
+
+def _serialize_template(tpl: CommandTemplate) -> TemplateResponse:
+    return TemplateResponse(
+        id=tpl.id,
+        name=tpl.name,
+        description=tpl.description,
+        command_text=tpl.command_text,
+        preferred_language=tpl.preferred_language,
+        recurrence_rule=tpl.recurrence_rule,
+        recurrence_interval=tpl.recurrence_interval,
+        recurrence_count=tpl.recurrence_count,
+        created_at=tpl.created_at,
+        updated_at=tpl.updated_at,
+    )
+
+
+@router.get("/templates", response_model=list[TemplateResponse])
+def list_templates_endpoint(
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+) -> list[TemplateResponse]:
+    return [_serialize_template(t) for t in list_templates(db, limit=limit, offset=offset)]
+
+
+@router.post("/templates", response_model=TemplateResponse, status_code=201)
+def create_template_endpoint(req: TemplateCreateRequest, db: Session = Depends(get_db)) -> TemplateResponse:
+    with transactional_session(db):
+        tpl = create_template(
+            db,
+            name=req.name,
+            command_text=req.command_text,
+            description=req.description,
+            preferred_language=req.preferred_language,
+            recurrence_rule=req.recurrence_rule,
+            recurrence_interval=req.recurrence_interval,
+            recurrence_count=req.recurrence_count,
         )
+        return _serialize_template(tpl)
+
+
+@router.patch("/templates/{template_id}", response_model=TemplateResponse)
+def update_template_endpoint(
+    template_id: str,
+    req: TemplateUpdateRequest,
+    db: Session = Depends(get_db),
+) -> TemplateResponse:
+    fields = req.model_fields_set
+    with transactional_session(db):
+        tpl = update_template(
+            db,
+            template_id,
+            name=req.name if "name" in fields else _UNSET,
+            description=req.description if "description" in fields else _UNSET,
+            command_text=req.command_text if "command_text" in fields else _UNSET,
+            preferred_language=req.preferred_language if "preferred_language" in fields else _UNSET,
+            recurrence_rule=req.recurrence_rule if "recurrence_rule" in fields else _UNSET,
+            recurrence_interval=req.recurrence_interval if "recurrence_interval" in fields else _UNSET,
+            recurrence_count=req.recurrence_count if "recurrence_count" in fields else _UNSET,
+        )
+        return _serialize_template(tpl)
+
+
+@router.delete("/templates/{template_id}", status_code=204)
+def delete_template_endpoint(template_id: str, db: Session = Depends(get_db)) -> Response:
+    with transactional_session(db):
+        delete_template(db, template_id)
+    return Response(status_code=204)
+
+
+@router.post("/templates/{template_id}/invoke", response_model=TemplateInvokeResponse)
+def invoke_template_endpoint(
+    template_id: str,
+    request: Request,
+    req: TemplateInvokeRequest = Body(default_factory=TemplateInvokeRequest),
+    db: Session = Depends(get_db),
+) -> TemplateInvokeResponse | JSONResponse:
+    tpl = get_template(db, template_id)
+    cmd_text = tpl.command_text
+    db.rollback()
+
+    res = interpret_and_plan(
+        db=db,
+        request=request,
+        text=cmd_text,
+        session_id=req.session_id,
+        timezone_name=req.timezone,
+        input_source="manual_text",
+        force_new_plan=True,
+    )
+    if isinstance(res, JSONResponse):
+        return res
+    return TemplateInvokeResponse(
+        template_id=template_id,
+        outcome=res.outcome,
+        message=res.message,
+        spoken_feedback=res.spoken_feedback,
+        plan=res.plan,
+    )
+
+
+# --- Bounded Compensating Undo ---
+
+
+@router.get("/undo/eligible", response_model=list[UndoEligibleTargetResponse])
+def list_undo_eligible_endpoint(
+    limit: int = Query(default=20, ge=1, le=100),
+    db: Session = Depends(get_db),
+) -> list[UndoEligibleTargetResponse]:
+    return [UndoEligibleTargetResponse(**item) for item in list_eligible_undo_targets(db, limit=limit)]
+
+
+@router.post("/undo", response_model=UndoExecuteResponse)
+def execute_undo_endpoint(req: UndoExecuteRequest, db: Session = Depends(get_db)) -> UndoExecuteResponse:
+    with transactional_session(db):
+        res = execute_compensating_undo(
+            db,
+            action_id=req.action_id,
+            expected_target_updated_at=req.expected_target_updated_at,
+            cancel_linked_reminders=req.cancel_linked_reminders,
+        )
+        return UndoExecuteResponse(**res)
+
+
+# --- Data Portability (Export & Import) ---
+
+
+@router.get("/export/bundle")
+def export_bundle_endpoint(db: Session = Depends(get_db)) -> JSONResponse:
+    bundle = export_user_data_json(db)
+    return JSONResponse(
+        content=bundle,
+        headers={"Content-Disposition": 'attachment; filename="autocore-export.json"'},
+    )
+
+
+@router.get("/export/csv/{entity_type}")
+def export_csv_endpoint(entity_type: str, db: Session = Depends(get_db)) -> Response:
+    csv_text = export_entities_csv(db, entity_type)
+    safe_name = sanitize_single_line_text(entity_type, 32).lower()
+    return Response(
+        content=csv_text,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="autocore-{safe_name}.csv"'},
+    )
+
+
+async def _read_import_body(request: Request) -> tuple[Any, bool | None]:
+    raw_body = await request.body()
+    if not raw_body:
+        raise ValidationDomainError("Import payload cannot be empty.")
+    if len(raw_body) > MAX_IMPORT_BYTES:
+        raise ValidationDomainError(f"Import payload exceeds maximum size of {MAX_IMPORT_BYTES} bytes.")
+    try:
+        parsed = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValidationDomainError("Invalid UTF-8 JSON import payload.") from exc
+    if isinstance(parsed, dict) and "bundle" in parsed and "schema_version" not in parsed:
+        replace_opt = bool(parsed["replace_existing"]) if "replace_existing" in parsed else None
+        return parsed["bundle"], replace_opt
+    return parsed, None
+
+
+@router.post("/import/preview", response_model=ImportPreviewResponse)
+async def preview_import_endpoint(
+    request: Request,
+    db: Session = Depends(get_db),
+) -> ImportPreviewResponse:
+    payload, _ = await _read_import_body(request)
+    res = preview_import_json(db, payload)
+    return ImportPreviewResponse(**res)
+
+
+@router.post("/import/apply", response_model=ImportApplyResponse)
+async def apply_import_endpoint(
+    request: Request,
+    replace_existing: bool = Query(default=False),
+    db: Session = Depends(get_db),
+) -> ImportApplyResponse:
+    payload, body_replace = await _read_import_body(request)
+    replace_flag = body_replace if body_replace is not None else replace_existing
+    if db.in_transaction():
+        db.rollback()
+    res = apply_import_json(db, payload, replace_existing=replace_flag)
+    return ImportApplyResponse(**res)
