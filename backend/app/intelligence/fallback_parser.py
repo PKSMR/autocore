@@ -72,11 +72,14 @@ _EMAIL_CUES = re.compile(
     re.IGNORECASE,
 )
 _TASK_COMPLETE_CUES = re.compile(
-    r"\b((?:mark|complete|finish|done)\s+(?:the\s+)?task|task\s+(?:complete|done|kar\s+do|ho\s+gaya))\b",
+    r"\b((?:mark|complete|finish|done)\s+(?:the\s+)?task|task\s+(?:complete|done|kar\s+do|ho\s+gaya))\b|"
+    r"टास्क\s*(?:पूरा|कम्प्लीट|खत्म)",
     re.IGNORECASE,
 )
 _TASK_CREATE_CUES = re.compile(
-    r"\b(add\s+(?:a\s+)?task|create\s+(?:a\s+)?task|task\s+add|to-?do|kaam\s+add)\b|टास्क",
+    r"\b(add\s+(?:a\s+)?task|create\s+(?:a\s+)?task|task\s+add|task\s+bana\s*(?:do|dena)?|task\s+likh\s*(?:do|dena)?|"
+    r"to-?do(?:\s+(?:add|bana\s*(?:do|dena)?))?|kaam\s+(?:add|bana\s*(?:do|dena)?))\b|"
+    r"(?:टास्क|काम)\s*(?:जोड़|बना|लिख)",
     re.IGNORECASE,
 )
 _ICS_CUES = re.compile(r"\b(\.ics|ics|icalendar|export\s+calendar)\b", re.IGNORECASE)
@@ -98,37 +101,62 @@ def _detect_language(text: str) -> str:
     return "en"
 
 
+_NEGATED_ACTION_CLAUSE_RE = re.compile(
+    r"\b(?:don'?t|do\s+not|never)\s+(?:cancel|abort|discard|drop|remove|delete|"
+    r"send\s+(?:a\s+)?(?:whatsapp|wp|message|msg|email|mail)|"
+    r"whatsapp|message|msg|email|mail|inform|tell|"
+    r"add|create|schedule|book|export|remind)\b[^,;.!?]*(?:[,;.!?]|\b(?:just|instead|but|only)\b|$)|"
+    r"\b[A-Za-z\u0900-\u097F.]+\s+ko\s+(?:whatsapp|wp|message|msg|email|mail)?\s*(?:mat|nahi)\s*(?:bhej(?:na|o)?|bata(?:na|o)?|kar(?:na|o)?)?\b|"
+    r"[A-Za-z\u0900-\u097F.]+\s+को\s+(?:व्हाट्सएप|मैसेज|ईमेल)?\s*(?:मत|नहीं)\s*(?:भेज(?:ना|ो)?|बता(?:ना|ओ)?)|"
+    r"\b(?:cancel|abort|remove|delete|hatao|hata\s+do)\s+mat\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_negated_clauses(text: str) -> str:
+    """Remove explicitly negated action clauses before positive intent/conflict detection."""
+    cleaned = _NEGATED_ACTION_CLAUSE_RE.sub(" ", text)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def _extract_negative_constraints(text: str) -> tuple[bool, bool, list[str]]:
     """Detect explicit negative instructions like 'email mat bhejna' or 'Aman ko mat bhejna'."""
     lower = text.lower()
-    block_whatsapp = bool(
+    excluded: list[str] = []
+    for pat in (
+        r"\b((?:(?:dr|mr|mrs|ms)\.?\s+)?[A-Za-z]+)\s+ko\s+mat\s+bhej",
+        r"\b((?:(?:dr|mr|mrs|ms)\.?\s+)?[A-Za-z]+)\s+ko\s+(?:message|whatsapp|email)\s+mat\b",
+        r"\b((?:(?:dr|mr|mrs|ms)\.?\s+)?[A-Za-z]+)\s+ko\s+nahi\b",
+        r"\b(?:don'?t|do\s+not|no|never|skip)\s+(?:send(?:ing)?\s+(?:whatsapp|message|email|mail)\s+to\s+|(?:message|messag(?:e|ing)|whatsapp|email|mail|inform|tell)\s+)((?:(?:dr|mr|mrs|ms)\.?\s+)?[A-Za-z]+)\b",
+        r"((?:(?:डॉ\.?\s+)?[\u0900-\u097F]+|[A-Za-z]+))\s+को\s+(?:मत|नहीं)\s*(?:भेज|बता)",
+    ):
+        for m in re.finditer(pat, lower, re.IGNORECASE):
+            cand = m.group(1).strip()
+            if cand and cand.lower() not in {"whatsapp", "wp", "email", "mail", "message", "msg", "reminder", "sab", "koi", "kuch", "a", "the", "him", "her"}:
+                excluded.append(cand)
+
+    # Check channel-level negative constraints ONLY if not strictly targeting a named person while another positive clause requests that channel
+    stripped_pos = _strip_negated_clauses(text)
+    neg_wa_raw = bool(
         re.search(
-            r"(?:whatsapp|wp|message|msg|bata)\s+(?:mat|nahi|na|don't|do\s+not)\b|"
-            r"\b(?:don't|do\s+not|no|without|mat|nahi)\s+(?:send\s+)?(?:whatsapp|wp|message|msg)\b|"
+            r"(?:whatsapp|wp|message|msg|bata)\s+(?:mat|nahi|na|don'?t|do\s+not)\b|"
+            r"\b(?:don'?t|do\s+not|no|without|mat|nahi)\s+(?:send\s+)?(?:a\s+)?(?:whatsapp|wp|message|msg)\b|"
             r"(?:व्हाट्सएप|मैसेज)\s*(?:मत|नहीं)\s*(?:भेजना|करना)",
             lower,
         )
     )
-    block_email = bool(
+    neg_email_raw = bool(
         re.search(
-            r"(?:e-?mail|mail)\s+(?:mat|nahi|na|don't|do\s+not)\b|"
-            r"\b(?:don't|do\s+not|no|without|mat|nahi)\s+(?:send\s+)?(?:e-?mail|mail)\b|"
+            r"(?:e-?mail|mail)\s+(?:mat|nahi|na|don'?t|do\s+not)\b|"
+            r"\b(?:don'?t|do\s+not|no|without|mat|nahi)\s+(?:send\s+)?(?:an?\s+)?(?:e-?mail|mail)\b|"
             r"ईमेल\s*(?:मत|नहीं)\s*(?:भेजना|करना)",
             lower,
         )
     )
-    excluded: list[str] = []
-    for pat in (
-        r"\b([A-Za-z]+)\s+ko\s+mat\s+bhej",
-        r"\b([A-Za-z]+)\s+ko\s+(?:message|whatsapp|email)\s+mat\b",
-        r"\b([A-Za-z]+)\s+ko\s+nahi\b",
-        r"\b(?:don't|do\s+not)\s+(?:message|whatsapp|email|mail|inform|tell)\s+([A-Za-z]+)\b",
-        r"([A-Za-z\u0900-\u097F]+)\s+को\s+(?:मत|नहीं)\s*(?:भेज|बता)",
-    ):
-        for m in re.finditer(pat, lower, re.IGNORECASE):
-            cand = m.group(1).strip()
-            if cand and cand.lower() not in {"whatsapp", "email", "mail", "message", "reminder", "sab", "koi", "kuch"}:
-                excluded.append(cand)
+    has_other_pos_wa = bool(excluded) and bool(_WHATSAPP_CUES.search(stripped_pos))
+    has_other_pos_email = bool(excluded) and bool(_EMAIL_CUES.search(stripped_pos))
+    block_whatsapp = neg_wa_raw and not has_other_pos_wa
+    block_email = neg_email_raw and not has_other_pos_email
     return block_whatsapp, block_email, excluded
 
 
@@ -169,9 +197,10 @@ def _detect_conflicting_or_uncertain_intent(
 ) -> tuple[dict | None, str | None, list[dict] | None]:
     """Detect mutually conflicting constraints or explicit uncertainty before assuming permission."""
     lower = text.lower()
-    # 1. Contradictory send + suppress for the same contact/channel
+    # 1. Contradictory send + suppress for the same contact/channel (strip negative span first so "Do not message Aman" does not self-conflict!)
+    positive_lower = _strip_negated_clauses(text).lower()
     for ex in excluded:
-        if re.search(rf"\b(?:whatsapp|message|email|mail|inform|tell)\s+{re.escape(ex)}\b|\b{re.escape(ex)}\s+ko\s+(?:whatsapp|bata|bhejo|message)\b", lower):
+        if re.search(rf"\b(?:whatsapp|wp|message|msg|email|mail|inform|tell)\s+{re.escape(ex)}\b|\b{re.escape(ex)}\s+ko\s+(?:whatsapp|bata|bhejo|message)\b", positive_lower):
             return (
                 {
                     "field_name": "intent_confirmation",
@@ -232,28 +261,50 @@ def _detect_conflicting_or_uncertain_intent(
     return None, None, None
 
 
-def _extract_recipient(text: str, known_contacts: list[str], excluded: list[str]) -> str | None:
+def _extract_recipient(
+    text: str,
+    known_contacts: list[str],
+    excluded: list[str],
+    active_plan_summary: dict | None = None,
+) -> str | None:
     lower = text.lower()
     excluded_l = {e.lower() for e in excluded}
 
-    # Check explicit Hindi/Hinglish pattern: "<name> ko" or "<name> को"
+    # Strip negated recipient spans before finding intended recipient
+    pos_text = _strip_negated_clauses(text)
+    pos_lower = pos_text.lower()
+
     stop_words = {
         "kal", "aaj", "parso", "subah", "shaam", "raat", "morning", "evening",
         "calendar", "reminder", "email", "whatsapp", "message", "doctor", "appointment",
-        "meeting", "task", "usko", "isko", "sab", "koi",
+        "meeting", "task", "usko", "isko", "unko", "unhe", "sab", "koi", "him", "her", "them",
         "कल", "आज", "परसों", "सुबह", "शाम", "रात", "कैलेंडर", "रिमाइंडर", "ईमेल", "व्हाट्सएप", "मैसेज", "डॉक्टर",
     }
-    for m in re.finditer(r"(?:^|\s)([A-Za-z\u0900-\u097F][A-Za-z\u0900-\u097F.]{1,30})\s+(?:ko|को)(?!\s+(?:mat|nahi|मत|नहीं)\b)", text, re.IGNORECASE):
+
+    # Check honorific + name first in Hindi or English ("Dr. Meera ko", "message Dr. Meera Nair", "डॉ. मीरा को")
+    hon_pat = (
+        r"(?:^|\s)((?:dr|mr|mrs|ms|prof)\.?\s+[A-Za-z]+(?:\s+[A-Za-z]+)?)\s+(?:ko|to|ke\s+saath|with)\b|"
+        r"\b(?:inform|tell|message|whatsapp|email|mail|send\s+to|to)\s+((?:dr|mr|mrs|ms|prof)\.?\s+[A-Za-z]+(?:\s+[A-Za-z]+)?)\b|"
+        r"((?:डॉ\.?\s+)[\u0900-\u097F]+(?:\s+[\u0900-\u097F]+)?)\s+(?:को|से)"
+    )
+    hon_m = re.search(hon_pat, pos_text, re.IGNORECASE)
+    if hon_m:
+        cand = next((g for g in hon_m.groups() if g), "").strip()
+        if cand and cand.lower() not in excluded_l:
+            return cand
+
+    # Check explicit Hindi/Hinglish pattern: "<name> ko" or "<name> को"
+    for m in re.finditer(r"(?:^|\s)([A-Za-z\u0900-\u097F][A-Za-z\u0900-\u097F.]{1,30})\s+(?:ko|को)(?!\s+(?:mat|nahi|मत|नहीं)\b)", pos_text, re.IGNORECASE):
         cand = m.group(1).strip()
         if cand.lower() not in stop_words and cand.lower() not in excluded_l:
             return cand
 
     # Check English patterns: "to <Name>", "inform <Name>", "tell <Name>", "message <Name>"
     for pat in (
-        r"\b(?:inform|tell|message|whatsapp|email|mail)\s+(?:my\s+(?:son|daughter|wife|husband|brother|sister|friend)\s+)?([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b",
+        r"\b(?:inform|tell|message|whatsapp|email|mail)\s+(?:my\s+(?:son|daughter|wife|husband|brother|sister|friend)\s+)?([A-Za-z][A-Za-z]+(?:\s+[A-Z][a-z]+)?)\b",
         r"\bto\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b",
     ):
-        m = re.search(pat, text)
+        m = re.search(pat, pos_text)
         if m:
             cand = m.group(1).strip()
             if cand.lower() not in stop_words and cand.lower() not in excluded_l:
@@ -264,11 +315,28 @@ def _extract_recipient(text: str, known_contacts: list[str], excluded: list[str]
         first = cname.split()[0].lower()
         if first in excluded_l:
             continue
-        if re.search(rf"\b{re.escape(first)}\b", lower):
+        if re.search(rf"\b{re.escape(first)}\b", pos_lower):
             return cname.split()[0]
 
+    # Pronoun resolution ("usko", "unko", "him", "her") -> check same text for an earlier name, or active_plan_summary
+    if re.search(r"\b(usko|unko|unhe|him|her)\b|उसको|उनको|उन्हें", lower):
+        with_m = re.search(
+            r"\bwith\s+((?:(?:dr|mr|mrs|ms)\.?\s+)?[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b|"
+            r"((?:(?:dr|mr|mrs|ms|डॉ)\.?\s+)?[A-Za-z\u0900-\u097F]+(?:\s+[A-Za-z\u0900-\u097F]+)?)\s+(?:ke\s+saath|se|के\s+साथ|से)\b",
+            text,
+        )
+        if with_m:
+            w_cand = (with_m.group(1) or with_m.group(2) or "").strip()
+            if w_cand and w_cand.lower() not in stop_words and w_cand.lower() not in excluded_l:
+                return w_cand
+        if active_plan_summary:
+            for act_info in active_plan_summary.get("actions", []):
+                rec = act_info.get("recipient")
+                if rec and str(rec).lower() not in excluded_l:
+                    return str(rec)
+
     # Relationship fallback ("mere bete", "my son")
-    rel_m = re.search(r"\b(son|daughter|beta|bete|wife|husband|doctor)\b", lower)
+    rel_m = re.search(r"\b(son|daughter|beta|bete|wife|husband|doctor)\b", pos_lower)
     if rel_m:
         return rel_m.group(1)
     return None
@@ -311,6 +379,26 @@ def _extract_event_title(text: str) -> str:
     return "Scheduled Event"
 
 
+def _extract_task_title(text: str) -> str:
+    """Extract clean human-readable task title stripping command wrappers."""
+    cleaned = _strip_negated_clauses(text)
+    cleaned = re.sub(
+        r"\b(?:please|add\s+(?:a\s+)?(?:new\s+)?to-?do|add\s+(?:a\s+)?(?:new\s+)?task(?:\s+to)?|"
+        r"create\s+(?:a\s+)?(?:new\s+)?task(?:\s+to)?|to-?do(?:\s+list)?\s*(?:mein\s+)?add\s*(?:karo|kar\s+do)?|"
+        r"(?:ek\s+)?task\s+(?:bana\s*(?:do|dena)?|likh\s*(?:do|dena)?|add\s*(?:karo|kar\s+do)?)|"
+        r"kaam\s+(?:add|bana\s*(?:do|dena)?))\b|"
+        r"(?:टास्क|काम)\s*(?:जोड़(?:ो|ें|ना)|बना\s*(?:दो|देना)|लिख\s*(?:दो|देना))",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"\b(?:karo|kar\s+do|kar\s+dena|ka|ki|ke\s+liye|please)\b", " ", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,.-:;")
+    if len(cleaned) >= 2:
+        return cleaned[:120].title()
+    return "Follow-Up Task"
+
+
 def _try_parse_correction(
     text: str,
     active_plan_summary: dict | None,
@@ -320,11 +408,13 @@ def _try_parse_correction(
     if not active_plan_summary or not active_plan_summary.get("has_editable_actions"):
         return None
 
+    pos_text = _strip_negated_clauses(text)
     lower = text.lower()
+    pos_lower = pos_text.lower()
     lang = _detect_language(text)
     corrections: list[ProposedCorrection] = []
 
-    if _CANCEL_PLAN_RE.search(lower):
+    if _CANCEL_PLAN_RE.search(pos_lower):
         return IntelligenceOutput(
             kind="correction",
             interpretation_mode="deterministic_fallback",
@@ -333,34 +423,35 @@ def _try_parse_correction(
             corrections=[ProposedCorrection(operation="cancel_plan", target_hint="all")],
         )
 
-    # Remove specific action ("email wala action hata do", "remove reminder", "Aman ko mat bhejna")
+    # Remove specific action ONLY from non-negated text ("email wala action hata do", "remove reminder")
     remove_m = re.search(
         r"\b(remove|delete|hata\s+do|hatao|cancel|drop|mat\s+bhejna|mat\s+laga)\b",
-        lower,
+        pos_lower,
     )
     replace_rec_m = re.search(
-        r"\b([A-Za-z]+)\s+ko\s+bhej(?:na|o)?\b",
+        r"\b([A-Za-z]+)\s+ko\s+bhej(?:na|o)?\b|"
+        r"\b(?:instead\s+of\s+[A-Za-z]+.*?(?:to|message|email|whatsapp)\s+|replace\s+[A-Za-z]+\s+with\s+|send\s+to\s+)([A-Za-z]+)\b",
         lower,
     )
     if remove_m and not replace_rec_m:
         target = "auto"
-        if "email" in lower or "mail" in lower:
+        if "email" in pos_lower or "mail" in pos_lower:
             target = "email"
-        elif "whatsapp" in lower or "message" in lower or "msg" in lower:
+        elif "whatsapp" in pos_lower or "message" in pos_lower or "msg" in pos_lower:
             target = "whatsapp"
-        elif "reminder" in lower:
+        elif "reminder" in pos_lower:
             target = "reminder"
-        elif "calendar" in lower or "appointment" in lower or "meeting" in lower or "event" in lower:
+        elif "calendar" in pos_lower or "appointment" in pos_lower or "meeting" in pos_lower or "event" in pos_lower:
             target = "calendar"
-        elif "task" in lower:
+        elif "task" in pos_lower:
             target = "task"
         if target != "auto":
             corrections.append(ProposedCorrection(operation="remove_action", target_hint=target))
 
-    # Recipient replacement ("Aman ko mat bhejna, Rahul ko bhejna")
+    # Recipient replacement ("Aman ko mat bhejna, Rahul ko bhejna" or "replace Aman with Rahul")
     _, _, excluded = _extract_negative_constraints(text)
     if replace_rec_m:
-        new_rec = _extract_recipient(text, known_contacts, excluded)
+        new_rec = _extract_recipient(text, known_contacts, excluded, active_plan_summary)
         if new_rec:
             target = (
                 "email"
@@ -384,9 +475,9 @@ def _try_parse_correction(
         )
 
     # Reminder offset update ("reminder aadha ghanta pehle kar dena", "half an hour before")
-    offset = extract_reminder_offset_minutes(text)
+    offset = extract_reminder_offset_minutes(pos_text)
     if offset is not None and (
-        "reminder" in lower or "pehle" in lower or "before" in lower or "aadha" in lower or "half" in lower
+        "reminder" in pos_lower or "pehle" in pos_lower or "before" in pos_lower or "aadha" in pos_lower or "half" in pos_lower
     ):
         corrections.append(
             ProposedCorrection(
@@ -399,8 +490,8 @@ def _try_parse_correction(
     # Date update ("actually kal nahi, parso", "change date to Friday")
     date_corr_m = re.search(
         r"(?:nahi|not)\s*,?\s*(today|tomorrow|aaj|kal|parso|parson|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{4}-\d{2}-\d{2})\b|"
-        r"\b(?:move|shift|change\s+date)\s+(?:it\s+)?to\s+(today|tomorrow|parso|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{4}-\d{2}-\d{2})\b",
-        lower,
+        r"\b(?:move|shift|change\s+(?:the\s+)?date)\s+(?:it\s+)?to\s+(today|tomorrow|parso|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{4}-\d{2}-\d{2})\b",
+        pos_lower,
     )
     if date_corr_m:
         expr = date_corr_m.group(1) or date_corr_m.group(2)
@@ -412,11 +503,15 @@ def _try_parse_correction(
             )
         )
 
-    # Time update ("10 nahi, 11 baje", "actually 9 nahi 10 baje", "make it 11 AM")
-    # Strip the negated old number ("10 nahi,") before resolving the new time!
-    cleaned_for_time = re.sub(r"\b\d{1,2}(?::\d{2})?\s*(?:am|pm|baje)?\s*(?:nahi|not)\b", " ", lower)
+    # Time update ("10 nahi, 11 baje", "actually 9 nahi 10 baje", "just change the time to 6 PM")
+    cleaned_for_time = re.sub(r"\b\d{1,2}(?::\d{2})?\s*(?:am|pm|baje)?\s*(?:nahi|not)\b", " ", pos_lower)
     has_correction_cue = bool(
-        re.search(r"\b(nahi|instead|actually|make\s+it|change\s+(?:time\s+)?to|update\s+to|kar\s+do)\b", lower)
+        re.search(
+            r"\b(nahi|instead|actually|make\s+it|change\s+(?:the\s+|its\s+)?(?:time\s+)?to|"
+            r"update\s+(?:the\s+|its\s+)?(?:time\s+)?to|shift\s+(?:the\s+)?(?:time\s+)?to|"
+            r"reschedule\s+(?:to|for)|kar\s+do|कर\s+दो)\b",
+            pos_lower,
+        )
     )
     if has_correction_cue and offset is None:
         h, m, mer, _ambig, t_inv, t_err = _resolve_time_internal(cleaned_for_time)
@@ -481,7 +576,8 @@ def parse_command_deterministic(
         return correction_result
 
     block_wa, block_email, excluded = _extract_negative_constraints(text)
-    command_clause, payload_body = _split_message_payload_clause(text)
+    pos_clause_text = _strip_negated_clauses(text)
+    command_clause, payload_body = _split_message_payload_clause(pos_clause_text)
 
     has_calendar = bool(_CALENDAR_CUES.search(command_clause))
     has_reminder = bool(_REMINDER_CUES.search(command_clause))
@@ -491,7 +587,7 @@ def parse_command_deterministic(
         explicit_schedule_verb = bool(
             re.search(
                 r"\b(calendar|schedule|book|add|create|set|jaana\s+hai|jana\s+hai|milna\s+hai)\b|"
-                r"(?:calendar|appointment|meeting|event|doctor|डॉक्टर|मीटिंग|अपॉइंटमेंट).{0,40}\b(?:add|kar\s+do|kar\s+dena|karo|karna|rakh)\b|"
+                r"(?:calendar|appointment|meeting|event|doctor|डॉक्टर|मीटिंग|अपॉइंटमेंट).{0,40}(?:\b(?:add|kar\s+do|kar\s+dena|karo|karna|rakh)\b|ऐड|एड|जोड़|बना|रख|करो|करें|डाल)|"
                 r"कैलेंडर|शेड्यूल|जोड़ें|जोड़|लगाएं|जाना\s+है|जानी\s+है|पहुँचना\s+है|मिलना\s+है",
                 command_clause,
                 re.IGNORECASE,
@@ -586,7 +682,7 @@ def parse_command_deterministic(
         )
 
     if has_task_create:
-        task_title = _extract_event_title(text) if not has_calendar else f"Follow up: {event_title}"
+        task_title = _extract_task_title(pos_clause_text) if not has_calendar else f"Follow up: {event_title}"
         actions.append(
             ProposedActionSpec(
                 ref_id="act_task_new",
@@ -666,7 +762,7 @@ def parse_command_deterministic(
         )
 
     if has_whatsapp:
-        recipient = _extract_recipient(text, known, excluded) or ""
+        recipient = _extract_recipient(text, known, excluded, active_plan_summary) or ""
         # Contradiction fallback: if message explicitly conflicts with negative constraint for a recipient, allow clarification
         if not recipient and uncertainty_hint and excluded:
             recipient = excluded[0]
@@ -713,7 +809,7 @@ def parse_command_deterministic(
             )
 
     if has_email:
-        recipient = _extract_recipient(text, known, excluded) or "unknown"
+        recipient = _extract_recipient(text, known, excluded, active_plan_summary) or "unknown"
         tmpl = f"Hello {recipient},\n\nThis is a note regarding {event_title} scheduled for {{datetime}}.\n\nRegards"
         actions.append(
             ProposedActionSpec(

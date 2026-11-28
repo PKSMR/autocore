@@ -149,19 +149,29 @@ def build_active_plan_context(plan: Plan | None) -> dict[str, Any] | None:
         ActionStatus.BLOCKED.value,
     }
     editable = [a for a in plan.actions if a.status in editable_statuses]
+    compact_actions = []
+    for a in plan.actions:
+        p = json.loads(a.params_json or "{}")
+        entry: dict[str, Any] = {
+            "id": a.id,
+            "action_type": a.action_type,
+            "status": a.status,
+            "title": a.human_title,
+        }
+        rec = p.get("recipient_name") or p.get("recipient_query")
+        if rec:
+            entry["recipient"] = rec
+        if p.get("start_at_utc"):
+            entry["start_at_utc"] = p["start_at_utc"]
+        if p.get("offset_minutes") is not None:
+            entry["offset_minutes"] = p["offset_minutes"]
+        compact_actions.append(entry)
     return {
         "plan_id": plan.id,
         "version": plan.current_version,
         "has_editable_actions": len(editable) > 0,
-        "actions": [
-            {
-                "id": a.id,
-                "action_type": a.action_type,
-                "status": a.status,
-                "title": a.human_title,
-            }
-            for a in plan.actions
-        ],
+        "source_transcript": plan.source_transcript[:240],
+        "actions": compact_actions,
     }
 
 

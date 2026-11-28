@@ -61,8 +61,84 @@ class ContactResolutionResult:
     selected: Contact | None = None
 
 
+_HONORIFIC_PREFIX_RE = re.compile(r"^(?:dr|mr|mrs|ms|prof|श्री|डॉ)\.?\s+", re.IGNORECASE)
+
+_DEVA_CONSONANTS = {
+    "क": "k", "ख": "kh", "ग": "g", "घ": "gh", "ङ": "n",
+    "च": "ch", "छ": "chh", "ज": "j", "झ": "jh", "ञ": "n",
+    "ट": "t", "ठ": "th", "ड": "d", "ढ": "dh", "ण": "n",
+    "त": "t", "थ": "th", "द": "d", "ध": "dh", "न": "n",
+    "प": "p", "फ": "ph", "ब": "b", "भ": "bh", "म": "m",
+    "य": "y", "र": "r", "ल": "l", "व": "v", "श": "sh",
+    "ष": "sh", "स": "s", "ह": "h",
+    "क़": "k", "ख़": "kh", "ग़": "g", "ज़": "z", "ड़": "r", "ढ़": "rh", "फ़": "f",
+}
+_DEVA_INDEP_VOWELS = {
+    "अ": "a", "आ": "a", "इ": "i", "ई": "i", "उ": "u", "ऊ": "u",
+    "ऋ": "ri", "ए": "e", "ऐ": "ai", "ओ": "o", "औ": "au",
+}
+_DEVA_MATRAS = {
+    "ा": "a", "ि": "i", "ी": "i", "ु": "u", "ू": "u",
+    "ृ": "ri", "े": "e", "ै": "ai", "ो": "o", "ौ": "au",
+}
+_DEVA_VIRAMA = "्"
+
+
+def _transliterate_devanagari(text: str) -> str:
+    """Lightweight deterministic Devanagari-to-Latin phonetic transliteration."""
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        # Nukta composite check
+        if i + 1 < n and text[i + 1] == "़" and (ch + "़") in _DEVA_CONSONANTS:
+            ch = ch + "़"
+            i += 1
+        if ch in _DEVA_CONSONANTS:
+            out.append(_DEVA_CONSONANTS[ch])
+            nxt = text[i + 1] if i + 1 < n else ""
+            if nxt == _DEVA_VIRAMA:
+                i += 2
+                continue
+            if nxt in _DEVA_MATRAS:
+                out.append(_DEVA_MATRAS[nxt])
+                i += 2
+                continue
+            # Inherent 'a' if next is another Devanagari letter (not word end / punctuation)
+            if nxt and (nxt in _DEVA_CONSONANTS or nxt in {"ं", "ँ", "ः"}):
+                out.append("a")
+        elif ch in _DEVA_INDEP_VOWELS:
+            out.append(_DEVA_INDEP_VOWELS[ch])
+        elif ch in _DEVA_MATRAS:
+            out.append(_DEVA_MATRAS[ch])
+        elif ch in {"ं", "ँ"}:
+            out.append("n")
+        elif ch == "्":
+            pass
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _canonical_phonetic(text: str) -> str:
+    t = _HONORIFIC_PREFIX_RE.sub("", text.strip())
+    if re.search(r"[\u0900-\u097F]", t):
+        t = _transliterate_devanagari(t)
+    t = t.lower()
+    t = re.sub(r"[^a-z0-9\s]", " ", t)
+    t = re.sub(r"ee|ii|ea", "i", t)
+    t = re.sub(r"oo|uu", "u", t)
+    t = re.sub(r"aa", "a", t)
+    t = re.sub(r"ph", "f", t)
+    t = t.replace("w", "v")
+    t = re.sub(r"\s+", " ", t).strip()
+    return t
+
+
 def resolve_contact_by_query(db: Session, query: str) -> ContactResolutionResult:
-    """Resolve a contact deterministically by exact ID, full name, first name, alias, or relationship."""
+    """Resolve a contact deterministically by ID, full name, token, alias, honorific, or Devanagari phonetic form."""
     q = query.strip().lower()
     if not q:
         return ContactResolutionResult(status="not_found", matches=[])
@@ -83,19 +159,43 @@ def resolve_contact_by_query(db: Session, query: str) -> ContactResolutionResult
     if len(exact_full) > 1:
         return ContactResolutionResult(status="ambiguous", matches=exact_full)
 
-    # 3. First name / token / alias / relationship matches
+    # 3. First name / token / alias / relationship matches (plus honorific-insensitive)
+    q_stripped = _HONORIFIC_PREFIX_RE.sub("", q).strip()
     matched: list[Contact] = []
     for c in contacts:
         tokens = c.normalized_name.split()
         aliases = [a.lower() for a in json.loads(c.aliases_json or "[]")]
         rel = (c.relationship_label or "").lower()
-        if q in tokens or q in aliases or (rel and q == rel) or c.normalized_name.startswith(q + " "):
+        name_no_hon = _HONORIFIC_PREFIX_RE.sub("", c.normalized_name).strip()
+        if (
+            q in tokens
+            or q in aliases
+            or (rel and q == rel)
+            or c.normalized_name.startswith(q + " ")
+            or (q_stripped and (q_stripped == name_no_hon or name_no_hon.startswith(q_stripped + " ") or q_stripped in name_no_hon.split() or q_stripped in aliases))
+        ):
             matched.append(c)
 
     if len(matched) == 1:
         return ContactResolutionResult(status="resolved", matches=matched, selected=matched[0])
     if len(matched) > 1:
         return ContactResolutionResult(status="ambiguous", matches=matched)
+
+    # 4. Devanagari transliteration / phonetic token matching
+    q_phon = _canonical_phonetic(query)
+    if q_phon:
+        phon_matched: list[Contact] = []
+        q_tokens = q_phon.split()
+        for c in contacts:
+            c_phon = _canonical_phonetic(c.name)
+            c_tokens = c_phon.split()
+            aliases = [_canonical_phonetic(a) for a in json.loads(c.aliases_json or "[]")]
+            if q_phon == c_phon or c_phon.startswith(q_phon + " ") or all(qt in c_tokens or qt in aliases for qt in q_tokens):
+                phon_matched.append(c)
+        if len(phon_matched) == 1:
+            return ContactResolutionResult(status="resolved", matches=phon_matched, selected=phon_matched[0])
+        if len(phon_matched) > 1:
+            return ContactResolutionResult(status="ambiguous", matches=phon_matched)
 
     return ContactResolutionResult(status="not_found", matches=[])
 
