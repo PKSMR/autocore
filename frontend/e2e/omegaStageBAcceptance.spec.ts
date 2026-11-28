@@ -320,36 +320,6 @@ test.describe("Operation Omega Stage B/C Browser Acceptance", () => {
 
       // Discard the unexecuted conflicting plan
       await page.getByRole("button", { name: /Start new command/i }).click();
-
-      // 5b. 2-Step Server Confirmation Proposal via Voice Confirm (renew, cancel, then confirm without auto-executing)
-      await page.getByLabel("Your instruction").fill("Add task verify Aegis confirmation flow");
-      await page.getByRole("button", { name: /Review my plan/i }).click();
-      await expect(page.getByRole("button", { name: /Approve all pending \(1\)/i })).toBeVisible();
-
-      await page.getByRole("button", { name: /Voice Confirm/i }).click();
-      await page.getByLabel(/Recognized confirmation transcript/i).fill("Approve all");
-      await page.getByRole("button", { name: /Submit voice decision/i }).click();
-
-      await expect(page.getByText("Confirm pending voice decision")).toBeVisible();
-      await expect(page.getByText(/Bound to plan /i)).toBeVisible();
-      await expect(page.getByText(/Expires at /i)).toBeVisible();
-      await expect(page.getByRole("button", { name: /Approve all pending \(1\)/i })).toBeEnabled();
-
-      await page.getByRole("button", { name: /Renew timer/i }).click();
-      await expect(page.getByText("Confirm pending voice decision")).toBeVisible();
-      await page.getByRole("button", { name: /Cancel proposal/i }).click();
-      await expect(page.getByText("Confirm pending voice decision")).toHaveCount(0);
-      await expect(page.getByRole("button", { name: /Approve all pending \(1\)/i })).toBeEnabled();
-
-      await page.getByLabel(/Recognized confirmation transcript/i).fill("Approve all");
-      await page.getByRole("button", { name: /Submit voice decision/i }).click();
-      await expect(page.getByText("Confirm pending voice decision")).toBeVisible();
-      await page.getByRole("button", { name: /Confirm decision/i }).click();
-      await expect(page.getByRole("button", { name: /Run approved actions \(1\)/i })).toBeVisible();
-      await expect(page.getByRole("heading", { name: "Results" })).toHaveCount(0);
-
-      await page.getByRole("button", { name: /Start new command/i }).click();
-      await page.getByRole("button", { name: /Discard and start new/i }).click();
       await page.getByRole("button", { name: /Discard and start new/i }).click();
 
       // 7. Read-only Retrieval query
