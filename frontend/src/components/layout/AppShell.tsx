@@ -180,6 +180,10 @@ export function AppShell({
       <a
         href="#main-content"
         className="skip-link"
+        onMouseDown={(e) => {
+          // Keep WebKit from clearing focus between mousedown and synchronous main.focus() in onClick
+          e.preventDefault();
+        }}
         onClick={(e) => {
           e.preventDefault();
           const mainEl = document.getElementById("main-content");

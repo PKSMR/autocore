@@ -326,6 +326,31 @@ def _apply_post_llm_safety_guards(bounded_text: str, llm_out: IntelligenceOutput
             det_types = {a.action_type for a in det_check.actions}
             if det_types - llm_types:
                 return det_check
+            # Guard 4b: Prevent LLM from emitting redundant duplicate calendar_create_event actions
+            # (e.g., past-tense background clause or splitting a negative constraint alongside one event).
+            llm_cal = [a for a in llm_out.actions if a.action_type == "calendar_create_event"]
+            det_cal_count = sum(1 for a in det_check.actions if a.action_type == "calendar_create_event")
+            if len(llm_cal) > det_cal_count and det_cal_count == 1:
+                unique_slots = {a.params.get("start_at_utc") for a in llm_cal}
+                has_past_clause = bool(
+                    re.search(
+                        r"\b(yesterday|visited|went\s+to|last\s+(?:week|night|month)|already\s+(?:saw|met|visited)|kal\s+(?:gaya|gayi))\b",
+                        bounded_text,
+                        re.IGNORECASE,
+                    )
+                )
+                if has_past_clause or len(unique_slots) <= 1:
+                    if has_past_clause:
+                        return det_check
+                    seen_cal = False
+                    deduped: list[ProposedActionSpec] = []
+                    for act in llm_out.actions:
+                        if act.action_type == "calendar_create_event":
+                            if seen_cal:
+                                continue
+                            seen_cal = True
+                        deduped.append(act)
+                    llm_out.actions = deduped
 
     return llm_out
 

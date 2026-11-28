@@ -25,15 +25,16 @@ Instead of acting as a chatbot or single-command assistant, AutoCore:
   - User-managed Contact Directory (with E.164 validation & disambiguation)
   - WhatsApp message preparation (`https://wa.me/...` link; user presses Send)
   - Email draft preparation (local draft + `mailto:` composer with header-injection guard)
-- **Engineering Verification Harness:** Accessible browser UI served at `http://127.0.0.1:8000/` when the final `frontend/dist` bundle is not present.
+- **Accessible Product Frontend & Fallback Harness:** Production React/TypeScript SPA (`frontend/dist`) served directly from FastAPI at `http://127.0.0.1:8000/` when built (and in Docker Compose), falling back to `backend/app/harness/index.html` only if `frontend/dist` is absent.
 
 ## Quick Start (Local Python)
 No secret API keys are required.
 ```bash
-cd backend
+cd frontend && npm ci && npm run build
+cd ../backend
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
-Open `http://127.0.0.1:8000/` in your browser (or `/docs` for OpenAPI).
+Open `http://127.0.0.1:8000/` in your browser (or `/docs` for OpenAPI). For frontend development hot-reload (`http://127.0.0.1:5173/`), also run `cd frontend && npm run dev -- --host 127.0.0.1 --port 5173`.
 
 ## Docker Startup (Keyless)
 ```bash

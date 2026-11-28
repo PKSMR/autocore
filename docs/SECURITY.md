@@ -24,6 +24,9 @@
    - `scripts/setup_models.py` pins immutable Hugging Face commit revisions and verifies SHA-256 digests cleanly, discarding corrupt/interrupted `.part` files.
    - `SecurityHeadersMiddleware` sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Permissions-Policy`.
    - Raw stack traces are never returned to API clients.
+- **Dependency Vulnerability Hygiene:**
+  - Frontend production dependencies (`npm audit --omit=dev`): `0` vulnerabilities. Frontend dev toolchain upgraded cleanly from `vitest@3.2.7` to `vitest@4.1.12` to remediate `GHSA-82fw-gwwq-j7x9`, `GHSA-qxg6-89mg-rqv8`, `GHSA-5gmw-xhrv-c9v3`, and `GHSA-85c8-ppgw-ccpr` (`npm audit`: `0` vulnerabilities total).
+  - Backend Python dependencies verified via isolated `pip-audit` (`0` known vulnerabilities reported across runtime requirements and virtual environment).
 5. **Privacy & Secrets:**
    - Zero secrets in code, `.env.example`, Docker images, or Git.
    - Raw microphone audio uploads are validated via magic bytes (`<= 10 MB`, `<= 60s`), written to a temporary file only if Whisper is active, and deleted immediately in `finally`.

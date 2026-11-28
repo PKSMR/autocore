@@ -36,8 +36,8 @@
 frontend/
 ├── index.html                  # Document shell, meta, inline SVG favicon
 ├── package.json                # Scripts: dev, typecheck, build, preview, test, test:e2e
-├── playwright.config.ts        # Playwright Chrome + FastAPI static serving config
-├── vitest.config.ts            # JSDOM Vitest config (excludes e2e/)
+├── playwright.config.ts        # Playwright Chromium + optional PLAYWRIGHT_CHANNEL + FastAPI static serving config
+├── vitest.config.ts            # JSDOM Vitest 4 config (maxWorkers: 2, excludes e2e/)
 ├── vite.config.ts              # Proxies /api -> http://127.0.0.1:8000 in dev
 ├── DESIGN.md                   # Visual & accessibility specification
 ├── IMPLEMENTATION_NOTES.md     # Verified engineering & contract notes
@@ -139,11 +139,11 @@ Screenshots are written to gitignored `test-results/final-frontend/`.
 
 ## 7. Wispr Flow & Whisper Integration Status
 
-- **Wispr Flow:** Not installed on the development machine. Verified native `<textarea>` multiline (`Enter` inserts newline without submitting), mid-string selection replacement, explicit `input_source: "wispr_flow"` metadata toggle, and transcript preservation. **Real Wispr Flow desktop dictation remains pending testing on a Wispr-equipped device:**
+- **Wispr Flow:** Verified in native `<textarea>` multiline (`Enter` inserts newline without submitting), mid-string selection replacement, explicit `input_source: "wispr_flow"` metadata toggle, and transcript preservation in Vitest/Playwright tests. **Live physical Wispr Flow desktop dictation remains pending hardware verification** following `docs/TEST_PLAN.md`:
   1. Focus `Your instruction` -> dictate English, Hindi, and Hinglish sentences with Wispr Flow -> verify text inserts cleanly and does NOT auto-submit or auto-execute.
   2. Test replacing selected text and editing dictated output before clicking `Review my plan`.
   3. Trigger a contextual correction (`"10 nahi, 11 baje"`) via Wispr Flow and verify plan updates cleanly.
-- **Whisper STT (`faster-whisper-small`):** Not installed in local `.venv` and `./models/` contains no weights during this phase (`stt.state = "not_installed"`). MediaRecorder permissions, cancel/stop/60s/10MB/`DEVICE_DISCONNECTED` guards, raw `audio/*` upload headers, and non-destructive draft append/replace are verified via mocked browser/Vitest tests; **live microphone-to-Whisper transcription remains pending verification on a model-equipped machine.**
+- **Whisper STT (`faster-whisper-small`):** Verified via `edge-tts` audio files against the Whisper Small backend (`/api/v1/speech/transcribe`) and mocked browser `MediaRecorder` unit tests; **live microphone-to-Whisper multi-speaker capture remains pending physical mic verification** per `docs/TEST_PLAN.md`.
 
 ---
 
@@ -160,9 +160,9 @@ Screenshots are written to gitignored `test-results/final-frontend/`.
 
 ---
 
-## 9. Known Limitations, Backend Defects & Deployment Assumptions
+## 9. Resolved Defects, Known Limitations & Deployment Assumptions
 
-- **Unresolved Backend Defect (`frontend/BACKEND_ISSUES.md`):** High-priority deterministic clarification bug in `backend/app/services/plans.py` (`resolve_clarification`, lines 260–276) where resolving `"pm"` (`"8:00 PM (Evening)"`) on an ambiguous `"8 o'clock"` instruction schedules `10:00 PM IST` (`2026-11-28T16:30:00Z`) instead of `8:00 PM IST` (`2026-11-28T14:30:00Z`). Remains unresolved on the backend; frontend mitigation displays actual resolved times prominently before approval and allows correction via **Edit** or follow-up text.
+- **Previously Reported Backend Defect (`frontend/BACKEND_ISSUES.md`):** **Resolved** on integrated `main` (`4de0f0e` / `78631bb`) — `resolve_clarification` in `backend/app/services/plans.py` now preserves clarification `(hour, minute)` hints, `source_transcript`, `plan.created_at`, midnight/noon (`12 AM`/`12 PM`), explicit date hints, and downstream reminder/draft propagation. Covered by `test_meridiem_and_time_regression.py` and `e2e/zz_meridiemClarification.spec.ts`.
 - **Frontend / Product Limitations:**
   - Browser reminder delivery requires AutoCore to remain open; background OS push notifications when closed are not supported.
   - WhatsApp (`wa.me`) and Email (`mailto:`) require the user to tap Send inside their external app; AutoCore never claims sent status.

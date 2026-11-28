@@ -1,5 +1,7 @@
 import { defineConfig } from "@playwright/test";
 
+const browserName = (process.env.PLAYWRIGHT_BROWSER || "chromium") as "chromium" | "firefox" | "webkit";
+
 export default defineConfig({
   testDir: "./e2e",
   fullyParallel: false,
@@ -12,7 +14,8 @@ export default defineConfig({
   reporter: [["list"]],
   use: {
     baseURL: process.env.PLAYWRIGHT_BASE_URL || "http://127.0.0.1:8000",
-    channel: process.env.PLAYWRIGHT_CHANNEL || "chrome",
+    browserName,
+    ...(process.env.PLAYWRIGHT_CHANNEL ? { channel: process.env.PLAYWRIGHT_CHANNEL } : {}),
     headless: true,
     viewport: { width: 1440, height: 900 },
     trace: "off",

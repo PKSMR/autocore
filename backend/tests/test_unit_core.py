@@ -96,3 +96,96 @@ def test_audio_magic_bytes():
     assert detect_audio_format(b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81webm") == "webm"
     assert detect_audio_format(b"OggS\x00\x02\x00\x00\x00\x00\x00\x00") == "ogg"
     assert detect_audio_format(b"#!/bin/sh\nrm -rf /") is None
+
+
+@pytest.mark.unit
+def test_parser_standup_ics_and_cancel_plan_generalizations():
+    from datetime import UTC
+
+    from app.intelligence.fallback_parser import parse_command_deterministic
+    from app.intelligence.llm_adapter import _apply_post_llm_safety_guards
+    from app.schemas.intelligence import IntelligenceOutput, ProposedActionSpec
+
+    ref = datetime(2026, 4, 20, 4, 30, tzinfo=UTC)
+
+    # Standalone event noun + .ics export (and paraphrases)
+    for prompt in (
+        "Monday morning 10 AM standup add karo and export .ics file",
+        "Tuesday 3 PM sprint retrospective schedule karo and export .ics",
+        "Tomorrow 11 AM workshop add karo aur ics file generate karo",
+    ):
+        res = parse_command_deterministic(prompt, ref, "Asia/Kolkata")
+        assert res.kind == "new_plan"
+        assert [a.action_type for a in res.actions] == ["calendar_create_event", "calendar_export_ics"]
+
+    # Counterexample: standup comedy / entertainment must remain unsupported
+    comedy = parse_command_deterministic("Tell me a standup comedy joke", ref, "Asia/Kolkata")
+    assert comedy.kind == "unsupported"
+    assert comedy.actions == []
+
+    # Counterexample: bare export without event/date/scheduling intent should not invent an event
+    bare_ics = parse_command_deterministic("export .ics file", ref, "Asia/Kolkata")
+    assert bare_ics.kind == "unsupported"
+
+    # Multi-modifier cancel plan phrases against active plan
+    active_summary = {"plan_id": "plan_1", "version": 1, "has_editable_actions": True, "actions": []}
+    for cancel_phrase in (
+        "Cancel this entire plan",
+        "Cancel the whole pending plan",
+        "Abort current plan",
+        "Discard all of this plan",
+    ):
+        corr = parse_command_deterministic(cancel_phrase, ref, "Asia/Kolkata", active_plan_summary=active_summary)
+        assert corr.kind == "correction"
+        assert len(corr.corrections) == 1
+        assert corr.corrections[0].operation == "cancel_plan"
+
+    # When no active plan exists, cancel plan phrase does not emit a correction
+    no_plan = parse_command_deterministic("Cancel this entire plan", ref, "Asia/Kolkata", active_plan_summary=None)
+    assert no_plan.kind == "unsupported"
+
+    # Guard 4b: LLM duplicating calendar event from a past-tense contrast clause
+    past_text = "Yesterday I visited the clinic, today 6 PM add pharmacy visit"
+    det = parse_command_deterministic(past_text, ref, "Asia/Kolkata")
+    assert [a.action_type for a in det.actions] == ["calendar_create_event"]
+    fake_llm = IntelligenceOutput(
+        kind="new_plan",
+        interpretation_mode="local_llm",
+        language_detected="en",
+        summary="Two events",
+        actions=[
+            ProposedActionSpec(ref_id="a1", action_type="calendar_create_event", params={"title": "Clinic"}, human_title="Clinic", human_description="Clinic"),
+            ProposedActionSpec(ref_id="a2", action_type="calendar_create_event", params={"title": "Pharmacy visit"}, human_title="Pharmacy", human_description="Pharmacy"),
+        ],
+    )
+    guarded = _apply_post_llm_safety_guards(past_text, fake_llm, det)
+    assert [a.action_type for a in guarded.actions] == ["calendar_create_event"]
+
+    # Guard 4b: LLM emitting duplicate calendar_create_event when resolving negative constraint (e.g. dev_16)
+    neg_text = "Kal subah 10 baje appointment add kar do, Aman ko mat bhejna"
+    det_neg = parse_command_deterministic(neg_text, ref, "Asia/Kolkata")
+    assert [a.action_type for a in det_neg.actions] == ["calendar_create_event"]
+    fake_dup_llm = IntelligenceOutput(
+        kind="new_plan",
+        interpretation_mode="local_llm",
+        language_detected="hinglish",
+        summary="Duplicate calendar actions",
+        actions=[
+            ProposedActionSpec(
+                ref_id="a1",
+                action_type="calendar_create_event",
+                params={"title": "Appointment", "start_at_utc": "2026-04-21T04:30:00+00:00"},
+                human_title="Appointment",
+                human_description="Appointment",
+            ),
+            ProposedActionSpec(
+                ref_id="a2",
+                action_type="calendar_create_event",
+                params={"title": "Aman", "start_at_utc": "2026-04-21T04:30:00+00:00"},
+                human_title="Aman",
+                human_description="Aman",
+            ),
+        ],
+    )
+    guarded_neg = _apply_post_llm_safety_guards(neg_text, fake_dup_llm, det_neg)
+    assert [a.action_type for a in guarded_neg.actions] == ["calendar_create_event"]

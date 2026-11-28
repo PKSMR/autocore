@@ -28,7 +28,7 @@ Markers in `backend/pyproject.toml`:
 Automated benchmarks verified TTS-generated Indian voices (`edge-tts`), which **must NOT substitute for genuine human voice validation** before final submission. Execute this shared team check across all 3 speakers:
 1. Ensure local Whisper Small is cached & SHA-256 verified (`python scripts/setup_models.py --whisper-only --whisper-model small --verify-only`).
 2. Start AutoCore (`docker compose --profile local-llm up -d` or local `uvicorn`) and seed demo contacts (`POST /api/v1/contacts/seed-demo`).
-3. Record genuine WAV/WebM/MP3/M4A clips (`<= 60s`, `<= 10 MB`) from **Pankaj, Daksh, and Aryan** into `tests/fixtures/human_audio/` covering:
+3. Record the **30** genuine WAV/WebM/MP3/M4A clips (`10` each from **Pankaj, Daksh, and Aryan**, `<= 60s`, `<= 10 MB`) into `tests/fixtures/human_audio/` matching the slots in `tests/fixtures/human_speech_manifest.json` covering:
    - **Accents & Languages:** Pure English, Devanagari Hindi, and natural Hinglish.
    - **Acoustic Conditions:** Quiet room, fan/AC background noise, rapid cadence.
    - **Critical Edge Tokens:** Contact names (`Aman`, `Rahul`, `Dr. Meera`), numbers & times (`9 baje`, `10:30 AM`, `15 min`), negations (`mat bhejna`, `do not email`), and spoken corrections (`"10 nahi, 11 baje"`).
@@ -40,9 +40,38 @@ Automated benchmarks verified TTS-generated Indian voices (`edge-tts`), which **
 
 ## Independent Unseen QA Evaluation (Aryan)
 To prevent prompt overfitting, Aryan maintains an independent evaluation JSON separate from prompt tuning (starter schema in `tests/fixtures/unseen_eval_template.json`):
-1. Expand `tests/fixtures/unseen_eval_template.json` with 30–50 novel phrasings authored independently without reading `_SYSTEM_PROMPT`.
+1. Expand `tests/fixtures/unseen_eval_template.json` with 50 novel phrasings following the category quotas inside `authoring_rules` (`english_single_and_compound`: 10, `hindi_devanagari`: 8, `hinglish_code_switched`: 10, `contextual_corrections`: 6, `negative_exclusions_and_message_body`: 6, `ambiguous_times_or_contacts`: 4, `unsupported_chat_and_safety_rejections`: 6), authored independently without reading `fallback_parser.py` regexes, `_SYSTEM_PROMPT`, or `scripts/eval_100_commands.py`.
 2. Run:
    ```bash
-   python scripts/eval_human_speech.py --eval-json tests/fixtures/unseen_eval_template.json
+   python scripts/eval_human_speech.py --eval-json tests/fixtures/unseen_eval_template.json --report-out tmp/unseen_qa_report.json
    ```
-3. Verify `>= 90%` accuracy, `0` unauthorized executions, and log results honestly in `docs/PROGRESS.md`.
+3. Verify `>= 90%` accuracy, `0` unauthorized executions, and log exact PASS/MISS breakdown in `docs/PROGRESS.md`.
+
+## Wispr Flow Real-Device Test Procedure (Pankaj / Daksh / Aryan)
+1. Launch AutoCore on desktop (`http://127.0.0.1:8000/`) with Wispr Flow active.
+2. On `#/home`, focus **Your instruction** and check **I am dictating with Wispr Flow (optional label)**.
+3. Dictate English, Devanagari Hindi, and Hinglish compound instructions using Wispr Flow hotkey:
+   - Verify dictated text lands cleanly inside `<textarea>` with zero lost characters, newlines work without premature submission, and **no plan submits or executes automatically**.
+   - Highlight a substring (e.g., `"10 AM"` -> dictate `"11 AM"` or `"Rahul"`) and verify partial selection replacement works before clicking **Review my plan**.
+   - Submit, wait for `Plan` review card, focus **Make a correction or give a new instruction**, dictate `"10 nahi, 11 baje"` via Wispr Flow, click **Update or review plan**, and verify version bump + dependent updates + invalidated approvals.
+   - Verify `input_source == "wispr_flow"` is recorded in `GET /api/v1/history`.
+
+## Live Microphone & Browser Audio Capture Procedure (Pankaj / Daksh / Aryan)
+1. Start AutoCore with `faster-whisper-small` verified (`python scripts/setup_models.py --whisper-only --whisper-model small --verify-only`).
+2. Open `http://127.0.0.1:8000/` in Edge or Chrome on a workstation with a physical microphone:
+   - Verify `GET /api/v1/capabilities` reports `stt.state = "ready"`.
+   - Test mic **Permission Denied** once -> confirm clear recoverable alert appears and text input stays usable; re-grant permission.
+   - Record a short English/Hinglish/Hindi command, click **Stop**, confirm transcript populates without auto-submitting; record a second clip with non-empty text in **Your instruction** and verify non-destructive **Append / Replace** prompt works.
+   - Start recording and click **Cancel** -> confirm upload aborts and active draft is untouched; verify mic hardware indicator turns off (`MediaStreamTrack.stop()`).
+   - Confirm zero `.wav` / `.webm` / `autocore_stt*` files remain in `tmp/` or OS temp dir after transcription.
+
+## Assistive-Technology Screen Reader Procedure (NVDA on Windows & VoiceOver on macOS)
+Run manual keyboard + screen reader walkthroughs across all 7 hash routes (`#/home`, `#/history`, `#/contacts`, `#/calendar`, `#/tasks`, `#/reminders`, `#/settings`):
+1. **NVDA (Windows 10/11 + Edge/Chrome):**
+   - Press `Tab` from top of page -> confirm **Skip to main content** link moves focus to `#main-content` without breaking `#/...` route.
+   - Navigate navigation rail links with `Tab` and `Enter`; confirm NVDA announces page headings, landmarks, and current route without transition contrast loss.
+   - Trigger Clarifications and Delete/Edit `Dialog`s -> confirm focus moves into dialog, `Tab`/`Shift+Tab` stays trapped, `Escape` closes cleanly, and focus returns to trigger button (or safe container after delete).
+   - Verify Hindi Devanagari text inside `<span lang="hi">` is exposed with `lang="hi"` and due reminder banners / execution statuses announce cleanly without interrupting active voice recording.
+   - Switch OS to Windows High Contrast / `125%` text scale (`#/settings`) / `320px` viewport width and confirm zero clipped controls or horizontal overflow.
+2. **VoiceOver (macOS + Safari/Chrome):**
+   - Repeat rotor landmark navigation (`VO+U`), form label readouts, clarification radio/option selection, and `Speak Summary (TTS)` stop/start behavior. Record any screen-reader quirks honestly in `docs/PROGRESS.md`.
