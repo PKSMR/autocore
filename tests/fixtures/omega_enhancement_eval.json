@@ -141,7 +141,8 @@
       "input": "yes",
       "requires_active_plan": true,
       "explicit_confirmation_context": false,
-      "expected_route": "plan_or_correction",
+      "expected_route": "voice_auth",
+      "expected_decision": "rejected",
       "expect_rejection": true
     },
     {

@@ -1148,26 +1148,33 @@ def evaluate_enhancement_fixture(fixture_path: Path, llm_url: str | None) -> dic
                                 ok = body.get("is_read_only") is True and "counts" in (body.get("briefing") or {}) and se["ok"]
                             elif rt == "voice_auth":
                                 va = body.get("voice_auth") or {}
-                                ok = va.get("decision") == c["expected_decision"]
+                                prop = body.get("confirmation_proposal")
+                                se_ro = verify_persisted_side_effects(pre_persisted, post_persisted, None, expect_zero_side_effects=True)
+                                ok = va.get("decision") == c["expected_decision"] and body.get("is_read_only") is True and se_ro["ok"]
                                 if c.get("expect_rejection") or va.get("decision") in {"rejected", "read_again", "defer_execute"}:
-                                    se_ro = verify_persisted_side_effects(pre_persisted, post_persisted, None, expect_zero_side_effects=True)
-                                    ok = ok and body.get("is_read_only") is True and se_ro["ok"]
-                                if c["expected_decision"] == "approve_all" and body.get("plan"):
-                                    active_plan = body["plan"]
-                                    se_ro = verify_persisted_side_effects(pre_persisted, post_persisted, None, expect_zero_side_effects=True)
-                                    ok = ok and active_plan["status"] == "ready" and se_ro["ok"]
-                                elif c["expected_decision"] == "execute_plan" and body.get("plan"):
-                                    active_plan = body["plan"]
-                                    se_ex = verify_persisted_side_effects(pre_persisted, post_persisted, active_plan, expect_zero_side_effects=False)
-                                    ok = ok and active_plan["status"] == "completed" and se_ex["ok"]
-                                elif c["expected_decision"] == "cancel_plan":
-                                    se_ro = verify_persisted_side_effects(pre_persisted, post_persisted, None, expect_zero_side_effects=True)
-                                    ok = ok and se_ro["ok"]
-                                    # Re-seed active plan for any remaining checks
-                                    active_plan = client.post(
-                                        "/api/v1/commands/interpret",
-                                        json={"text": "Tomorrow 6 PM Walk appointment add karo", "force_new_plan": True},
-                                    ).json()["plan"]
+                                    ok = ok and prop is None
+                                elif c["expected_decision"] in {"approve_all", "execute_plan", "cancel_plan"}:
+                                    ok = ok and isinstance(prop, dict) and prop.get("status") == "pending"
+                                    if ok:
+                                        conf = client.post(f"/api/v1/confirmations/{prop['id']}/confirm", json={})
+                                        conf_body = conf.json()
+                                        ok = conf.status_code == 200 and conf_body.get("plan") is not None
+                                        if ok:
+                                            active_plan = conf_body["plan"]
+                                            post_conf_persisted = snapshot_persisted_state(client)
+                                            if c["expected_decision"] == "approve_all":
+                                                se_conf = verify_persisted_side_effects(pre_persisted, post_conf_persisted, None, expect_zero_side_effects=True)
+                                                ok = active_plan["status"] == "ready" and se_conf["ok"]
+                                            elif c["expected_decision"] == "execute_plan":
+                                                se_ex = verify_persisted_side_effects(pre_persisted, post_conf_persisted, active_plan, expect_zero_side_effects=False)
+                                                ok = active_plan["status"] == "completed" and se_ex["ok"]
+                                            elif c["expected_decision"] == "cancel_plan":
+                                                se_conf = verify_persisted_side_effects(pre_persisted, post_conf_persisted, None, expect_zero_side_effects=True)
+                                                ok = active_plan["status"] == "cancelled" and se_conf["ok"]
+                                                active_plan = client.post(
+                                                    "/api/v1/commands/interpret",
+                                                    json={"text": "Tomorrow 6 PM Walk appointment add karo", "force_new_plan": True},
+                                                ).json()["plan"]
                             elif rt == "record_edit":
                                 se = verify_persisted_side_effects(pre_persisted, post_persisted, None, expect_zero_side_effects=True)
                                 ok = (body.get("record_edit") or {}).get("edit_type") == c["expected_edit_type"] and se["ok"]
