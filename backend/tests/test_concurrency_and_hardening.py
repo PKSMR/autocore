@@ -294,3 +294,70 @@ def test_recompute_plan_states_unknown_outcome_with_awaiting_user_action(tmp_pat
             plan.actions[1].status = ActionStatus.AWAITING_USER_ACTION.value
             recompute_plan_states(db, plan)
             assert plan.status == "partially_completed"
+
+
+def test_protected_demo_mode_enforces_token_auth_and_rejects_unauthenticated(tmp_path: Path):
+    app, _, _ = _make_app(tmp_path, "demo_auth.db", demo_access_token="autocore-demo-secret-token")
+    with TestClient(app) as client:
+        # Health/readiness remain probeable; API routes enforce 401 UNAUTHENTICATED
+        assert client.get("/api/v1/health").status_code == 200
+        assert client.get("/api/v1/ready").status_code == 200
+
+        unauth_plans = client.get("/api/v1/plans")
+        assert unauth_plans.status_code == 401
+        assert unauth_plans.json()["error"]["code"] == "UNAUTHENTICATED"
+
+        wrong_tok = client.post(
+            "/api/v1/commands/interpret",
+            headers={"Authorization": "Bearer wrong-token"},
+            json={"text": "Add task buy milk"},
+        )
+        assert wrong_tok.status_code == 401
+
+        ok_tok = client.post(
+            "/api/v1/commands/interpret",
+            headers={"Authorization": "Bearer autocore-demo-secret-token"},
+            json={"text": "Add task buy milk"},
+        )
+        assert ok_tok.status_code == 200
+        assert ok_tok.json()["plan"]["actions"][0]["action_type"] == "task_create"
+
+
+def test_sqlite_wal_backup_and_restore_roundtrip(tmp_path: Path):
+    import contextlib
+    import gc
+    import sqlite3
+
+    app, db_path, _ = _make_app(tmp_path, "live_primary.db")
+    with TestClient(app) as client:
+        client.post("/api/v1/contacts", json={"name": "Restore Contact", "phone": "+919800007777"})
+        p = client.post(
+            "/api/v1/commands/interpret",
+            json={"text": "Tomorrow 10 AM dentist appointment and create task carry card"},
+        ).json()["plan"]
+        client.post(f"/api/v1/plans/{p['id']}/approve", json={"plan_version": 1, "decision": "approved"})
+        ex = client.post(f"/api/v1/plans/{p['id']}/execute", json={"plan_version": 1}).json()
+        assert ex["status"] == "completed"
+
+    get_engine().dispose()
+    gc.collect()
+    backup_path = tmp_path / "autocore_backup.db"
+    with contextlib.closing(sqlite3.connect(str(db_path))) as src, contextlib.closing(sqlite3.connect(str(backup_path))) as dst:
+        src.backup(dst)
+        dst.commit()
+
+    # Verify independent restoration from backup into isolated target database path
+    restored_path = tmp_path / "restored_autocore.db"
+    with contextlib.closing(sqlite3.connect(str(backup_path))) as bsrc, contextlib.closing(sqlite3.connect(str(restored_path))) as rdst:
+        bsrc.backup(rdst)
+        rdst.commit()
+
+    restored_url = f"sqlite:///{restored_path.as_posix()}"
+    restored_app = create_app(Settings(database_url=restored_url, llm_provider="disabled", stt_enabled=False))
+    with TestClient(restored_app) as client:
+        assert len(client.get("/api/v1/contacts").json()) == 1
+        assert len(client.get("/api/v1/calendar/events").json()) == 1
+        assert len(client.get("/api/v1/tasks").json()) == 1
+        got_plan = client.get(f"/api/v1/plans/{p['id']}").json()
+        assert got_plan["status"] == "completed"
+    get_engine().dispose()

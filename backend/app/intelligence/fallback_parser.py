@@ -44,8 +44,8 @@ _NON_ACTIONABLE_CHAT_PATTERNS = re.compile(
 )
 
 _CANCEL_PLAN_RE = re.compile(
-    r"\b((?:cancel|abort|discard|drop)\s+(?:(?:this|the|entire|whole|all|current|pending|full|of)\s+)*plan|"
-    r"cancel\s+everything|sab\s+cancel|chhod\s+do|mat\s+karo\s+kuch|पूरा\s+प्लान\s+(?:कैंसल|रद्द))\b",
+    r"\b((?:cancel|abort|discard|drop)\s+(?:(?:this|the|entire|whole|all|current|pending|full|pura|poora|of)\s+)*plan|"
+    r"cancel\s+everything|sab\s+cancel|pura\s+plan\s+cancel|poora\s+plan\s+cancel|rehne\s+do|chhod\s+do|mat\s+karo\s+kuch|पूरा\s+प्लान\s+(?:कैंसल|रद्द))\b",
     re.IGNORECASE,
 )
 
@@ -65,7 +65,7 @@ _REMINDER_CUES = re.compile(
     re.IGNORECASE,
 )
 _WHATSAPP_CUES = re.compile(
-    r"\b(whatsapp|wp|bata\s+do|bata\s+dena|inform|message|msg|text\s+(?:kar|to))\b|व्हाट्सएप|मैसेज|बता",
+    r"\b(whatsapp|wp|bata\s+do|bata\s+dena|inform|message|msg|text\s+(?:kar|to))\b|व्हाट्स\s*[एऐ]प|मैसेज|बता",
     re.IGNORECASE,
 )
 _EMAIL_CUES = re.compile(
@@ -73,7 +73,8 @@ _EMAIL_CUES = re.compile(
     re.IGNORECASE,
 )
 _TASK_COMPLETE_CUES = re.compile(
-    r"\b((?:mark|complete|finish|done)\s+(?:the\s+)?task|task\s+(?:complete|done|kar\s+do|ho\s+gaya))\b|"
+    r"\b((?:mark|complete|finish|done)\s+(?:(?:my|the|this)\s+)?(?:[\w-]+\s+){0,6}?tasks?(?:\s+as\s+(?:complete|completed|done|finished))?|"
+    r"(?:task|kaam|work)\b.{0,28}\b(?:complete|completed|done|finished|kar\s+do|ho\s+gaya|khatam))\b|"
     r"(?:टास्क|तास्क|काम)\s*(?:पूरा|कम्प्लीट|खत्म|हो\s*गया)",
     re.IGNORECASE,
 )
@@ -83,7 +84,7 @@ _TASK_CREATE_CUES = re.compile(
     r"(?:टास्क|तास्क|काम)\s*(?:जोड़|बना|लिख|डाल)",
     re.IGNORECASE,
 )
-_ICS_CUES = re.compile(r"\b(\.ics|ics|icalendar|export\s+calendar)\b", re.IGNORECASE)
+_ICS_CUES = re.compile(r"\b(\.ics|ics|icalendar|export\s+calendar)\b|आईसीएस|(?:कैलेंडर|फाइल)\s*एक्सपोर्ट", re.IGNORECASE)
 
 
 def _detect_language(text: str) -> str:
@@ -284,20 +285,25 @@ def _extract_recipient(
         "कल", "आज", "परसों", "सुबह", "शाम", "रात", "कैलेंडर", "रिमाइंडर", "ईमेल", "व्हाट्सएप", "मैसेज", "डॉक्टर", "ड्राफ्ट",
     }
 
-    # Check honorific + name first in Hindi or English ("Dr. Meera ko", "message Dr. Meera Nair", "डॉ. मीरा को")
+    # Strip trailing connector words like 'at'/'for'/'about' captured next to inline email/phone
     hon_pat = (
-        r"(?:^|\s)((?:dr|mr|mrs|ms|prof)\.?\s+[A-Za-z]+(?:\s+[A-Z][a-z]+)?)\s+(?:ko|to|ke\s+saath|with|without|about|regarding|for|par|on)\b|"
-        r"\b(?:inform|tell|message|whatsapp|email|mail|send\s+to|to)\s+((?:dr|mr|mrs|ms|prof)\.?\s+[A-Za-z]+(?:\s+[A-Z][a-z]+)?)\b|"
+        r"(?:^|\s)((?:dr|mr|mrs|ms|prof)\.?\s+[A-Za-z]+(?:\s+[A-Z][a-z]+)?)\s+(?:at|on|ko|to|ke\s+saath|with|without|about|regarding|for|par)\b|"
+        r"\b(?:inform|tell|message|whatsapp|email|mail|send\s+to|to)\s+((?:dr|mr|mrs|ms|prof)\.?\s+[A-Za-z]+(?:\s+[A-Z][a-z]+)?)(?=\s+(?:at|on|about|regarding|for)\b|\s|$)|"
         r"((?:डॉ\.?\s+)[\u0900-\u097F]+(?:\s+[\u0900-\u097F]+)?)\s+(?:को|से)"
     )
     hon_m = re.search(hon_pat, pos_text, re.IGNORECASE)
     if hon_m:
         cand = next((g for g in hon_m.groups() if g), "").strip()
+        cand = re.sub(r"\s+(?:at|on|for|about|regarding)$", "", cand, flags=re.IGNORECASE).strip()
         if cand and cand.lower() not in excluded_l:
             return cand
 
-    # Check explicit Hindi/Hinglish pattern: "<name> ko" or "<name> को"
-    for m in re.finditer(r"(?:^|\s)([A-Za-z\u0900-\u097F][A-Za-z\u0900-\u097F.]{1,30})\s+(?:ko|को)(?!\s+(?:mat|nahi|मत|नहीं)\b)", pos_text, re.IGNORECASE):
+    # Check explicit Hindi/Hinglish pattern: "<name> [(+phone)] ko" or "<name> को"
+    for m in re.finditer(
+        r"(?:^|\s)([A-Za-z\u0900-\u097F][A-Za-z\u0900-\u097F.]{1,30})(?:\s*\([^)]{3,25}\))?\s+(?:ko|को)(?!\s+(?:mat|nahi|मत|नहीं)\b)",
+        pos_text,
+        re.IGNORECASE,
+    ):
         cand = m.group(1).strip()
         if cand.lower() not in stop_words and cand.lower() not in excluded_l:
             return cand
@@ -343,6 +349,16 @@ def _extract_recipient(
     if rel_m:
         return rel_m.group(1)
     return None
+
+
+def _extract_inline_phone(text: str) -> str | None:
+    m = re.search(r"(?<![\w])(\+\d{8,15})(?!\d)", text)
+    return m.group(1) if m else None
+
+
+def _extract_inline_email(text: str) -> str | None:
+    m = re.search(r"\b([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b", text)
+    return m.group(1).lower() if m else None
 
 
 def _extract_event_title(text: str) -> str:
@@ -433,7 +449,8 @@ def _try_parse_correction(
     )
     replace_rec_m = re.search(
         r"\b([A-Za-z]+)\s+ko\s+bhej(?:na|o)?\b|"
-        r"\b(?:instead\s+of\s+[A-Za-z]+.*?(?:to|message|email|whatsapp)\s+|replace\s+[A-Za-z]+\s+with\s+|send\s+to\s+)([A-Za-z]+)\b",
+        r"\b(?:instead\s+of\s+[A-Za-z]+.*?(?:to|message|email|whatsapp|for)\s+|replace\s+[A-Za-z]+\s+with\s+|send\s+to\s+|"
+        r"(?:prepare|send|make)\s+(?:it\s+)?(?:for|to)\s+)([A-Za-z][A-Za-z. ]{1,40}?)(?=\s*\(|\s+(?:instead|not|mat)\b|\s|$)",
         lower,
     )
     if remove_m and not replace_rec_m:
@@ -451,10 +468,11 @@ def _try_parse_correction(
         if target != "auto":
             corrections.append(ProposedCorrection(operation="remove_action", target_hint=target))
 
-    # Recipient replacement ("Aman ko mat bhejna, Rahul ko bhejna" or "replace Aman with Rahul")
+    # Recipient replacement ("Aman ko mat bhejna, Rahul ko bhejna", "prepare it for Sunita Auntie instead of Vikram")
     _, _, excluded = _extract_negative_constraints(text)
     if replace_rec_m:
-        new_rec = _extract_recipient(text, known_contacts, excluded, active_plan_summary)
+        raw_repl = next((g for g in replace_rec_m.groups() if g), "") or ""
+        new_rec = raw_repl.strip() or _extract_recipient(text, known_contacts, excluded, active_plan_summary)
         if new_rec:
             target = (
                 "email"
@@ -465,7 +483,7 @@ def _try_parse_correction(
                 ProposedCorrection(
                     operation="replace_recipient",
                     target_hint=target,
-                    new_recipient_query=new_rec,
+                    new_recipient_query=new_rec.title() if new_rec.islower() else new_rec,
                 )
             )
     elif excluded and not corrections:
@@ -625,16 +643,30 @@ def parse_command_deterministic(
         raise ValidationDomainError(dt_res.invalid_reason or "Invalid date or time in command.")
     offset_min = extract_reminder_offset_minutes(text)
 
+    has_cal_entity = bool(_CALENDAR_CUES.search(command_clause))
+    if has_ics:
+        # Distinguish "Export existing <event> to ICS" vs bare "Export .ics" (unsupported) vs "Schedule <event> and export ICS"
+        pre_ics = re.split(r"\.?\bics\b|आईसीएस", command_clause, maxsplit=1, flags=re.IGNORECASE)[0]
+        has_cal_create_verb = bool(
+            re.search(
+                r"\b(add|schedule|schedle|create|book|set|put|rakh|daal|dal|banao)\b|बनाओ|जोड़|रख|डाल",
+                pre_ics,
+                re.IGNORECASE,
+            )
+        ) and not bool(re.search(r"\b(export|download)\b", pre_ics, re.IGNORECASE))
+        if has_calendar and not has_cal_create_verb and dt_res.hour is None and not has_email and not has_whatsapp:
+            has_calendar = False
+
     if (
         has_ics
         and not has_calendar
         and not has_whatsapp
         and not has_email
         and (
-            dt_res.date_resolved is not None
-            or dt_res.hour is not None
-            or re.search(r"\b(add|schedule|create|book|set|karo|kar\s+do|kar\s+dena)\b", command_clause, re.IGNORECASE)
+            dt_res.hour is not None
+            or re.search(r"\b(add|schedule|create|book|set)\b|बनाओ|जोड़", command_clause, re.IGNORECASE)
         )
+        and has_cal_entity
     ):
         has_calendar = True
 
@@ -680,14 +712,14 @@ def parse_command_deterministic(
             )
         )
 
-    if has_ics and cal_ref:
+    if has_ics and (cal_ref or has_cal_entity):
         actions.append(
             ProposedActionSpec(
                 ref_id="act_ics",
                 action_type="calendar_export_ics",
                 params={"source_action_ref": cal_ref, "title": event_title},
-                depends_on_refs=[cal_ref],
-                data_dependency_refs=[cal_ref],
+                depends_on_refs=[cal_ref] if cal_ref else [],
+                data_dependency_refs=[cal_ref] if cal_ref else [],
                 human_title="Prepare .ics calendar export",
                 human_description=f"Generate .ics file for '{event_title}'.",
             )
@@ -774,20 +806,24 @@ def parse_command_deterministic(
         )
 
     if has_whatsapp:
+        inline_phone = _extract_inline_phone(text)
         recipient = _extract_recipient(text, known, excluded, active_plan_summary) or ""
         # Contradiction fallback: if message explicitly conflicts with negative constraint for a recipient, allow clarification
         if not recipient and uncertainty_hint and excluded:
             recipient = excluded[0]
-        if recipient:
-            tmpl = f"Hi {recipient}, quick update: {event_title} is scheduled for {{datetime}}."
+        if recipient or inline_phone:
+            disp_rec = recipient or inline_phone or "Recipient"
+            tmpl = f"Hi {disp_rec}, quick update: {event_title} is scheduled for {{datetime}}."
             msg = tmpl
             data_deps = [cal_ref] if cal_ref else []
             wa_params: dict = {
-                "recipient_query": recipient,
-                "message": msg if cal_ref else (payload_body or f"Hi {recipient}, {text}"),
+                "recipient_query": disp_rec,
+                "message": msg if cal_ref else (payload_body or f"Hi {disp_rec}, {text}"),
                 "source_action_ref": cal_ref,
                 "message_template": tmpl if cal_ref else None,
             }
+            if inline_phone:
+                wa_params["phone_e164"] = inline_phone
             if uncertainty_hint and not cal_ref:
                 wa_params["uncertainty_prompt"] = uncertainty_hint
             # Note: WhatsApp draft has a DATA dependency on the event time, NOT a mandatory execution dependency
@@ -798,8 +834,8 @@ def parse_command_deterministic(
                     params=wa_params,
                     depends_on_refs=[],
                     data_dependency_refs=data_deps,
-                    human_title=f"Prepare WhatsApp message for {recipient}",
-                    human_description=f"Prepare WhatsApp draft for {recipient} (requires your Send tap).",
+                    human_title=f"Prepare WhatsApp message for {disp_rec}",
+                    human_description=f"Prepare WhatsApp draft for {disp_rec} (requires your Send tap).",
                 )
             )
         elif not excluded:
@@ -821,19 +857,23 @@ def parse_command_deterministic(
             )
 
     if has_email:
-        recipient = _extract_recipient(text, known, excluded, active_plan_summary) or "unknown"
+        inline_email = _extract_inline_email(text)
+        recipient = _extract_recipient(text, known, excluded, active_plan_summary) or (inline_email or "unknown")
         tmpl = f"Hello {recipient},\n\nThis is a note regarding {event_title} scheduled for {{datetime}}.\n\nRegards"
+        email_params: dict = {
+            "recipient_query": recipient,
+            "subject": f"Update: {event_title}",
+            "body": tmpl if cal_ref else (payload_body or f"Hello,\n\n{text}\n"),
+            "source_action_ref": cal_ref,
+            "body_template": tmpl if cal_ref else None,
+        }
+        if inline_email:
+            email_params["recipient_email"] = inline_email
         actions.append(
             ProposedActionSpec(
                 ref_id="act_email",
                 action_type="email_draft",
-                params={
-                    "recipient_query": recipient,
-                    "subject": f"Update: {event_title}",
-                    "body": tmpl if cal_ref else (payload_body or f"Hello,\n\n{text}\n"),
-                    "source_action_ref": cal_ref,
-                    "body_template": tmpl if cal_ref else None,
-                },
+                params=email_params,
                 depends_on_refs=[],
                 data_dependency_refs=[cal_ref] if cal_ref else [],
                 human_title=f"Prepare email draft for {recipient}",
@@ -880,5 +920,8 @@ def is_high_confidence_fast_path(text: str, out: IntelligenceOutput) -> bool:
             return False
         if act.action_type in {"whatsapp_prepare", "email_draft"} and act.params.get("recipient_query") in {"", "unknown"}:
             return False
+    # If a compound conjunction connects multiple clauses but only 1 action parsed, let LFM3 check for second action
+    if len(out.actions) == 1 and re.search(r"\b(?:and|aur|plus)\b|और", text, re.IGNORECASE) and len(text.split()) > 10:
+        return False
     # High confidence when explicit domain anchors + structured entities matched cleanly
     return len(text.split()) <= 28

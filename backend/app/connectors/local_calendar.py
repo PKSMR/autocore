@@ -186,6 +186,15 @@ class LocalCalendarExportConnector:
                     event_id = dep_payload["event_id"]
                     break
 
+        if not event_id and params.get("title"):
+            q_title = str(params["title"]).strip().lower()
+            if q_title:
+                from sqlalchemy import desc, select
+                candidates = list(db.scalars(select(CalendarEvent).order_by(desc(CalendarEvent.created_at))).all())
+                matched = next((ev for ev in candidates if q_title in ev.title.lower() or ev.title.lower() in q_title), None)
+                if matched is not None:
+                    event_id = matched.id
+
         if not event_id:
             return ConnectorExecutionResult(
                 final_status=ActionStatus.FAILED,

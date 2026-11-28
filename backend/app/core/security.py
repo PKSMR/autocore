@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hmac
 import ipaddress
 import re
 import socket
@@ -218,4 +219,30 @@ class OriginAndRateLimitMiddleware(BaseHTTPMiddleware):
                 },
             )
         window.append(now)
+
+        # 4. Optional protected-demo bearer/token authentication gate when AUTOCORE_DEMO_ACCESS_TOKEN is configured
+        if self.settings.demo_access_token:
+            path = request.url.path
+            is_public_probe = (request.method == "GET") and (
+                path in self._RATE_LIMIT_EXEMPT_PATHS
+                or (not path.startswith("/api/"))
+            )
+            if not is_public_probe and request.method != "OPTIONS":
+                auth_header = (request.headers.get("authorization") or "").strip()
+                bearer = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+                alt_tok = (request.headers.get("x-autocore-demo-token") or "").strip()
+                provided = bearer or alt_tok
+                if not provided or not hmac.compare_digest(provided, self.settings.demo_access_token):
+                    return JSONResponse(
+                        status_code=401,
+                        content={
+                            "error": {
+                                "code": "UNAUTHENTICATED",
+                                "message": "Valid demo access token required in protected demo mode.",
+                                "details": {},
+                                "recoverable": True,
+                            }
+                        },
+                    )
+
         return await call_next(request)

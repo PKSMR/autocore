@@ -14,9 +14,13 @@ from app.core.config import Settings, get_settings
 from app.core.security import is_safe_local_or_https_url
 from app.intelligence.fallback_parser import (
     _EMAIL_CUES,
+    _ICS_CUES,
     _NON_ACTIONABLE_CHAT_PATTERNS,
+    _TASK_COMPLETE_CUES,
     _UNSUPPORTED_PATTERNS,
     _WHATSAPP_CUES,
+    _extract_inline_email,
+    _extract_inline_phone,
     _extract_negative_constraints,
     _split_message_payload_clause,
     _try_parse_correction,
@@ -276,6 +280,7 @@ def _compile_wire_output(parsed_dict: dict[str, Any], prompt_payload: dict[str, 
             cal_ref_id = str(item.get("id") or "a1")
             break
 
+    valid_wire_ids = {str(x.get("id") or f"a{i + 1}")[:32] for i, x in enumerate(raw_actions)}
     specs: list[ProposedActionSpec] = []
     seen_wire_keys: set[tuple[str, str]] = set()
     for idx, item in enumerate(raw_actions):
@@ -290,8 +295,11 @@ def _compile_wire_output(parsed_dict: dict[str, Any], prompt_payload: dict[str, 
         ):
             continue
         seen_wire_keys.add(dedupe_key)
-        src_ref = item.get("source_ref")
-        if src_ref is None and cal_ref_id and atype in {"calendar_export_ics", "reminder_create"}:
+        raw_src = item.get("source_ref")
+        src_ref = str(raw_src).strip() if raw_src is not None else None
+        if not src_ref or src_ref.lower() in {"none", "null", "n/a"} or src_ref == ref_id or src_ref not in valid_wire_ids:
+            src_ref = None
+        if src_ref is None and cal_ref_id and cal_ref_id != ref_id and atype in {"calendar_export_ics", "reminder_create"}:
             src_ref = cal_ref_id
 
         deps: list[str] = []
@@ -340,11 +348,14 @@ def _compile_wire_output(parsed_dict: dict[str, Any], prompt_payload: dict[str, 
         elif atype == "whatsapp_prepare":
             rec = str(item.get("recipient") or "unknown").strip()[:120] or "unknown"
             msg = str(item.get("message") or prompt_payload.get("instruction") or f"Update for {rec}")[:2000]
+            inline_phone = _extract_inline_phone(str(prompt_payload.get("instruction") or ""))
             params = {
                 "recipient_query": rec,
                 "message": msg,
                 "source_action_ref": src_ref if (src_ref and "{datetime}" in msg) else (cal_ref_id if ("{datetime}" in msg or cal_ref_id) else None),
             }
+            if inline_phone:
+                params["phone_e164"] = inline_phone
             if params["source_action_ref"] and "{datetime}" in msg:
                 params["message_template"] = msg
                 data_deps = [str(params["source_action_ref"])]
@@ -354,12 +365,15 @@ def _compile_wire_output(parsed_dict: dict[str, Any], prompt_payload: dict[str, 
             rec = str(item.get("recipient") or "unknown").strip()[:120] or "unknown"
             subj = str(item.get("subject") or item.get("title") or "Update")[:300]
             body = str(item.get("message") or prompt_payload.get("instruction") or f"Hello {rec},\n\nRegarding update.\n")[:4000]
+            inline_email = _extract_inline_email(str(prompt_payload.get("instruction") or ""))
             params = {
                 "recipient_query": rec,
                 "subject": subj,
                 "body": body,
                 "source_action_ref": src_ref if (src_ref and "{datetime}" in body) else (cal_ref_id if ("{datetime}" in body or cal_ref_id) else None),
             }
+            if inline_email:
+                params["recipient_email"] = inline_email
             if params["source_action_ref"] and "{datetime}" in body:
                 params["body_template"] = body
                 data_deps = [str(params["source_action_ref"])]
@@ -632,8 +646,22 @@ def _apply_post_llm_safety_guards(
         llm_out.corrections = []
         return llm_out
 
+    if _UNSUPPORTED_PATTERNS.search(bounded_text) or _NON_ACTIONABLE_CHAT_PATTERNS.search(bounded_text):
+        return parse_command_deterministic(
+            text=bounded_text,
+            reference_now_utc=datetime.now(),
+            tz_name="Asia/Kolkata",
+            known_contacts=[],
+            active_plan_summary=None,
+        )
+
     if det_check.kind == "unsupported":
-        return det_check
+        # Preserve hard safety/full-negative refusals; allow genuine LLM recovery when det merely missed phrasing
+        has_full_negative = bool(
+            re.search(r"\b(?:forget\s+it|never\s+mind|don'?t\s+(?:create|do)\s+any|chhod\s+do|mat\s+karo)\b", bounded_text, re.I)
+        )
+        if has_full_negative or llm_out.kind == "unsupported":
+            return det_check
 
     if llm_out.kind == "correction" and det_check.kind == "correction":
         # Deterministic correction parser already handles negation/dates/time safely
@@ -652,7 +680,7 @@ def _apply_post_llm_safety_guards(
                 continue
             if block_email and act.action_type == "email_draft":
                 continue
-            if act.action_type == "calendar_export_ics" and "calendar_export_ics" not in det_types:
+            if act.action_type == "calendar_export_ics" and "calendar_export_ics" not in det_types and not _ICS_CUES.search(bounded_text):
                 continue
             if act.action_type == "reminder_create" and "reminder_create" not in det_types:
                 continue
@@ -660,7 +688,7 @@ def _apply_post_llm_safety_guards(
                 continue
             if act.action_type == "email_draft" and det_types and "email_draft" not in det_types and not _EMAIL_CUES.search(bounded_text):
                 continue
-            if act.action_type == "task_complete" and det_types and "task_complete" not in det_types:
+            if act.action_type == "task_complete" and det_types and "task_complete" not in det_types and not _TASK_COMPLETE_CUES.search(bounded_text):
                 continue
             if (
                 act.action_type == "calendar_create_event"
