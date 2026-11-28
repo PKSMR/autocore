@@ -1,21 +1,22 @@
 from __future__ import annotations
 
-import copy
 import json
 import logging
 import re
 import threading
+from collections import Counter
 from datetime import datetime, timedelta
 from typing import Any, Protocol
 
 import httpx
-
 from app.core.config import Settings, get_settings
 from app.core.security import is_safe_local_or_https_url
 from app.intelligence.fallback_parser import (
+    _CALENDAR_CUES,
     _EMAIL_CUES,
     _ICS_CUES,
     _NON_ACTIONABLE_CHAT_PATTERNS,
+    _REMINDER_CUES,
     _TASK_COMPLETE_CUES,
     _TASK_CREATE_CUES,
     _UNSUPPORTED_PATTERNS,
@@ -23,6 +24,7 @@ from app.intelligence.fallback_parser import (
     _extract_duration_minutes_with_flag,
     _extract_inline_email,
     _extract_inline_phone,
+    _has_full_negative_refusal,
     _split_message_payload_clause,
     _strip_negated_clauses,
     _try_parse_correction,
@@ -37,7 +39,11 @@ from app.planning.datetime_resolver import (
 )
 from app.schemas.actions import validate_action_params
 from app.schemas.api import ModelStatusResponse
-from app.schemas.intelligence import IntelligenceOutput, ProposedActionSpec, ProposedCorrection
+from app.schemas.intelligence import (
+    IntelligenceOutput,
+    ProposedActionSpec,
+    ProposedCorrection,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -695,20 +701,83 @@ def _enrich_dates_deterministically(out: IntelligenceOutput, prompt_payload: dic
     return out
 
 
+_MULTI_TASK_CUE_RE = re.compile(
+    r"\b(?:two|three|four|2|3|4)\s+tasks?\b",
+    re.IGNORECASE,
+)
+
+
+def _is_deterministic_complete_and_evidenced(text: str, det_out: IntelligenceOutput) -> bool:
+    """Return True when deterministic output is complete, unambiguous, and strongly evidenced."""
+    if det_out.kind == "correction":
+        return True
+    if det_out.kind == "unsupported":
+        return bool(
+            _UNSUPPORTED_PATTERNS.search(text)
+            or _NON_ACTIONABLE_CHAT_PATTERNS.search(text)
+            or _has_full_negative_refusal(text)
+        )
+    if det_out.kind != "new_plan" or not det_out.actions:
+        return False
+
+    if _MULTI_TASK_CUE_RE.search(text) and sum(1 for a in det_out.actions if a.action_type == "task_create") < 2:
+        return False
+
+    pos_text = _strip_negated_clauses(text)
+    _, payload_body = _split_message_payload_clause(pos_text)
+    if (
+        len(det_out.actions) == 1
+        and payload_body is None
+        and re.search(r"\b(?:and|aur|plus)\b|और", pos_text, re.IGNORECASE)
+        and len(pos_text.split()) > 10
+    ):
+        return False
+
+    for act in det_out.actions:
+        if act.action_type in {"whatsapp_prepare", "email_draft"}:
+            if str(act.params.get("recipient_query") or "").strip().lower() in {"", "unknown"}:
+                return False
+        if act.action_type == "calendar_create_event" and act.params.get("date_missing"):
+            return False
+        if act.action_type == "reminder_create" and not act.params.get("remind_at_utc") and act.params.get("offset_minutes") is None:
+            return False
+    return True
+
+
+def _has_grounded_action_evidence(pos_text: str, action: ProposedActionSpec, det_types: set[str]) -> bool:
+    """Verify an LLM-proposed action has explicit textual cue grounding in positive text."""
+    atype = action.action_type
+    if atype in det_types:
+        return True
+    if atype == "calendar_create_event":
+        if det_types and det_types <= {"reminder_create", "task_create", "task_complete", "calendar_export_ics"}:
+            if not (re.search(r"\b(?:or|ya)\b|या", pos_text, re.IGNORECASE) and _CALENDAR_CUES.search(pos_text)):
+                return False
+        return bool(_CALENDAR_CUES.search(pos_text))
+    if atype == "calendar_export_ics":
+        return bool(_ICS_CUES.search(pos_text))
+    if atype == "reminder_create":
+        return bool(_REMINDER_CUES.search(pos_text))
+    if atype == "whatsapp_prepare":
+        return bool(_WHATSAPP_CUES.search(pos_text))
+    if atype == "email_draft":
+        return bool(_EMAIL_CUES.search(pos_text))
+    if atype == "task_complete":
+        return bool(_TASK_COMPLETE_CUES.search(pos_text))
+    if atype == "task_create":
+        return bool(_TASK_CREATE_CUES.search(pos_text))
+    return False
+
+
 def _apply_post_llm_safety_guards(
     bounded_text: str,
     llm_out: IntelligenceOutput,
     det_check: IntelligenceOutput,
 ) -> IntelligenceOutput:
-    """Enforce deterministic safety invariants and grounded semantic reconciliation on LLM output."""
-    if llm_out.kind == "unsupported":
-        if det_check.kind != "unsupported":
+    """Enforce deterministic safety invariants and grounded candidate arbitration on LLM output."""
+    if _UNSUPPORTED_PATTERNS.search(bounded_text) or _NON_ACTIONABLE_CHAT_PATTERNS.search(bounded_text) or _has_full_negative_refusal(bounded_text):
+        if det_check.kind == "unsupported":
             return det_check
-        llm_out.actions = []
-        llm_out.corrections = []
-        return llm_out
-
-    if _UNSUPPORTED_PATTERNS.search(bounded_text) or _NON_ACTIONABLE_CHAT_PATTERNS.search(bounded_text):
         return parse_command_deterministic(
             text=bounded_text,
             reference_now_utc=datetime.now(),
@@ -717,16 +786,41 @@ def _apply_post_llm_safety_guards(
             active_plan_summary=None,
         )
 
-    if det_check.kind == "unsupported":
-        # Preserve hard safety/full-negative refusals; allow genuine LLM recovery when det merely missed phrasing
-        has_full_negative = bool(
-            re.search(r"\b(?:forget\s+it|never\s+mind|don'?t\s+(?:create|do)\s+any|chhod\s+do|mat\s+karo)\b", bounded_text, re.I)
-        )
-        if has_full_negative or llm_out.kind == "unsupported":
-            return det_check
-
     if det_check.kind == "correction":
         return det_check
+
+    if llm_out.kind == "unsupported":
+        if det_check.kind != "unsupported":
+            return det_check
+        llm_out.actions = []
+        llm_out.corrections = []
+        return llm_out
+
+    if det_check.kind == "unsupported":
+        if llm_out.kind != "new_plan" or not llm_out.actions:
+            return det_check
+        pos_rescue_text = _strip_negated_clauses(bounded_text)
+        neg_c = extract_negative_constraints_detailed(bounded_text)
+        excluded_l = {e.lower() for e in neg_c.excluded_recipients}
+        rescued: list[ProposedActionSpec] = []
+        for act in llm_out.actions:
+            if act.action_type in neg_c.blocked_actions:
+                continue
+            if neg_c.block_whatsapp and act.action_type == "whatsapp_prepare":
+                continue
+            if neg_c.block_email and act.action_type == "email_draft":
+                continue
+            if act.action_type in {"whatsapp_prepare", "email_draft"} and excluded_l:
+                rec = str(act.params.get("recipient_query", "")).lower()
+                if any(ex in rec for ex in excluded_l):
+                    continue
+            if not _has_grounded_action_evidence(pos_rescue_text, act, set()):
+                continue
+            rescued.append(act)
+        if not rescued:
+            return det_check
+        llm_out.actions = rescued
+        return llm_out
 
     if llm_out.kind == "new_plan":
         neg_c = extract_negative_constraints_detailed(bounded_text)
@@ -750,23 +844,7 @@ def _apply_post_llm_safety_guards(
                 continue
             if block_email and act.action_type == "email_draft":
                 continue
-            if act.action_type == "calendar_export_ics" and "calendar_export_ics" not in det_types and not _ICS_CUES.search(pos_bounded_text):
-                continue
-            if act.action_type == "reminder_create" and "reminder_create" not in det_types:
-                continue
-            if act.action_type == "whatsapp_prepare" and det_types and "whatsapp_prepare" not in det_types and not _WHATSAPP_CUES.search(pos_bounded_text):
-                continue
-            if act.action_type == "email_draft" and det_types and "email_draft" not in det_types and not _EMAIL_CUES.search(pos_bounded_text):
-                continue
-            if act.action_type == "task_complete" and det_types and "task_complete" not in det_types and not _TASK_COMPLETE_CUES.search(pos_bounded_text):
-                continue
-            if act.action_type == "task_create" and det_types and "task_create" not in det_types and not _TASK_CREATE_CUES.search(pos_bounded_text):
-                continue
-            if (
-                act.action_type == "calendar_create_event"
-                and det_types
-                and det_types <= {"reminder_create", "task_create", "task_complete"}
-            ):
+            if not _has_grounded_action_evidence(pos_bounded_text, act, det_types):
                 continue
             if act.action_type in {"whatsapp_prepare", "email_draft"} and excluded_l:
                 rec = str(act.params.get("recipient_query", "")).lower()
@@ -823,33 +901,82 @@ def _apply_post_llm_safety_guards(
                     deduped.append(a)
                 filtered = deduped
 
-        # Reconcile semantically with det_check: merge omitted deterministic actions & improve weak recipients
-        if det_check.kind == "new_plan":
-            det_by_type = {a.action_type: a for a in det_check.actions}
-            llm_cal_ref = next((a.ref_id for a in filtered if a.action_type == "calendar_create_event"), None)
+        # Candidate arbitration (never blindly merge conflicting/corrupted LLM proposals into strong deterministic plans)
+        det_counts = Counter(a.action_type for a in det_check.actions)
+        llm_counts = Counter(a.action_type for a in filtered)
+        det_complete = _is_deterministic_complete_and_evidenced(bounded_text, det_check)
 
+        if det_counts == llm_counts:
+            if det_complete:
+                # Deterministic parsing already extracted complete actions, dependencies, and recipients;
+                # LLM agreed on action types, so preserve deterministic fields with local_llm attribution.
+                return det_check.model_copy(update={"interpretation_mode": llm_out.interpretation_mode})
+            det_by_type_list: dict[str, list[ProposedActionSpec]] = {}
+            for da in det_check.actions:
+                det_by_type_list.setdefault(da.action_type, []).append(da)
+            pronoun_recs = {"", "unknown", "him", "her", "them", "usko", "unko", "use"}
             for act in filtered:
-                det_match = det_by_type.get(act.action_type)
-                if det_match is not None and act.action_type in {"whatsapp_prepare", "email_draft"}:
+                matches = det_by_type_list.get(act.action_type) or []
+                det_match = matches.pop(0) if matches else None
+                if det_match is None:
+                    continue
+                if det_match.depends_on_refs and not act.depends_on_refs:
+                    act.depends_on_refs = list(det_match.depends_on_refs)
+                if det_match.data_dependency_refs and not act.data_dependency_refs:
+                    act.data_dependency_refs = list(det_match.data_dependency_refs)
+                for flag_key in (
+                    "time_ambiguous",
+                    "date_missing",
+                    "hour_hint",
+                    "minute_hint",
+                    "date_hint",
+                    "time_hint",
+                    "ambiguity_note",
+                    "uncertainty_prompt",
+                    "conflict_options",
+                    "source_action_ref",
+                    "message_template",
+                    "body_template",
+                ):
+                    if flag_key in det_match.params and det_match.params[flag_key] is not None:
+                        if flag_key in {"time_ambiguous", "date_missing", "uncertainty_prompt", "conflict_options", "ambiguity_note"}:
+                            act.params[flag_key] = det_match.params[flag_key]
+                        elif act.params.get(flag_key) is None:
+                            act.params[flag_key] = det_match.params[flag_key]
+                if act.action_type in {"whatsapp_prepare", "email_draft"}:
                     llm_rec = str(act.params.get("recipient_query") or "").strip().lower()
                     det_rec = str(det_match.params.get("recipient_query") or "").strip()
-                    if (not llm_rec or llm_rec == "unknown") and det_rec and det_rec.lower() != "unknown":
-                        act.params["recipient_query"] = det_rec
+                    if det_rec and det_rec.lower() not in pronoun_recs:
+                        if llm_rec in pronoun_recs or det_rec.lower() in bounded_text.lower():
+                            act.params["recipient_query"] = det_rec
+                if act.action_type == "reminder_create":
+                    if act.params.get("offset_minutes") is None and det_match.params.get("offset_minutes") is not None:
+                        act.params["offset_minutes"] = det_match.params["offset_minutes"]
+                        if det_match.params.get("remind_at_utc"):
+                            act.params["remind_at_utc"] = det_match.params["remind_at_utc"]
+        elif det_complete:
+            # Deterministic parsing is complete & strongly evidenced: never let weaker/hallucinated LLM output drop or corrupt it.
+            return det_check
+        else:
+            # Deterministic was incomplete: allow genuine LLM completion if it is a valid superset or fills missing entities;
+            # on material disagreement (neither is a superset of the other), clarify rather than blindly merging.
+            is_superset = all(llm_counts[k] >= det_counts[k] for k in det_counts)
+            if not is_superset:
+                if "uncertainty_prompt" not in det_check.actions[0].params:
+                    det_labels = ", ".join(sorted(det_types))
+                    llm_labels = ", ".join(sorted(llm_counts.keys()))
+                    det_check.actions[0].params["uncertainty_prompt"] = {
+                        "field_name": "intent_confirmation",
+                        "question": f"I noticed two possible interpretations ({det_labels} vs {llm_labels}). Please confirm whether to proceed with {det_labels}.",
+                        "options": [
+                            {"value": "proceed", "label": f"Proceed with {det_labels}"},
+                            {"value": "cancel", "label": "Cancel and rephrase"},
+                        ],
+                        "allowed_format": "choice",
+                    }
+                return det_check
 
-            llm_types_after = {a.action_type for a in filtered}
-            missing_types = det_types - llm_types_after - blocked_actions
-            for da in det_check.actions:
-                if da.action_type in missing_types:
-                    cloned = copy.deepcopy(da)
-                    cloned.ref_id = f"det_{cloned.ref_id}"
-                    if llm_cal_ref and cloned.params.get("source_action_ref"):
-                        cloned.params["source_action_ref"] = llm_cal_ref
-                        if cloned.action_type in {"reminder_create", "calendar_export_ics"}:
-                            cloned.depends_on_refs = [llm_cal_ref]
-                        cloned.data_dependency_refs = [llm_cal_ref]
-                    filtered.append(cloned)
-
-        # Guarantee referential integrity across all retained action refs after filtering/reconciliation
+        # Guarantee referential integrity across all retained action refs after arbitration
         valid_ids = {a.ref_id for a in filtered}
         cal_ref_final = next((a.ref_id for a in filtered if a.action_type == "calendar_create_event"), None)
         for act in filtered:

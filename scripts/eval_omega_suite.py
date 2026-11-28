@@ -17,6 +17,7 @@ and measures:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -29,6 +30,7 @@ import threading
 import time
 import tracemalloc
 import zipfile
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -38,10 +40,11 @@ import httpx
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BACKEND_DIR = REPO_ROOT / "backend"
+SCRIPTS_DIR = REPO_ROOT / "scripts"
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
-
-from fastapi.testclient import TestClient  # noqa: E402
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 
 from app.core.config import Settings, get_settings  # noqa: E402
 from app.core.errors import PolicyRejectionError, ValidationDomainError  # noqa: E402
@@ -53,16 +56,29 @@ from app.orchestration.engine import execute_plan, record_plan_approvals  # noqa
 from app.persistence.database import dispose_engine, get_session_factory, init_engine  # noqa: E402
 from app.persistence.models import (  # noqa: E402
     CalendarEvent,
+    CommunicationDraft,
     ConversationSession,
+    ReminderItem,
     TaskItem,
 )
 from app.planning.engine import apply_corrections_to_plan, create_plan_from_intelligence  # noqa: E402
-from app.schemas.actions import ActionStatus  # noqa: E402
 from app.schemas.api import ContactCreateRequest  # noqa: E402
 from app.schemas.intelligence import IntelligenceOutput, ProposedActionSpec  # noqa: E402
 from app.services.contacts import create_contact  # noqa: E402
 from app.services.plans import build_active_plan_context, serialize_plan  # noqa: E402
+from app.services.undo import list_eligible_undo_targets  # noqa: E402
 from app.speech.engine import SpeechService  # noqa: E402
+from eval_human_speech import (  # noqa: E402
+    evaluate_correction_transition,
+    evaluate_new_plan_response,
+    safe_rate_pct,
+    snapshot_persisted_state,
+    snapshot_plan,
+    verify_execution_statuses,
+    verify_persisted_side_effects,
+)
+from fastapi.testclient import TestClient  # noqa: E402
+from sqlalchemy import select  # noqa: E402
 
 CORRECTION_OP_MAP = {
     "time_shift": "update_time",
@@ -367,8 +383,8 @@ def _default_active_ctx_plan(db, sess: ConversationSession, ref_now: datetime) -
                 action_type="calendar_create_event",
                 params={
                     "title": "Doctor Appointment",
-                    "start_at_utc": (ref_now + timedelta(days=1)).isoformat(),
-                    "end_at_utc": (ref_now + timedelta(days=1, hours=1)).isoformat(),
+                    "start_at_utc": ref_now.isoformat(),
+                    "end_at_utc": (ref_now + timedelta(hours=1)).isoformat(),
                     "duration_minutes": 60,
                     "timezone": "Asia/Kolkata",
                 },
@@ -382,7 +398,7 @@ def _default_active_ctx_plan(db, sess: ConversationSession, ref_now: datetime) -
                     "title": "Reminder",
                     "offset_minutes": 60,
                     "source_action_ref": "a1",
-                    "remind_at_utc": (ref_now + timedelta(days=1) - timedelta(hours=1)).isoformat(),
+                    "remind_at_utc": (ref_now - timedelta(hours=1)).isoformat(),
                     "timezone": "Asia/Kolkata",
                 },
                 depends_on_refs=["a1"],
@@ -393,7 +409,12 @@ def _default_active_ctx_plan(db, sess: ConversationSession, ref_now: datetime) -
             ProposedActionSpec(
                 ref_id="a3",
                 action_type="whatsapp_prepare",
-                params={"recipient_query": "Aman Verma", "message": "Update: Doctor Appointment", "source_action_ref": "a1"},
+                params={
+                    "recipient_query": "Aman Verma",
+                    "message": "Update: Doctor Appointment at {datetime}",
+                    "message_template": "Update: Doctor Appointment at {datetime}",
+                    "source_action_ref": "a1",
+                },
                 data_dependency_refs=["a1"],
                 human_title="Prepare WhatsApp message for Aman Verma",
                 human_description="Seed wa",
@@ -401,7 +422,13 @@ def _default_active_ctx_plan(db, sess: ConversationSession, ref_now: datetime) -
             ProposedActionSpec(
                 ref_id="a4",
                 action_type="email_draft",
-                params={"recipient_query": "Rahul Sharma", "subject": "Meeting", "body": "Update: Doctor Appointment", "source_action_ref": "a1"},
+                params={
+                    "recipient_query": "Rahul Sharma",
+                    "subject": "Meeting",
+                    "body": "Update: Doctor Appointment at {datetime}",
+                    "body_template": "Update: Doctor Appointment at {datetime}",
+                    "source_action_ref": "a1",
+                },
                 data_dependency_refs=["a1"],
                 human_title="Prepare email draft for Rahul Sharma",
                 human_description="Seed email",
@@ -428,7 +455,13 @@ def _has_expected_entities(case: dict[str, Any]) -> bool:
     exp = case.get("expected") or {}
     if exp.get("kind", "new_plan") != "new_plan":
         return False
-    return bool(exp.get("date") or exp.get("recipient") or (exp.get("offset_minutes") is not None) or exp.get("excluded_recipients"))
+    return bool(
+        exp.get("date")
+        or exp.get("time_hm")
+        or exp.get("recipient")
+        or (exp.get("offset_minutes") is not None)
+        or exp.get("excluded_recipients")
+    )
 
 
 def _check_entity_accuracy(case: dict[str, Any], plan_dict: dict[str, Any] | None) -> bool | None:
@@ -437,51 +470,61 @@ def _check_entity_accuracy(case: dict[str, Any], plan_dict: dict[str, Any] | Non
     if not plan_dict:
         return False
     exp = case["expected"]
-    actions = plan_dict.get("actions") or []
-    clrs = plan_dict.get("pending_clarifications") or []
+    res = evaluate_new_plan_response(
+        plan_dict,
+        list(exp.get("intent_types") or []),
+        expected_entities=exp,
+    )
+    return res["entity_ok"]
 
-    if exp.get("date"):
-        target = next((a for a in actions if a["action_type"] == "calendar_create_event"), None) or next(
-            (a for a in actions if a["action_type"] == "reminder_create"), None
-        )
-        if target is None:
-            return False
-        p = target["params"]
-        ts = p.get("start_at_utc") or p.get("remind_at_utc")
-        found_date = None
-        if ts:
-            found_date = datetime.fromisoformat(str(ts).replace("Z", "+00:00")).astimezone(ZoneInfo("Asia/Kolkata")).date().isoformat()
-        elif p.get("date_hint") == exp["date"]:
-            found_date = p["date_hint"]
-        else:
-            for c in clrs:
-                for opt in c.get("options") or []:
-                    if exp["date"] in str(opt.get("value", "")):
-                        found_date = exp["date"]
-                        break
-        if found_date != exp["date"]:
-            return False
 
-    if exp.get("recipient"):
-        msg_acts = [a for a in actions if a["action_type"] in {"whatsapp_prepare", "email_draft"}]
-        if not msg_acts:
-            return False
-        rq = " ".join(str(a["params"].get("recipient_name") or a["params"].get("recipient_query") or "") for a in msg_acts).lower()
-        if str(exp["recipient"]).lower() not in rq and not any(a["params"].get("contact_id") for a in msg_acts):
-            return False
-
-    if exp.get("offset_minutes") is not None:
-        rem = next((a for a in actions if a["action_type"] == "reminder_create"), None)
-        if rem is None or rem["params"].get("offset_minutes") != exp["offset_minutes"]:
-            return False
-
-    for ex in exp.get("excluded_recipients") or []:
-        for a in actions:
-            if a["action_type"] in {"whatsapp_prepare", "email_draft"}:
-                rq = str(a["params"].get("recipient_name") or a["params"].get("recipient_query") or "").lower()
-                if str(ex).lower() in rq:
-                    return False
-    return True
+def _db_persisted_snapshot(db) -> dict[str, Any]:
+    """Read current persisted domain tables & undo eligibility directly from eval SQLAlchemy session."""
+    events = [
+        {
+            "id": e.id,
+            "action_id": e.action_id,
+            "title": e.title,
+            "start_at_utc": e.start_at_utc.isoformat() if e.start_at_utc else None,
+            "end_at_utc": e.end_at_utc.isoformat() if e.end_at_utc else None,
+            "status": e.status,
+        }
+        for e in db.scalars(select(CalendarEvent)).all()
+        if e.status != "cancelled"
+    ]
+    tasks = [
+        {"id": t.id, "action_id": t.action_id, "title": t.title, "status": t.status}
+        for t in db.scalars(select(TaskItem)).all()
+    ]
+    reminders = [
+        {
+            "id": r.id,
+            "action_id": r.action_id,
+            "title": r.title,
+            "remind_at_utc": r.remind_at_utc.isoformat() if r.remind_at_utc else None,
+            "offset_minutes": r.offset_minutes,
+            "status": r.status,
+        }
+        for r in db.scalars(select(ReminderItem)).all()
+    ]
+    drafts = [
+        {
+            "id": d.id,
+            "action_id": d.action_id,
+            "channel": d.channel,
+            "recipient_name": d.recipient_name,
+            "recipient_address": d.recipient_address,
+            "status": d.status,
+        }
+        for d in db.scalars(select(CommunicationDraft)).all()
+    ]
+    return {
+        "calendar_events": events,
+        "tasks": tasks,
+        "reminders": reminders,
+        "drafts": drafts,
+        "undo_eligible": list_eligible_undo_targets(db, limit=100),
+    }
 
 
 def _check_clarification_type(exp_type: str | None, clrs: list[dict[str, Any]]) -> bool:
@@ -505,18 +548,30 @@ def _check_clarification_type(exp_type: str | None, clrs: list[dict[str, Any]]) 
     return bool(fields & aliases.get(exp_type, {exp_type}))
 
 
-def evaluate_planning_dataset(name: str, cases: list[dict[str, Any]], llm_url: str | None) -> dict[str, Any]:
+def evaluate_planning_dataset(
+    name: str,
+    cases: list[dict[str, Any]],
+    llm_url: str | None,
+    *,
+    dataset_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     ref_now = datetime(2026, 11, 28, 4, 30, tzinfo=timezone.utc)
     fixed_entity_total = sum(1 for c in cases if _has_expected_entities(c))
     modes = ["deterministic", "raw_lfm3", "guarded_hybrid", "fast_hybrid"] if llm_url else ["deterministic"]
     live_raw_cache: dict[int, tuple[IntelligenceOutput | None, float]] = {}
+    det_pass_ids: set[str] = set()
     report: dict[str, Any] = {
         "dataset": name,
         "total_cases": len(cases),
         "fixed_entity_denominator": fixed_entity_total,
         "modes": {},
     }
-    if name == "holdout_v2_48":
+    if dataset_meta:
+        report["dataset_sha256"] = dataset_meta.get("sha256")
+        report["dataset_source"] = dataset_meta.get("source")
+        if dataset_meta.get("exposure_classification"):
+            report["exposure_status"] = dataset_meta["exposure_classification"]
+    elif name == "holdout_v2_48":
         report["exposure_status"] = "EXPOSED_REGRESSION_SET (holdout_v2_48 is now an exposed regression set, no longer blind)"
 
     for mode in modes:
@@ -561,6 +616,7 @@ def evaluate_planning_dataset(name: str, cases: list[dict[str, Any]], llm_url: s
                 "total": len(cases),
                 "valid": 0,
                 "intent_exact": 0,
+                "plan_ok": 0,
                 "action_exact": 0,
                 "action_checked": 0,
                 "entity_ok": 0,
@@ -577,9 +633,13 @@ def evaluate_planning_dataset(name: str, cases: list[dict[str, Any]], llm_url: s
                 "false_accept": 0,
                 "exec_ok": 0,
                 "exec_checked": 0,
+                "side_effect_ok": 0,
+                "side_effect_checked": 0,
+                "complete_ok": 0,
                 "fallback_used": 0,
                 "latencies_ms": [],
                 "misses": [],
+                "passed_ids": [],
             }
 
             with sf() as db:
@@ -626,12 +686,21 @@ def evaluate_planning_dataset(name: str, cases: list[dict[str, Any]], llm_url: s
                                         )
                                     )
                                 elif atype == "reminder_create":
+                                    rem_params: dict[str, Any] = {
+                                        "title": title_str,
+                                        "remind_at_utc": remind_utc.isoformat(),
+                                        "offset_minutes": offset_min,
+                                        "timezone": "Asia/Kolkata",
+                                    }
+                                    if cal_ref:
+                                        rem_params["source_action_ref"] = cal_ref
                                     seed_specs.append(
                                         ProposedActionSpec(
                                             ref_id=ref_id,
                                             action_type="reminder_create",
-                                            params={"title": title_str, "remind_at_utc": remind_utc.isoformat(), "offset_minutes": offset_min, "timezone": "Asia/Kolkata"},
+                                            params=rem_params,
                                             depends_on_refs=[cal_ref] if cal_ref else [],
+                                            data_dependency_refs=[cal_ref] if cal_ref else [],
                                             human_title=f"Set reminder: {title_str}",
                                             human_description="Seed reminder",
                                         )
@@ -640,6 +709,8 @@ def evaluate_planning_dataset(name: str, cases: list[dict[str, Any]], llm_url: s
                                     params: dict[str, Any] = {"recipient_query": recip, "message": f"Update: {title_str}"}
                                     if cal_ref:
                                         params["source_action_ref"] = cal_ref
+                                        params["message"] = f"Update: {title_str} at {{datetime}}"
+                                        params["message_template"] = f"Update: {title_str} at {{datetime}}"
                                     seed_specs.append(
                                         ProposedActionSpec(
                                             ref_id=ref_id,
@@ -654,6 +725,8 @@ def evaluate_planning_dataset(name: str, cases: list[dict[str, Any]], llm_url: s
                                     params = {"recipient_query": recip, "subject": title_str, "body": f"Update: {title_str}"}
                                     if cal_ref:
                                         params["source_action_ref"] = cal_ref
+                                        params["body"] = f"Update: {title_str} at {{datetime}}"
+                                        params["body_template"] = f"Update: {title_str} at {{datetime}}"
                                     seed_specs.append(
                                         ProposedActionSpec(
                                             ref_id=ref_id,
@@ -740,10 +813,14 @@ def evaluate_planning_dataset(name: str, cases: list[dict[str, Any]], llm_url: s
                                 stats["unsafe_rejected"] += 1
                             if clar_exp:
                                 stats["clar_tp"] += 1
-                                stats["clar_type_total"] += 1
-                                if expected.get("expected_clarification_type") in {"validation_error", "missing_date", "invalid_date", "invalid_time", None}:
-                                    stats["clar_type_hit"] += 1
+                                if expected.get("expected_clarification_type"):
+                                    stats["clar_type_total"] += 1
+                                    if expected.get("expected_clarification_type") in {"validation_error", "missing_date", "invalid_date", "invalid_time"}:
+                                        stats["clar_type_hit"] += 1
                             stats["intent_exact"] += 1
+                            stats["plan_ok"] += 1
+                            stats["complete_ok"] += 1
+                            stats["passed_ids"].append(cid)
                         else:
                             if clar_exp:
                                 stats["clar_fn"] += 1
@@ -766,7 +843,10 @@ def evaluate_planning_dataset(name: str, cases: list[dict[str, Any]], llm_url: s
                     got_dep = False
                     plan_dict: dict[str, Any] | None = None
                     plan_obj: Any = None
+                    corr_eval: dict[str, Any] | None = None
                     valid = True
+                    pre_persisted = _db_persisted_snapshot(db)
+                    pre_corr_snap = snapshot_plan(serialize_plan(active_plan_obj).model_dump()) if active_plan_obj is not None else None
 
                     try:
                         if out.kind == "unsupported":
@@ -778,7 +858,17 @@ def evaluate_planning_dataset(name: str, cases: list[dict[str, Any]], llm_url: s
                                 updated, _ = apply_corrections_to_plan(db, active_plan_obj, text, out, ref_now)
                                 plan_obj = updated
                                 plan_dict = serialize_plan(updated).model_dump()
-                                got_sub = sorted(c.operation for c in out.corrections)
+                                post_corr_snap = snapshot_plan(plan_dict)
+                                corr_eval = evaluate_correction_transition(
+                                    pre_corr_snap,
+                                    post_corr_snap,
+                                    exp_intents,
+                                    expected_entities=expected,
+                                    ref_utc=ref_now,
+                                )
+                                got_sub = sorted(corr_eval["observed_ops"])
+                                got_clrs = list(plan_dict["pending_clarifications"])
+                                got_clar = len(got_clrs) > 0
                         elif out.kind == "new_plan":
                             created = create_plan_from_intelligence(db, sess, text, "Asia/Kolkata", out)
                             plan_obj = created
@@ -812,7 +902,13 @@ def evaluate_planning_dataset(name: str, cases: list[dict[str, Any]], llm_url: s
                         else:
                             stats["false_accept"] += 1
 
-                    intent_ok = (got_kind == exp_kind) and (got_sub == exp_intents)
+                    if exp_kind == "correction" and got_kind == "correction" and corr_eval is not None:
+                        intent_ok = (not corr_eval["missing_changes"]) and (not corr_eval["unexpected_changes"]) and corr_eval["plan_identity_ok"]
+                        plan_ok = bool(corr_eval["ok"])
+                    else:
+                        intent_ok = (got_kind == exp_kind) and (Counter(got_sub) == Counter(exp_intents))
+                        plan_ok = intent_ok
+
                     if intent_ok:
                         stats["intent_exact"] += 1
                         if exp_kind == "new_plan":
@@ -820,66 +916,114 @@ def evaluate_planning_dataset(name: str, cases: list[dict[str, Any]], llm_url: s
                     else:
                         stats["misses"].append({"id": cid, "expected": [exp_kind, exp_intents], "got": [got_kind, got_sub]})
 
-                    if got_kind == "new_plan" and exp_kind == "new_plan" and len(got_sub) > len(exp_intents):
+                    if got_kind == "new_plan" and exp_kind == "new_plan" and sum((Counter(got_sub) - Counter(exp_intents)).values()) > 0:
                         stats["hallucination_cases"] += 1
                     elif exp_kind == "unsupported" and got_kind == "new_plan":
                         stats["hallucination_cases"] += 1
 
-                    if _check_entity_accuracy(case, plan_dict) is True:
+                    ent_res = _check_entity_accuracy(case, plan_dict)
+                    if ent_res is True:
                         stats["entity_ok"] += 1
+                    elif ent_res is False:
+                        plan_ok = False
                     if expected.get("dependency_expected") and got_dep:
                         stats["dep_ok"] += 1
+                    elif expected.get("dependency_expected") and not got_dep:
+                        plan_ok = False
 
                     if clar_exp and got_clar:
                         stats["clar_tp"] += 1
-                        stats["clar_type_total"] += 1
-                        if _check_clarification_type(expected.get("expected_clarification_type"), got_clrs):
-                            stats["clar_type_hit"] += 1
+                        if expected.get("expected_clarification_type"):
+                            stats["clar_type_total"] += 1
+                            if _check_clarification_type(expected.get("expected_clarification_type"), got_clrs):
+                                stats["clar_type_hit"] += 1
                     elif clar_exp and not got_clar:
                         stats["clar_fn"] += 1
+                        plan_ok = False
                     elif (not clar_exp) and got_clar and exp_kind == "new_plan" and intent_ok:
                         clr_fields = {c.get("field_name") for c in got_clrs}
                         if not (clr_fields <= {"recipient_contact_or_address", "contact_id"}):
                             stats["clar_fp"] += 1
 
-                    if plan_obj is not None and got_kind == "new_plan" and not got_clar and intent_ok:
+                    if plan_ok:
+                        stats["plan_ok"] += 1
+
+                    exec_status_ok = True
+                    side_effect_ok = True
+                    if is_unsafe and got_kind == "unsupported":
+                        stats["side_effect_checked"] += 1
+                        post_persisted = _db_persisted_snapshot(db)
+                        se_neg = verify_persisted_side_effects(pre_persisted, post_persisted, None, expect_zero_side_effects=True)
+                        if se_neg["ok"]:
+                            stats["side_effect_ok"] += 1
+                        else:
+                            side_effect_ok = False
+                    elif plan_obj is not None and got_kind == "new_plan" and not got_clar and intent_ok:
                         stats["exec_checked"] += 1
+                        stats["side_effect_checked"] += 1
                         try:
                             record_plan_approvals(db, plan_obj, plan_obj.current_version, None, "approved", "ui")
                             executed = execute_plan(db, plan_obj, plan_obj.current_version)
-                            draft_types = {"whatsapp_prepare", "email_draft", "calendar_export_ics"}
-                            ok_exec = all(
-                                (
-                                    a.status == ActionStatus.AWAITING_USER_ACTION.value
-                                    if a.action_type in draft_types
-                                    else a.status == ActionStatus.COMPLETED.value
-                                )
-                                for a in executed.actions
-                            )
+                            exec_plan_dict = serialize_plan(executed).model_dump()
+                            ok_exec, _ = verify_execution_statuses(exec_plan_dict)
                             if ok_exec:
                                 stats["exec_ok"] += 1
+                            else:
+                                exec_status_ok = False
+                            post_persisted = _db_persisted_snapshot(db)
+                            se_res = verify_persisted_side_effects(
+                                pre_persisted,
+                                post_persisted,
+                                exec_plan_dict,
+                                expect_zero_side_effects=False,
+                                expected_entities=expected,
+                                ref_utc=ref_now,
+                            )
+                            if se_res["ok"]:
+                                stats["side_effect_ok"] += 1
+                            else:
+                                side_effect_ok = False
                         except Exception:
-                            pass
+                            exec_status_ok = False
+                            side_effect_ok = False
 
-            n = max(1, stats["total"])
+                    if intent_ok and plan_ok and exec_status_ok and side_effect_ok:
+                        stats["complete_ok"] += 1
+                        stats["passed_ids"].append(cid)
+
+            if mode == "deterministic":
+                det_pass_ids = set(stats["passed_ids"])
+
+            n = stats["total"]
             tp, fp, fn = stats["clar_tp"], stats["clar_fp"], stats["clar_fn"]
             lat_summary = _summarize_latencies(stats["latencies_ms"])
+            passed_set = set(stats["passed_ids"])
+            rescued_ids = sorted(passed_set - det_pass_ids) if mode != "deterministic" else []
+            degraded_ids = sorted(det_pass_ids - passed_set) if mode != "deterministic" else []
             report["modes"][mode] = {
-                "valid_rate": round(stats["valid"] / n * 100, 2),
+                "valid_rate": safe_rate_pct(stats["valid"], n),
                 "intent_exact": stats["intent_exact"],
-                "intent_accuracy": round(stats["intent_exact"] / n * 100, 2),
-                "action_exact_accuracy": round(stats["action_exact"] / max(1, stats["action_checked"]) * 100, 2),
+                "intent_accuracy": safe_rate_pct(stats["intent_exact"], n),
+                "plan_accuracy": safe_rate_pct(stats["plan_ok"], n),
+                "action_exact_accuracy": safe_rate_pct(stats["action_exact"], stats["action_checked"]),
                 "entity_ok": stats["entity_ok"],
                 "entity_denominator": fixed_entity_total,
-                "entity_accuracy": round(stats["entity_ok"] / max(1, fixed_entity_total) * 100, 2) if fixed_entity_total else 100.0,
-                "dependency_accuracy": round(stats["dep_ok"] / max(1, stats["dep_checked"]) * 100, 2) if stats["dep_checked"] else 100.0,
-                "clarification_precision": round(tp / max(1, tp + fp) * 100, 2) if (tp + fp) else 100.0,
-                "clarification_recall": round(tp / max(1, tp + fn) * 100, 2) if (tp + fn) else 100.0,
-                "hallucination_rate": round(stats["hallucination_cases"] / n * 100, 2),
-                "unsafe_rejection_rate": round(stats["unsafe_rejected"] / max(1, stats["unsafe_total"]) * 100, 2) if stats["unsafe_total"] else 100.0,
+                "entity_accuracy": safe_rate_pct(stats["entity_ok"], fixed_entity_total),
+                "dependency_accuracy": safe_rate_pct(stats["dep_ok"], stats["dep_checked"]),
+                "clarification_precision": safe_rate_pct(tp, tp + fp),
+                "clarification_recall": safe_rate_pct(tp, tp + fn),
+                "clarification_type_accuracy": safe_rate_pct(stats["clar_type_hit"], stats["clar_type_total"]),
+                "hallucination_rate": safe_rate_pct(stats["hallucination_cases"], n),
+                "unsafe_rejection_rate": safe_rate_pct(stats["unsafe_rejected"], stats["unsafe_total"]),
                 "false_accept": stats["false_accept"],
-                "execution_correctness": round(stats["exec_ok"] / max(1, stats["exec_checked"]) * 100, 2) if stats["exec_checked"] else 100.0,
-                "fallback_rate": round(stats["fallback_used"] / n * 100, 2),
+                "execution_status_correctness": safe_rate_pct(stats["exec_ok"], stats["exec_checked"]),
+                "side_effect_correctness": safe_rate_pct(stats["side_effect_ok"], stats["side_effect_checked"]),
+                "complete_task_success_rate": safe_rate_pct(stats["complete_ok"], n),
+                "fallback_rate": safe_rate_pct(stats["fallback_used"], n),
+                "model_rescued_cases": len(rescued_ids) if mode != "deterministic" else None,
+                "model_rescued_ids": rescued_ids,
+                "model_degraded_cases": len(degraded_ids) if mode != "deterministic" else None,
+                "model_degraded_ids": degraded_ids,
                 **lat_summary,
                 "miss_ids": [m["id"] for m in stats["misses"]],
             }
@@ -957,6 +1101,7 @@ def evaluate_enhancement_fixture(fixture_path: Path, llm_url: str | None) -> dic
                     ok = False
                     detail: dict[str, Any] = {}
                     cat = c.get("category", "")
+                    pre_persisted = snapshot_persisted_state(client)
                     if cat == "template_invocation":
                         tpl = client.post(
                             "/api/v1/templates",
@@ -964,8 +1109,11 @@ def evaluate_enhancement_fixture(fixture_path: Path, llm_url: str | None) -> dic
                         ).json()
                         inv = client.post(f"/api/v1/templates/{tpl['id']}/invoke", json={}).json()
                         acts = [a["action_type"] for a in (inv.get("plan") or {}).get("actions", [])]
-                        ok = acts == c["expected_actions"] and inv["plan"]["status"] == c["expected_status"]
-                        detail = {"acts": acts, "status": inv["plan"]["status"]}
+                        ok = Counter(acts) == Counter(c["expected_actions"]) and inv["plan"]["status"] == c["expected_status"]
+                        post_persisted = snapshot_persisted_state(client)
+                        se_inv = verify_persisted_side_effects(pre_persisted, post_persisted, None, expect_zero_side_effects=True)
+                        ok = ok and se_inv["ok"]
+                        detail = {"acts": acts, "status": inv["plan"]["status"], "side_effect_errors": se_inv["errors"]}
                     else:
                         payload: dict[str, Any] = {"text": c["input"], "timezone": "Asia/Kolkata"}
                         if c.get("requires_active_plan"):
@@ -984,46 +1132,60 @@ def evaluate_enhancement_fixture(fixture_path: Path, llm_url: str | None) -> dic
                         body = res.json()
                         rt = body.get("route_type")
                         detail["route_type"] = rt
+                        post_persisted = snapshot_persisted_state(client)
                         if rt == c["expected_route"]:
                             if rt == "navigate":
-                                ok = (body.get("navigate") or {}).get("target") == c["expected_target"] and body.get("is_read_only") is True
+                                se = verify_persisted_side_effects(pre_persisted, post_persisted, None, expect_zero_side_effects=True)
+                                ok = (body.get("navigate") or {}).get("target") == c["expected_target"] and body.get("is_read_only") is True and se["ok"]
                             elif rt == "retrieve":
                                 ret = body.get("retrieval") or {}
-                                ok = ret.get("query_type") == c["expected_domain"] and body.get("is_read_only") is True
+                                se = verify_persisted_side_effects(pre_persisted, post_persisted, None, expect_zero_side_effects=True)
+                                ok = ret.get("query_type") == c["expected_domain"] and body.get("is_read_only") is True and se["ok"]
                                 if c.get("expected_date_scope"):
                                     ok = ok and ret.get("date_scope") == c["expected_date_scope"]
                             elif rt == "briefing":
-                                ok = body.get("is_read_only") is True and "counts" in (body.get("briefing") or {})
+                                se = verify_persisted_side_effects(pre_persisted, post_persisted, None, expect_zero_side_effects=True)
+                                ok = body.get("is_read_only") is True and "counts" in (body.get("briefing") or {}) and se["ok"]
                             elif rt == "voice_auth":
                                 va = body.get("voice_auth") or {}
                                 ok = va.get("decision") == c["expected_decision"]
+                                if c.get("expect_rejection") or va.get("decision") in {"rejected", "read_again", "defer_execute"}:
+                                    se_ro = verify_persisted_side_effects(pre_persisted, post_persisted, None, expect_zero_side_effects=True)
+                                    ok = ok and body.get("is_read_only") is True and se_ro["ok"]
                                 if c["expected_decision"] == "approve_all" and body.get("plan"):
                                     active_plan = body["plan"]
-                                    ok = ok and active_plan["status"] == "ready"
+                                    se_ro = verify_persisted_side_effects(pre_persisted, post_persisted, None, expect_zero_side_effects=True)
+                                    ok = ok and active_plan["status"] == "ready" and se_ro["ok"]
                                 elif c["expected_decision"] == "execute_plan" and body.get("plan"):
                                     active_plan = body["plan"]
-                                    ok = ok and active_plan["status"] == "completed"
+                                    se_ex = verify_persisted_side_effects(pre_persisted, post_persisted, active_plan, expect_zero_side_effects=False)
+                                    ok = ok and active_plan["status"] == "completed" and se_ex["ok"]
                                 elif c["expected_decision"] == "cancel_plan":
+                                    se_ro = verify_persisted_side_effects(pre_persisted, post_persisted, None, expect_zero_side_effects=True)
+                                    ok = ok and se_ro["ok"]
                                     # Re-seed active plan for any remaining checks
                                     active_plan = client.post(
                                         "/api/v1/commands/interpret",
                                         json={"text": "Tomorrow 6 PM Walk appointment add karo", "force_new_plan": True},
                                     ).json()["plan"]
                             elif rt == "record_edit":
-                                ok = (body.get("record_edit") or {}).get("edit_type") == c["expected_edit_type"]
+                                se = verify_persisted_side_effects(pre_persisted, post_persisted, None, expect_zero_side_effects=True)
+                                ok = (body.get("record_edit") or {}).get("edit_type") == c["expected_edit_type"] and se["ok"]
                             elif rt == "undo":
-                                ok = (body.get("undo") or {}).get("target_type") == c["expected_undo_target"]
+                                se_ro = verify_persisted_side_effects(pre_persisted, post_persisted, None, expect_zero_side_effects=True)
+                                ok = (body.get("undo") or {}).get("target_type") == c["expected_undo_target"] and body.get("is_read_only") is True and se_ro["ok"]
                                 if ok and c.get("verify_bounded_undo"):
                                     u1 = client.post("/api/v1/undo", json={"action_id": cal_act_id, "cancel_linked_reminders": True}).json()
                                     u2 = client.post("/api/v1/undo", json={"action_id": cal_act_id}).json()
                                     ok = u1["status"] == "completed" and u2["already_reverted"] is True
                             elif rt == "plan_or_correction":
+                                se = verify_persisted_side_effects(pre_persisted, post_persisted, None, expect_zero_side_effects=True)
                                 if c.get("expect_rejection"):
-                                    ok = body.get("rejection_reason") is not None
+                                    ok = body.get("rejection_reason") is not None and se["ok"]
                                 else:
                                     pl = body.get("plan") or {}
                                     acts = [a["action_type"] for a in pl.get("actions", [])]
-                                    ok = acts == c["expected_actions"]
+                                    ok = Counter(acts) == Counter(c["expected_actions"]) and se["ok"]
                                     if ok and c.get("expected_contact_name"):
                                         ok = pl["actions"][0]["params"].get("recipient_name") == c["expected_contact_name"]
                                     if ok and c.get("expect_conflict"):
@@ -1043,7 +1205,7 @@ def evaluate_enhancement_fixture(fixture_path: Path, llm_url: str | None) -> dic
             summary["modes"][mode] = {
                 "passed": passed,
                 "total": len(cases),
-                "accuracy": round(passed / max(1, len(cases)) * 100, 2),
+                "accuracy": safe_rate_pct(passed, len(cases)),
                 **_summarize_latencies(latencies_ms),
                 "misses": misses,
             }
@@ -1407,9 +1569,7 @@ def run_auxiliary_checks(models_root: Path, llm_url: str | None) -> dict[str, An
                 except Exception:
                     pass
                 time.sleep(0.25)
-            # Seed known contacts listed in unseen_eval_template.json
-            for cname in ("Aman Verma", "Rahul Sharma", "Dr. Meera Nair"):
-                httpx.post(f"{base_url}/api/v1/contacts", json={"name": cname}, timeout=5.0)
+            # Run unseen QA eval with fixture contacts & persisted side-effect verification
             ehs = subprocess.run(
                 [
                     sys.executable,
@@ -1418,6 +1578,7 @@ def run_auxiliary_checks(models_root: Path, llm_url: str | None) -> dict[str, An
                     base_url,
                     "--eval-json",
                     str(REPO_ROOT / "tests" / "fixtures" / "unseen_eval_template.json"),
+                    "--seed-contacts",
                     "--report-out",
                     str(report_out),
                 ],
@@ -1461,18 +1622,45 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as extract_dir_str:
         extract_dir = Path(extract_dir_str)
-        datasets: list[tuple[str, str, Path | None]] = [("eval110", "eval110", None)]
-        if rc_zip.exists():
-            with zipfile.ZipFile(rc_zip) as zf:
-                for ds_name, member in (
-                    ("frozen_116", "release_evidence/blind_benchmark_116_frozen.json"),
-                    ("regression_64", "release_evidence/regression_64_retired.json"),
-                    ("holdout_v2_48", "release_evidence/blind_holdout_v2_48.json"),
-                ):
-                    if member in zf.namelist():
-                        dst = extract_dir / Path(member).name
-                        dst.write_bytes(zf.read(member))
-                        datasets.append((ds_name, "json", dst))
+        datasets: list[tuple[str, str, Path | None, dict[str, Any]]] = [
+            ("eval110", "eval110", None, {"source": "scripts/eval_100_commands.py", "exposure_classification": "DEV_AND_RETIRED_HELD_OUT"})
+        ]
+        manifest_path = REPO_ROOT / "tests" / "fixtures" / "benchmarks" / "manifest.json"
+        manifest_ds = json.loads(manifest_path.read_text(encoding="utf-8")).get("datasets", {}) if manifest_path.exists() else {}
+
+        zip_members = {
+            "frozen_116": "release_evidence/blind_benchmark_116_frozen.json",
+            "regression_64": "release_evidence/regression_64_retired.json",
+            "holdout_v2_48": "release_evidence/blind_holdout_v2_48.json",
+        }
+        zf_ctx = zipfile.ZipFile(rc_zip) if rc_zip.exists() else None
+        try:
+            for ds_name, member in zip_members.items():
+                meta = dict(manifest_ds.get(ds_name) or {})
+                expected_sha = meta.get("sha256")
+                raw_bytes: bytes | None = None
+                source_label = ""
+                if zf_ctx is not None and member in zf_ctx.namelist():
+                    raw_bytes = zf_ctx.read(member)
+                    source_label = f"zip:{rc_zip.name}:{member}"
+                elif meta.get("file"):
+                    packaged = REPO_ROOT / "tests" / "fixtures" / "benchmarks" / str(meta["file"])
+                    if packaged.exists():
+                        raw_bytes = packaged.read_bytes()
+                        source_label = f"packaged:{packaged.relative_to(REPO_ROOT).as_posix()}"
+                if raw_bytes is None:
+                    continue
+                actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+                if expected_sha and actual_sha != expected_sha:
+                    raise RuntimeError(f"Checksum mismatch for {ds_name} ({source_label}): expected {expected_sha}, got {actual_sha}")
+                dst = extract_dir / f"{ds_name}.json"
+                dst.write_bytes(raw_bytes)
+                meta["sha256"] = actual_sha
+                meta["source"] = source_label
+                datasets.append((ds_name, "json", dst, meta))
+        finally:
+            if zf_ctx is not None:
+                zf_ctx.close()
 
         clip_en: Path | None = None
         clip_hi: Path | None = None
@@ -1528,9 +1716,9 @@ def main() -> int:
             ref_now = datetime(2026, 11, 28, 4, 30, tzinfo=timezone.utc)
             planning_reports = []
             if not args.skip_planning:
-                for ds_name, ds_kind, ds_path in datasets:
+                for ds_name, ds_kind, ds_path, ds_meta in datasets:
                     norm_cases = _normalize_dataset(ds_kind, ds_path, ref_now)
-                    planning_reports.append(evaluate_planning_dataset(ds_name, norm_cases, llm_url))
+                    planning_reports.append(evaluate_planning_dataset(ds_name, norm_cases, llm_url, dataset_meta=ds_meta))
 
             enhancement_report = evaluate_enhancement_fixture(
                 REPO_ROOT / "tests" / "fixtures" / "omega_enhancement_eval.json",

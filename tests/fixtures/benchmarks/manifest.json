@@ -1,0 +1,32 @@
+{
+  "_comment": "Self-contained regression & frozen benchmark fixtures packaged from autocore_release_candidate.zip. Untouched independent QA remains strictly separate in tests/fixtures/unseen_eval_template.json and tests/fixtures/human_speech_manifest.json.",
+  "datasets": {
+    "frozen_116": {
+      "file": "blind_benchmark_116_frozen.json",
+      "zip_member": "release_evidence/blind_benchmark_116_frozen.json",
+      "sha256": "22dec9f35fe46f8d5d78eab8fc1d1d9484965751b1c8753bdf2f93d8b78214e3",
+      "bytes": 90236,
+      "cases": 116,
+      "exposure_classification": "FROZEN_BENCHMARK",
+      "description": "Frozen 116-case multilingual benchmark (dev/audit freeze; not touched during Aegis)."
+    },
+    "regression_64": {
+      "file": "regression_64_retired.json",
+      "zip_member": "release_evidence/regression_64_retired.json",
+      "sha256": "ca22b2a91abf7c2b214f2ff6253d607b11c8f7c616ef2226717164d8afe48219",
+      "bytes": 39303,
+      "cases": 64,
+      "exposure_classification": "RETIRED_REGRESSION_SET",
+      "description": "Retired 64-case regression benchmark (formerly holdout v1; informed remediation)."
+    },
+    "holdout_v2_48": {
+      "file": "blind_holdout_v2_48.json",
+      "zip_member": "release_evidence/blind_holdout_v2_48.json",
+      "sha256": "d3e181fc1fec868467c74915eb63a20c2891681a188ff4bc0ac406f17d592379",
+      "bytes": 28724,
+      "cases": 48,
+      "exposure_classification": "EXPOSED_REGRESSION_SET",
+      "description": "Exposed 48-case regression benchmark (formerly holdout v2; informed Stage A/Aegis fixes)."
+    }
+  }
+}

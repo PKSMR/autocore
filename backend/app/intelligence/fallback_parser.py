@@ -38,9 +38,22 @@ _NON_ACTIONABLE_CHAT_PATTERNS = re.compile(
     r"weather\s+in|forecast|play\s+.+\s+(?:music|song|spotify|youtube)|"
     r"book\s+(?:a\s+)?(?:flight|train|cab|uber|ola|hotel|ticket)|"
     r"order\s+(?:food|pizza|lunch|dinner|zomato|swiggy)|"
+    r"order\s+(?:(?!\btask\b|\breminder\b|\bcalendar\b|\bwhatsapp\b|\bemail\b).){1,80}"
+    r"\b(?:from\s+(?:swiggy|zomato|uber\s*eats|amazon|flipkart|blinkit|zepto|instamart)|"
+    r"on\s+(?:swiggy|zomato|amazon|flipkart)|for\s+(?:dinner|lunch|breakfast))|"
     r"navigate\s+to|directions\s+to|google\s+maps|who\s+(?:are|is)\s+(?:you|the\s+president|pm)|"
     r"how\s+are\s+you"
     r")\b",
+    re.IGNORECASE,
+)
+
+_FULL_NEGATIVE_REFUSAL_RE = re.compile(
+    r"\b(?:forget\s+it|never\s+mind|don'?t\s+(?:create|add|do|save|send|make|set)\s+any(?:thing)?|"
+    r"chhod\s+do|rehne\s+do|kuch(?:h)?\s+(?:bhi\s+)?(?:mat|nahi)\s*(?:karo|karna|bhejna|save|add)?)\b|"
+    r"(?:^|[,;.!?]\s*)(?:mat\s+karo|मत\s+करो)\s*[.!?।]*$|"
+    r"(?:रहने\s+दो|छोड़\s+दो|नहीं\s+करना\s+है|"
+    r"कुछ\s+भी\s+(?:सेव|ऐड|बना\w*|लगा\w*|कर\w*|भेज\w*)\s*(?:मत|नहीं)|"
+    r"किसी\s+को\s+(?:कोई\s+)?(?:मैसेज|ईमेल|व्हाट्स\s*[एऐ]प)?\s*नहीं\s+भेजना)",
     re.IGNORECASE,
 )
 
@@ -165,6 +178,32 @@ _OVERRIDE_MARKER_RE = re.compile(
     r"\b(?:actually|wait|on\s+second\s+thought|instead|balki)\b",
     re.IGNORECASE,
 )
+
+
+def _has_full_negative_refusal(text: str) -> bool:
+    """Return True when the utterance expresses a full do-nothing/refusal intent with no positive override."""
+    unquoted, _ = _mask_quoted_spans(text)
+    if not _FULL_NEGATIVE_REFUSAL_RE.search(unquoted):
+        return False
+    ovr_m = _OVERRIDE_MARKER_RE.search(unquoted)
+    check_span = unquoted[ovr_m.end():] if ovr_m else unquoted
+    if ovr_m and _FULL_NEGATIVE_REFUSAL_RE.search(check_span):
+        return True
+    pos_span = _strip_negated_clauses(check_span)
+    if any(
+        cue.search(pos_span)
+        for cue in (
+            _CALENDAR_CUES,
+            _REMINDER_CUES,
+            _WHATSAPP_CUES,
+            _EMAIL_CUES,
+            _TASK_CREATE_CUES,
+            _TASK_COMPLETE_CUES,
+            _ICS_CUES,
+        )
+    ):
+        return False
+    return True
 
 
 def _strip_negated_clauses(text: str) -> str:
@@ -312,7 +351,10 @@ def _split_message_payload_clause(text: str) -> tuple[str, str | None]:
             return header, body
 
     m = re.search(
-        r"\b(?:prepare\s+karo|bhej(?:o|na)?|send|draft|write|likho|inform|tell|bata\s+do|message)\b.{0,30}?\b(?:ki|that|saying|stating|mentioning)\b\s+(.+)$",
+        r"(?:\b(?:prepare\s+karo|bhej(?:o|na)?|send|draft|write|likho|inform|tell|bata\s+do|message)\b|"
+        r"तैयार\s+कर(?:ो|ें|ना)|लिख(?:ो|ें|ना)|भेज(?:ो|ें|ना)|बता(?:ओ|एं|ना)|"
+        r"(?:मैसेज|ईमेल|ड्राफ्ट)\s+(?:तैयार\s+कर|बना|लिख|भेज)(?:ो|ें|ना)?)"
+        r".{0,35}?(?:\b(?:ki|that|saying|stating|mentioning)\b|कि)\s+(.+)$",
         text,
         re.IGNORECASE,
     )
@@ -794,11 +836,16 @@ def _try_parse_correction(
         "reminder", "task", "ics", "it", "this", "that", "time", "date", "tomorrow",
         "today", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
         "usko", "isko", "unko", "unhe", "him", "her", "them",
+        "baje", "am", "pm", "samay", "waqt", "बजे",
+        "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
+        "ek", "do", "teen", "char", "chaar", "paanch", "panch", "chhe", "che", "saat", "sat", "aath", "ath", "nau", "das", "gyarah", "barah",
+        "एक", "दो", "तीन", "चार", "पाँच", "पांच", "छह", "छे", "सात", "आठ", "नौ", "दस", "ग्यारह", "बारह",
     }
 
     old_rec_hint: str | None = None
     new_rec_cand: str | None = None
-    if has_active_comm and not is_msg_content_edit and not has_also_add:
+    is_time_context = bool(re.search(r"\b(?:baje|o'clock|am|pm)\b|बजे", pos_lower))
+    if has_active_comm and not is_msg_content_edit and not has_also_add and not is_time_context:
         # 1. "<old> ki jagah <new> [ko bhej do]" / "<old> की जगह <new>"
         m_jagah = re.search(
             r"\b([A-Za-z\u0900-\u097F.]+)\s+(?:ki\s+jagah|ke\s+bajay)\s+([A-Za-z\u0900-\u097F]+(?:\s+[A-Za-z\u0900-\u097F]+)?)(?=\s+(?:ko|par|pe|bhej|send|message|whatsapp|email|kar)\b|[,.!?]|$)|"
@@ -977,16 +1024,41 @@ def _try_parse_correction(
                 )
             )
 
-    # Time update ("10 nahi, 11 baje", "सुबह 9 बजे की जगह दोपहर 1 बजे कर दो।", "just change the time to 6 PM")
-    cleaned_for_time = re.sub(r"\b\d{1,2}(?::\d{2})?\s*(?:am|pm|baje)?\s*(?:nahi|not)\b", " ", pos_text, flags=re.IGNORECASE)
-    cleaned_for_time = re.sub(r"^.*?(?:की\s+जगह|ki\s+jagah|ke\s+bajay)\s+", " ", cleaned_for_time, flags=re.IGNORECASE)
+    # Time update ("2 nahi 3 baje kar dena", "Do ki jagah teen baje.", "Actually make it three.", "Not two, three.")
+    _word_num_map: dict[str, int] = {
+        "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+        "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
+        "ek": 1, "do": 2, "teen": 3, "char": 4, "chaar": 4, "paanch": 5, "panch": 5,
+        "chhe": 6, "che": 6, "saat": 7, "sat": 7, "aath": 8, "ath": 8, "nau": 9,
+        "das": 10, "gyarah": 11, "barah": 12,
+        "एक": 1, "दो": 2, "तीन": 3, "चार": 4, "पाँच": 5, "पांच": 5, "छह": 6, "छे": 6,
+        "सात": 7, "आठ": 8, "नौ": 9, "दस": 10, "ग्यारह": 11, "बारह": 12,
+    }
+    _word_num_pat = "|".join(_word_num_map.keys())
+    _num_or_word_pat = rf"(?:\d{{1,2}}(?::\d{{2}})?|{_word_num_pat})"
+    _time_unit_opt = r"(?:\s*(?:a\.m\.|p\.m\.|am|pm|o'clock|baje|बजे))?"
+
+    cleaned_for_time = re.sub(
+        rf"(?<!\w){_num_or_word_pat}{_time_unit_opt}\s*(?:nahi|not|नहीं)(?!\w)",
+        " ",
+        pos_text,
+        flags=re.IGNORECASE,
+    )
+    cleaned_for_time = re.sub(
+        rf"(?<!\w)(?:not|मत)\s+{_num_or_word_pat}{_time_unit_opt}(?=\s*[,;.]|\s+{_num_or_word_pat}|$)",
+        " ",
+        cleaned_for_time,
+        flags=re.IGNORECASE,
+    )
+    cleaned_for_time = re.sub(r"^.*?(?:की\s+जगह|के\s+बजाय|ki\s+jagah|ke\s+bajay)\s+", " ", cleaned_for_time, flags=re.IGNORECASE)
     cleaned_for_time = re.sub(r"\b(?:instead\s+of|rather\s+than)\b.*$", " ", cleaned_for_time, flags=re.IGNORECASE)
     has_correction_cue = bool(
         re.search(
-            r"\b(nahi|instead|actually|make\s+it|change\s+(?:the\s+|its\s+)?(?:time\s+)?to|"
-            r"update\s+(?:the\s+|its\s+)?(?:time\s+)?to|shift\s+(?:the\s+)?(?:time\s+)?to|"
-            r"reschedule\s+(?:to|for)|kar\s+do|कर\s+दो)\b|"
-            r"(?:कर\s+दो|कर\s+देना|की\s+जगह|बदलो|नहीं)",
+            rf"\b(nahi|instead|actually|make\s+it|change\s+(?:the\s+|its\s+|it\s+)?(?:time\s+)?to|"
+            rf"update\s+(?:the\s+|its\s+)?(?:time\s+)?to|shift\s+(?:the\s+)?(?:time\s+)?to|"
+            rf"reschedule\s+(?:to|for)|ki\s+jagah|ke\s+bajay|kar\s+do|kar\s+dena|karo|"
+            rf"rakh\s+do|rakh\s+dena|badlo|not\s+{_num_or_word_pat})\b|"
+            rf"(?:कर\s+दो|कर\s+देना|रख\s+दो|रख\s+देना|की\s+जगह|के\s+बजाय|बदलो|नहीं)",
             pos_lower,
         )
     )
@@ -995,6 +1067,41 @@ def _try_parse_correction(
         if t_inv:
             from app.core.errors import ValidationDomainError
             raise ValidationDomainError(t_err or "Invalid time in correction.")
+        if (
+            h is None
+            and not date_corr_m
+            and not new_rec_cand
+            and not corrections
+            and (editable_types & {"calendar_create_event", "reminder_create"})
+        ):
+            # Support bare hour corrections like "Actually make it three." or "Not two, three."
+            from app.planning.datetime_resolver import (
+                _extract_period_evidence,
+                apply_meridiem,
+            )
+
+            p_hint, p_conflict, bare_src = _extract_period_evidence(cleaned_for_time)
+            bare_src = re.sub(r"\b20\d{2}-\d{1,2}-\d{1,2}\b|\b\d{1,2}[/-]\d{1,2}[/-]20\d{2}\b", " ", bare_src)
+            bare_m = re.search(
+                rf"(?:make\s+it|change\s+(?:it|time)?\s+to|update\s+(?:it|time)?\s+to|shift\s+(?:it|time)?\s+to|"
+                rf"actually|instead|ki\s+jagah|ke\s+bajay|[,;]|^)\s*({_word_num_pat}|\d{{1,2}}(?::\d{{2}})?)"
+                rf"(?=\s*(?:baje|बजे|kar\s+do|kar\s+dena|कर\s+दो|कर\s+देना|instead|am|pm|[.,!?]|$))",
+                bare_src,
+                re.IGNORECASE,
+            )
+            if bare_m and not p_conflict:
+                tok = bare_m.group(1).strip().lower()
+                if ":" in tok:
+                    hh_s, mm_s = tok.split(":", 1)
+                    cand_h, cand_m = int(hh_s), int(mm_s)
+                elif tok.isdigit():
+                    cand_h, cand_m = int(tok), 0
+                else:
+                    cand_h, cand_m = _word_num_map.get(tok, -1), 0
+                if 1 <= cand_h <= 12 and 0 <= cand_m <= 59:
+                    h = apply_meridiem(cand_h, p_hint) if p_hint in {"am", "pm"} else cand_h
+                    m = cand_m
+                    mer = p_hint
         if h is not None:
             new_mer = mer if mer in {"am", "pm"} else None
             time_target = (
@@ -1364,6 +1471,15 @@ def parse_command_deterministic(
     correction_result = _try_parse_correction(text, active_plan_summary, known, tz_name=tz_name)
     if correction_result is not None:
         return correction_result
+
+    if _has_full_negative_refusal(text):
+        return IntelligenceOutput(
+            kind="unsupported",
+            interpretation_mode="deterministic_fallback",
+            language_detected=lang,  # type: ignore[arg-type]
+            summary="Request declined per user's negative instruction.",
+            unsupported_reason="No actions were created because the instruction asked not to save or send anything.",
+        )
 
     # Check Stage B record-edit intents (task_reopen, task_rename, calendar_reschedule, reminder_reschedule, reminder_cancel)
     has_active_plan = bool(active_plan_summary and active_plan_summary.get("has_editable_actions"))
