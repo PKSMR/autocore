@@ -20,6 +20,7 @@ from app.intelligence.fallback_parser import (
     _TASK_CREATE_CUES,
     _UNSUPPORTED_PATTERNS,
     _WHATSAPP_CUES,
+    _extract_duration_minutes_with_flag,
     _extract_inline_email,
     _extract_inline_phone,
     _split_message_payload_clause,
@@ -571,6 +572,9 @@ class LlamaServerProvider:
                     "time_hint",
                     "conflict_options",
                     "uncertainty_prompt",
+                    "duration_explicit",
+                    "conflict_warning",
+                    "conflicting_events",
                 }
                 for act in enriched.actions:
                     candidate = {k: v for k, v in act.params.items() if k not in hint_keys}
@@ -605,14 +609,16 @@ def _enrich_dates_deterministically(out: IntelligenceOutput, prompt_payload: dic
         raise ValidationDomainError(dt_res.invalid_reason or "Invalid date or time in command.")
 
     det_offset = extract_reminder_offset_minutes(instruction)
+    det_dur, det_dur_explicit = _extract_duration_minutes_with_flag(instruction)
 
     cal_ref_id: str | None = None
     for act in out.actions:
         if act.action_type == "calendar_create_event":
             cal_ref_id = act.ref_id
-            dur = int(act.params.get("duration_minutes") or 60)
+            dur = det_dur if det_dur_explicit else int(act.params.get("duration_minutes") or 60)
             act.params["timezone"] = tz_name
             act.params["duration_minutes"] = dur
+            act.params["duration_explicit"] = det_dur_explicit
             if dt_res.start_at_utc is not None and not dt_res.dst_nonexistent:
                 act.params["start_at_utc"] = dt_res.start_at_utc.isoformat()
                 act.params["end_at_utc"] = (dt_res.start_at_utc + timedelta(minutes=dur)).isoformat()
@@ -885,6 +891,29 @@ class IntelligenceService:
         close_fn = getattr(self.provider, "close", None)
         if callable(close_fn):
             close_fn()
+
+    def route(
+        self,
+        text: str,
+        *,
+        has_active_plan: bool = False,
+        active_plan_id: str | None = None,
+        active_plan_summary: dict | None = None,
+        explicit_confirmation_context: bool = False,
+        reference_now_utc: datetime | None = None,
+        tz_name: str = "Asia/Kolkata",
+    ):
+        from app.intelligence.router_service import route_utterance
+
+        return route_utterance(
+            text=text,
+            has_active_plan=has_active_plan,
+            active_plan_id=active_plan_id,
+            active_plan_summary=active_plan_summary,
+            explicit_confirmation_context=explicit_confirmation_context,
+            reference_now_utc=reference_now_utc,
+            tz_name=tz_name,
+        )
 
     def interpret(
         self,

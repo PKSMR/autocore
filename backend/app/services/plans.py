@@ -5,11 +5,12 @@ import re
 from datetime import datetime, time, timedelta, timezone
 from typing import Any
 
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
 from app.core.errors import NotFoundError, StalePlanVersionError, ValidationDomainError
 from app.core.security import sanitize_single_line_text
 from app.persistence.models import (
+    ActionRecord,
     ClarificationRecord,
     Contact,
     Plan,
@@ -25,6 +26,7 @@ from app.planning.engine import (
     _format_revision_summary,
     _propagate_downstream_dependencies,
     _refresh_action_descriptions,
+    check_plan_calendar_conflicts,
     recompute_plan_states,
 )
 from app.policy.engine import invalidate_action_approvals
@@ -54,6 +56,243 @@ _STATUS_LABELS: dict[str, str] = {
 }
 
 
+_REVERSIBLE_ACTION_TYPES = {
+    ActionType.CALENDAR_CREATE_EVENT.value,
+    ActionType.TASK_CREATE.value,
+    ActionType.TASK_COMPLETE.value,
+    ActionType.REMINDER_CREATE.value,
+    "task_reopen",
+    "task_rename",
+    "calendar_reschedule",
+    "reminder_reschedule",
+    "reminder_cancel",
+}
+
+_HANDOFF_NOTICES_EN: dict[str, str] = {
+    ActionType.WHATSAPP_PREPARE.value: "Prepares a local WhatsApp draft only; nothing is sent automatically—you must tap Send in WhatsApp.",
+    ActionType.EMAIL_DRAFT.value: "Saves a local email draft only; nothing is sent automatically—you must review and send from your email app.",
+    ActionType.CALENDAR_EXPORT_ICS.value: "Generates a local .ics file for you to download and import into your calendar app.",
+}
+
+_HANDOFF_NOTICES_HI: dict[str, str] = {
+    ActionType.WHATSAPP_PREPARE.value: "यह केवल व्हाट्सएप ड्राफ्ट तैयार करता है; संदेश अपने आप नहीं भेजा जाता—आपको खुद Send दबाना होगा।",
+    ActionType.EMAIL_DRAFT.value: "यह केवल लोकल ईमेल ड्राफ्ट सहेजता है; ईमेल अपने आप नहीं भेजा जाता—आपको अपने ईमेल ऐप से भेजना होगा।",
+    ActionType.CALENDAR_EXPORT_ICS.value: "यह डाउनलोड और कैलेंडर ऐप में इम्पोर्ट करने के लिए लोकल .ics फाइल तैयार करता है।",
+}
+
+_NEXT_STEP_EN: dict[str, str] = {
+    ActionStatus.NEEDS_CLARIFICATION.value: "Answer the pending clarification question.",
+    ActionStatus.AWAITING_APPROVAL.value: "Review details and approve to authorize execution.",
+    ActionStatus.APPROVED.value: "Approved and ready—tap Execute when ready to run.",
+    ActionStatus.READY.value: "Approved and ready—tap Execute when ready to run.",
+    ActionStatus.AWAITING_USER_ACTION.value: "Draft prepared—open the handoff link/file to complete it yourself.",
+    ActionStatus.COMPLETED.value: "Completed locally.",
+    ActionStatus.CANCELLED.value: "Cancelled; this action will not run.",
+    ActionStatus.BLOCKED.value: "Blocked until prerequisite action completes.",
+    ActionStatus.FAILED.value: "Execution failed; review error details or retry.",
+    ActionStatus.UNKNOWN_OUTCOME.value: "Outcome uncertain; verify before retrying.",
+    ActionStatus.EXECUTING.value: "Currently executing.",
+    ActionStatus.DRAFT.value: "Pending policy check.",
+}
+
+_NEXT_STEP_HI: dict[str, str] = {
+    ActionStatus.NEEDS_CLARIFICATION.value: "लंबित स्पष्टीकरण प्रश्न का उत्तर दें।",
+    ActionStatus.AWAITING_APPROVAL.value: "विवरण जांचें और चलाने की अनुमति देने के लिए Approve करें।",
+    ActionStatus.APPROVED.value: "स्वीकृत और तैयार—चलाने के लिए Execute दबाएं।",
+    ActionStatus.READY.value: "स्वीकृत और तैयार—चलाने के लिए Execute दबाएं।",
+    ActionStatus.AWAITING_USER_ACTION.value: "ड्राफ्ट तैयार है—स्वयं पूरा करने के लिए दिए गए लिंक/फाइल का उपयोग करें।",
+    ActionStatus.COMPLETED.value: "लोकल रूप से पूरा हो गया।",
+    ActionStatus.CANCELLED.value: "रद्द किया गया; यह एक्शन नहीं चलेगा।",
+    ActionStatus.BLOCKED.value: "पिछले निर्भर एक्शन के पूरा होने तक रुका हुआ है।",
+    ActionStatus.FAILED.value: "निष्पादन विफल रहा; त्रुटि देखें या पुनः प्रयास करें।",
+    ActionStatus.UNKNOWN_OUTCOME.value: "परिणाम अनिश्चित है; दोबारा प्रयास करने से पहले जांचें।",
+    ActionStatus.EXECUTING.value: "अभी चल रहा है।",
+    ActionStatus.DRAFT.value: "पॉलिसी जांच लंबित है।",
+}
+
+
+def build_action_explanation(
+    action: ActionRecord,
+    actions_by_id: dict[str, ActionRecord],
+    tz_name: str,
+    conflict_info: dict[str, Any] | None = None,
+    lang: str = "en",
+) -> dict[str, Any]:
+    """Build structured, truthful explanation metadata without exposing raw reasoning/CoT."""
+    dep_ids = list(
+        dict.fromkeys(
+            json.loads(action.depends_on_json or "[]")
+            + json.loads(action.data_dependencies_json or "[]")
+        )
+    )
+    dep_titles = [
+        actions_by_id[d].human_title
+        for d in dep_ids
+        if d in actions_by_id
+    ]
+    if dep_titles:
+        deps_en = f"Uses result from: {', '.join(dep_titles)}."
+        deps_hi = f"इन एक्शन पर निर्भर: {', '.join(dep_titles)}।"
+    else:
+        deps_en = "No prerequisite dependencies."
+        deps_hi = "कोई पूर्व शर्त निर्भरता नहीं है।"
+
+    understood_en = action.human_description or action.human_title
+    understood_hi = f"{action.human_title} ({_STATUS_LABELS.get(action.status, action.status)})।"
+    if conflict_info and conflict_info.get("conflict_warning"):
+        understood_en = f"{understood_en} Note: {conflict_info['conflict_warning']}"
+        understood_hi = f"{understood_hi} चेतावनी: यह मौजूदा कैलेंडर इवेंट से टकराता है।"
+
+    handoff_en = _HANDOFF_NOTICES_EN.get(
+        action.action_type,
+        "Runs locally inside AutoCore only after your explicit approval.",
+    )
+    handoff_hi = _HANDOFF_NOTICES_HI.get(
+        action.action_type,
+        "आपकी स्पष्ट स्वीकृति के बाद केवल AutoCore के लोकल डेटाबेस में सहेजा जाएगा।",
+    )
+
+    reversible = (
+        action.action_type in _REVERSIBLE_ACTION_TYPES
+        and action.status != ActionStatus.UNKNOWN_OUTCOME.value
+    )
+
+    next_en = _NEXT_STEP_EN.get(action.status, "Review action status.")
+    next_hi = _NEXT_STEP_HI.get(action.status, "एक्शन की स्थिति जांचें।")
+
+    use_hi = lang == "hi"
+    return {
+        "understood_summary": understood_hi if use_hi else understood_en,
+        "understood_summary_en": understood_en,
+        "understood_summary_hi": understood_hi,
+        "dependencies_summary": deps_hi if use_hi else deps_en,
+        "dependencies_summary_en": deps_en,
+        "dependencies_summary_hi": deps_hi,
+        "handoff_notice": handoff_hi if use_hi else handoff_en,
+        "handoff_notice_en": handoff_en,
+        "handoff_notice_hi": handoff_hi,
+        "reversible": reversible,
+        "next_step": next_hi if use_hi else next_en,
+        "next_step_en": next_en,
+        "next_step_hi": next_hi,
+        "conflict_warning": conflict_info.get("conflict_warning") if conflict_info else None,
+    }
+
+
+def build_plan_explanation(
+    plan: Plan,
+    db: Session | None = None,
+    lang: str = "en",
+) -> dict[str, Any]:
+    """Build structured, truthful plan-level and per-action explanation summaries."""
+    active_actions = [a for a in plan.actions if a.status != ActionStatus.CANCELLED.value]
+    actions_by_id = {a.id: a for a in plan.actions}
+    session_obj = db or object_session(plan)
+    conflicts_by_id = (
+        check_plan_calendar_conflicts(session_obj, plan.actions)
+        if session_obj is not None
+        else {}
+    )
+
+    per_action = {
+        a.id: build_action_explanation(
+            a,
+            actions_by_id,
+            plan.timezone,
+            conflicts_by_id.get(a.id),
+            lang=lang,
+        )
+        for a in sorted(plan.actions, key=lambda x: x.execution_order)
+    }
+
+    titles = [a.human_title for a in active_actions]
+    understood_en = (
+        f"Understood {len(active_actions)} action(s): {', '.join(titles)}."
+        if active_actions
+        else "All actions in this plan are cancelled."
+    )
+    understood_hi = (
+        f"{len(active_actions)} एक्शन समझे गए: {', '.join(titles)}।"
+        if active_actions
+        else "इस प्लान के सभी एक्शन रद्द कर दिए गए हैं।"
+    )
+
+    dep_pairs = [
+        exp["dependencies_summary_en"]
+        for a in active_actions
+        if (exp := per_action.get(a.id)) and exp["dependencies_summary_en"] != "No prerequisite dependencies."
+    ]
+    deps_en = " ".join(dep_pairs) if dep_pairs else "All actions are independent."
+    deps_hi = " ".join(
+        per_action[a.id]["dependencies_summary_hi"]
+        for a in active_actions
+        if per_action[a.id]["dependencies_summary_en"] != "No prerequisite dependencies."
+    ) or "सभी एक्शन स्वतंत्र हैं।"
+
+    handoffs_en = [
+        per_action[a.id]["handoff_notice_en"]
+        for a in active_actions
+        if a.action_type in _HANDOFF_NOTICES_EN
+    ]
+    handoffs_hi = [
+        per_action[a.id]["handoff_notice_hi"]
+        for a in active_actions
+        if a.action_type in _HANDOFF_NOTICES_HI
+    ]
+    handoff_en = (
+        " ".join(dict.fromkeys(handoffs_en))
+        if handoffs_en
+        else "All actions execute locally in AutoCore only after your explicit approval."
+    )
+    handoff_hi = (
+        " ".join(dict.fromkeys(handoffs_hi))
+        if handoffs_hi
+        else "सभी एक्शन आपकी स्पष्ट स्वीकृति के बाद केवल AutoCore में लोकल रूप से चलेंगे।"
+    )
+
+    reversible = bool(active_actions) and all(
+        per_action[a.id]["reversible"] for a in active_actions
+    )
+
+    pending_clrs = [c for c in plan.clarifications if c.status == "pending"]
+    if pending_clrs:
+        next_en = f"Answer clarification: {pending_clrs[0].question}"
+        next_hi = f"स्पष्टीकरण दें: {pending_clrs[0].question}"
+    elif plan.status == "awaiting_approval":
+        next_en = "Review each action and approve explicitly before execution."
+        next_hi = "प्रत्येक एक्शन की जांच करें और चलाने से पहले स्पष्ट रूप से Approve करें।"
+    elif plan.status == "ready":
+        next_en = "Approved actions are ready to execute."
+        next_hi = "स्वीकृत एक्शन चलाने के लिए तैयार हैं।"
+    elif plan.status == "awaiting_user_action":
+        next_en = "Local drafts are prepared—complete sending via the handoff links."
+        next_hi = "लोकल ड्राफ्ट तैयार हैं—दिए गए लिंक से स्वयं भेजें।"
+    else:
+        next_en = _NEXT_STEP_EN.get(plan.status, f"Current plan status: {plan.status}.")
+        next_hi = _NEXT_STEP_HI.get(plan.status, f"प्लान की वर्तमान स्थिति: {plan.status}।")
+
+    use_hi = lang == "hi"
+    return {
+        "understood_summary": understood_hi if use_hi else understood_en,
+        "understood_summary_en": understood_en,
+        "understood_summary_hi": understood_hi,
+        "dependencies_summary": deps_hi if use_hi else deps_en,
+        "dependencies_summary_en": deps_en,
+        "dependencies_summary_hi": deps_hi,
+        "handoff_notice": handoff_hi if use_hi else handoff_en,
+        "handoff_notice_en": handoff_en,
+        "handoff_notice_hi": handoff_hi,
+        "reversible": reversible,
+        "next_step": next_hi if use_hi else next_en,
+        "next_step_en": next_en,
+        "next_step_hi": next_hi,
+        "conflict_warnings": [
+            c["conflict_warning"] for c in conflicts_by_id.values() if c.get("conflict_warning")
+        ],
+        "actions": per_action,
+    }
+
+
 def build_spoken_summary(plan: Plan) -> str:
     """Generate a concise, screen-reader and TTS-friendly summary of the plan."""
     pending_clrs = [c for c in plan.clarifications if c.status == "pending"]
@@ -64,49 +303,81 @@ def build_spoken_summary(plan: Plan) -> str:
     if not active_actions:
         return "All pending actions in this plan were cancelled."
 
+    session_obj = object_session(plan)
+    conflicts_by_id = (
+        check_plan_calendar_conflicts(session_obj, active_actions)
+        if session_obj is not None
+        else {}
+    )
+    conflict_note = ""
+    if conflicts_by_id:
+        first_warn = next(iter(conflicts_by_id.values())).get("conflict_warning", "")
+        if first_warn:
+            conflict_note = f" Warning: {first_warn}"
+
     if plan.status == "awaiting_approval":
         titles = ", ".join(a.human_title for a in active_actions[:4])
-        return f"I understood {len(active_actions)} action(s): {titles}. Please review and approve to proceed."
+        return f"I understood {len(active_actions)} action(s): {titles}.{conflict_note} Please review and approve to proceed."
 
     if plan.status in {"completed", "awaiting_user_action", "partially_completed", "failed"}:
         parts = [a.result_summary or f"{a.human_title}: {_STATUS_LABELS.get(a.status, a.status)}" for a in active_actions]
         return " ".join(parts)
 
-    return plan.summary or f"Plan has {len(active_actions)} action(s)."
+    return (plan.summary or f"Plan has {len(active_actions)} action(s).") + conflict_note
 
 
 def serialize_plan(plan: Plan) -> PlanResponse:
-    actions_out = [
-        ActionResponseItem(
-            id=a.id,
-            plan_id=a.plan_id,
-            plan_version=a.plan_version,
-            action_type=a.action_type,
-            execution_order=a.execution_order,
-            params=json.loads(a.params_json),
-            params_hash=a.params_hash,
-            depends_on=json.loads(a.depends_on_json or "[]"),
-            data_dependencies=json.loads(a.data_dependencies_json or "[]"),
-            required_capability=a.required_capability,
-            required_permission=a.required_permission,
-            requires_confirmation=a.requires_confirmation,
-            risk_level=a.risk_level,
-            status=a.status,
-            status_label=_STATUS_LABELS.get(a.status, a.status),
-            idempotency_key=a.idempotency_key,
-            execution_attempts=a.execution_attempts,
-            external_ref=a.external_ref,
-            human_title=a.human_title,
-            human_description=a.human_description,
-            result_summary=a.result_summary,
-            result_payload=json.loads(a.result_payload_json) if a.result_payload_json else None,
-            error_code=a.error_code,
-            error_message=a.error_message,
-            created_at=a.created_at,
-            updated_at=a.updated_at,
+    session_obj = object_session(plan)
+    conflicts_by_id = (
+        check_plan_calendar_conflicts(session_obj, plan.actions)
+        if session_obj is not None
+        else {}
+    )
+    actions_by_id = {a.id: a for a in plan.actions}
+
+    actions_out: list[ActionResponseItem] = []
+    for a in sorted(plan.actions, key=lambda x: x.execution_order):
+        params_out = json.loads(a.params_json)
+        conflict_info = conflicts_by_id.get(a.id)
+        if conflict_info:
+            params_out["conflict_warning"] = conflict_info["conflict_warning"]
+            params_out["conflicting_events"] = conflict_info["conflicting_events"]
+        params_out["explanation"] = build_action_explanation(
+            a,
+            actions_by_id,
+            plan.timezone,
+            conflict_info=conflict_info,
         )
-        for a in sorted(plan.actions, key=lambda x: x.execution_order)
-    ]
+        actions_out.append(
+            ActionResponseItem(
+                id=a.id,
+                plan_id=a.plan_id,
+                plan_version=a.plan_version,
+                action_type=a.action_type,
+                execution_order=a.execution_order,
+                params=params_out,
+                params_hash=a.params_hash,
+                depends_on=json.loads(a.depends_on_json or "[]"),
+                data_dependencies=json.loads(a.data_dependencies_json or "[]"),
+                required_capability=a.required_capability,
+                required_permission=a.required_permission,
+                requires_confirmation=a.requires_confirmation,
+                risk_level=a.risk_level,
+                status=a.status,
+                status_label=_STATUS_LABELS.get(a.status, a.status),
+                idempotency_key=a.idempotency_key,
+                execution_attempts=a.execution_attempts,
+                external_ref=a.external_ref,
+                human_title=a.human_title,
+                human_description=a.human_description,
+                result_summary=a.result_summary,
+                result_payload=json.loads(a.result_payload_json) if a.result_payload_json else None,
+                error_code=a.error_code,
+                error_message=a.error_message,
+                created_at=a.created_at,
+                updated_at=a.updated_at,
+            )
+        )
 
     clarifications_out = [
         ClarificationResponseItem(

@@ -504,8 +504,8 @@ def _extract_inline_email(text: str) -> str | None:
     return m.group(1).lower() if m else None
 
 
-def _extract_duration_minutes(text: str) -> int:
-    """Extract explicit calendar event duration in minutes (ignoring 'before/pehle' reminder offsets)."""
+def _extract_duration_minutes_with_flag(text: str) -> tuple[int, bool]:
+    """Extract explicit calendar event duration in minutes and whether it was explicitly specified."""
     lower = text.lower()
     m_range = re.search(
         r"\bfrom\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm))\s+to\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm))\b",
@@ -517,10 +517,10 @@ def _extract_duration_minutes(text: str) -> int:
         if h1 is not None and h2 is not None and not a1 and not a2:
             diff = (h2 * 60 + (min2 or 0)) - (h1 * 60 + (min1 or 0))
             if 5 <= diff <= 1440:
-                return diff
+                return diff, True
 
     if re.search(r"\b(?:block|for)\s+(?:half\s+an?\s+hour|30\s*(?:min|mins|minute|minutes))\b(?!\s*(?:before|prior|pehle|pahle))", lower):
-        return 30
+        return 30, True
     m_dur = re.search(
         r"\b(?:block|for)\s+(\d{1,3})\s*(min|mins|minute|minutes|hour|hours|hr|hrs)\b(?!\s*(?:before|prior|pehle|pahle))",
         lower,
@@ -530,8 +530,14 @@ def _extract_duration_minutes(text: str) -> int:
         unit = m_dur.group(2)
         mins = val * 60 if unit.startswith(("h")) else val
         if 5 <= mins <= 1440:
-            return mins
-    return 60
+            return mins, True
+    return 60, False
+
+
+def _extract_duration_minutes(text: str) -> int:
+    """Extract explicit calendar event duration in minutes (ignoring 'before/pehle' reminder offsets)."""
+    mins, _explicit = _extract_duration_minutes_with_flag(text)
+    return mins
 
 
 def _extract_multi_calendar_titles(text: str) -> list[str] | None:
@@ -1233,7 +1239,7 @@ def parse_command_deterministic(
     actions: list[ProposedActionSpec] = []
     cal_ref: str | None = None
     event_title = _extract_event_title(text)
-    duration_minutes = _extract_duration_minutes(pos_clause_text)
+    duration_minutes, duration_explicit = _extract_duration_minutes_with_flag(pos_clause_text)
 
     if has_calendar:
         multi_titles = _extract_multi_calendar_titles(pos_clause_text)
@@ -1247,6 +1253,7 @@ def parse_command_deterministic(
                 "start_at_utc": None if (conflict_note or dt_res.dst_nonexistent) else (dt_res.start_at_utc.isoformat() if dt_res.start_at_utc else None),
                 "end_at_utc": None if (conflict_note or dt_res.dst_nonexistent) else ((dt_res.start_at_utc + timedelta(minutes=duration_minutes)).isoformat() if dt_res.start_at_utc else None),
                 "duration_minutes": duration_minutes,
+                "duration_explicit": duration_explicit,
                 "timezone": dt_res.timezone,
                 "date_missing": bool(conflict_note or dt_res.date_missing),
                 "time_ambiguous": dt_res.time_ambiguous or dt_res.kal_ambiguous,

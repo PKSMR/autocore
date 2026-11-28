@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
 from datetime import datetime, time, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import ValidationError
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.connectors.registry import get_connector_registry
@@ -14,9 +16,11 @@ from app.core.config import get_settings
 from app.core.errors import PolicyRejectionError, StalePlanVersionError, ValidationDomainError
 from app.persistence.models import (
     ActionRecord,
+    CalendarEvent,
     ClarificationRecord,
     Contact,
     ConversationSession,
+    InstallationPreference,
     Plan,
     PlanRevision,
     new_id,
@@ -407,6 +411,183 @@ def _resolve_contact_fields_for_spec(db: Session, action_type: str, params: dict
     return params
 
 
+def _to_utc_dt(value: datetime | str) -> datetime:
+    dt = datetime.fromisoformat(value) if isinstance(value, str) else value
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def resolve_effective_timezone(
+    explicit_tz: str | None = None,
+    correction_tz: str | None = None,
+    prefs: Any | None = None,
+    safe_default: str | None = None,
+) -> tuple[str, str]:
+    """Resolve timezone following preference precedence: explicit -> correction -> user pref -> safe default."""
+    if explicit_tz:
+        return explicit_tz, "explicit_instruction"
+    if correction_tz:
+        return correction_tz, "contextual_correction"
+    pref_tz = getattr(prefs, "timezone", None) if prefs is not None else None
+    if pref_tz:
+        return str(pref_tz), "user_preference"
+    fallback = safe_default or get_settings().default_timezone
+    return fallback, "safe_default"
+
+
+def resolve_effective_duration_minutes(
+    explicit_duration: int | None = None,
+    correction_duration: int | None = None,
+    prefs: Any | None = None,
+    safe_default: int = 60,
+) -> tuple[int, str]:
+    """Resolve event duration following precedence: explicit -> correction -> user pref -> safe default (60)."""
+    if explicit_duration is not None and 5 <= int(explicit_duration) <= 1440:
+        return int(explicit_duration), "explicit_instruction"
+    if correction_duration is not None and 5 <= int(correction_duration) <= 1440:
+        return int(correction_duration), "contextual_correction"
+    pref_dur = getattr(prefs, "default_event_duration_minutes", None) if prefs is not None else None
+    if pref_dur is not None and 5 <= int(pref_dur) <= 1440:
+        return int(pref_dur), "user_preference"
+    return int(safe_default), "safe_default"
+
+
+def resolve_effective_reminder_offset(
+    explicit_offset: int | None = None,
+    correction_offset: int | None = None,
+    prefs: Any | None = None,
+    safe_default: int | None = 60,
+) -> tuple[int | None, str]:
+    """Resolve reminder offset following precedence: explicit -> correction -> user pref -> safe default -> clarification."""
+    if explicit_offset is not None and 0 <= int(explicit_offset) <= 10080:
+        return int(explicit_offset), "explicit_instruction"
+    if correction_offset is not None and 0 <= int(correction_offset) <= 10080:
+        return int(correction_offset), "contextual_correction"
+    pref_off = getattr(prefs, "default_reminder_offset_minutes", None) if prefs is not None else None
+    if pref_off is not None and 0 <= int(pref_off) <= 10080:
+        return int(pref_off), "user_preference"
+    if safe_default is not None and 0 <= int(safe_default) <= 10080:
+        return int(safe_default), "safe_default"
+    return None, "clarification"
+
+
+def get_effective_preferences(db: Session) -> dict[str, Any]:
+    """Read InstallationPreference safely across Stage A/B schemas."""
+    settings = get_settings()
+    prefs = db.scalars(select(InstallationPreference).limit(1)).first()
+    tz_val, _ = resolve_effective_timezone(prefs=prefs, safe_default=settings.default_timezone)
+    dur_val, _ = resolve_effective_duration_minutes(prefs=prefs, safe_default=settings.default_event_duration_minutes)
+    rem_val, _ = resolve_effective_reminder_offset(prefs=prefs, safe_default=60)
+    return {
+        "timezone": tz_val,
+        "default_event_duration_minutes": dur_val,
+        "default_reminder_offset_minutes": rem_val,
+        "raw_prefs": prefs,
+    }
+
+
+def check_plan_calendar_conflicts(
+    db: Session,
+    actions: Sequence[ActionRecord | ProposedActionSpec | dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Detect interval overlaps between proposed calendar actions and existing active CalendarEvents.
+
+    Uses strict interval overlap (`existing_start < proposed_end and existing_end > proposed_start`),
+    ignores events with `status == "cancelled"` when present, and attaches `conflict_warning`
+    metadata without silently rescheduling any existing or proposed event.
+    """
+    existing_events = [
+        ev
+        for ev in db.scalars(select(CalendarEvent)).all()
+        if getattr(ev, "status", "confirmed") != "cancelled"
+    ]
+    if not existing_events or not actions:
+        return {}
+
+    conflicts: dict[str, dict[str, Any]] = {}
+    for idx, item in enumerate(actions):
+        if isinstance(item, ActionRecord):
+            key = item.id
+            atype = item.action_type
+            status = item.status
+            params = json.loads(item.params_json or "{}")
+        elif isinstance(item, ProposedActionSpec):
+            key = item.ref_id
+            atype = item.action_type
+            status = "draft"
+            params = dict(item.params)
+        else:
+            key = str(item.get("id") or item.get("ref_id") or f"idx_{idx}")
+            atype = str(item.get("action_type") or "")
+            status = str(item.get("status") or "draft")
+            params = dict(item.get("params") or item)
+
+        if status == ActionStatus.CANCELLED.value:
+            continue
+        if atype not in {ActionType.CALENDAR_CREATE_EVENT.value, "calendar_reschedule"}:
+            continue
+
+        start_raw = params.get("start_at_utc") or params.get("new_start_at_utc")
+        if not start_raw:
+            continue
+        prop_start = _to_utc_dt(start_raw)
+        end_raw = params.get("end_at_utc") or params.get("new_end_at_utc")
+        if end_raw:
+            prop_end = _to_utc_dt(end_raw)
+        else:
+            dur = int(params.get("duration_minutes") or 60)
+            prop_end = prop_start + timedelta(minutes=dur)
+
+        exclude_event_id = params.get("event_id")
+        tz_name = str(params.get("timezone") or "Asia/Kolkata")
+        matched_events: list[dict[str, str]] = []
+        for ev in existing_events:
+            if exclude_event_id and ev.id == exclude_event_id:
+                continue
+            ev_start = _to_utc_dt(ev.start_at_utc)
+            ev_end = _to_utc_dt(ev.end_at_utc)
+            if ev_start < prop_end and ev_end > prop_start:
+                matched_events.append(
+                    {
+                        "event_id": ev.id,
+                        "title": ev.title,
+                        "start_at_utc": ev_start.isoformat(),
+                        "end_at_utc": ev_end.isoformat(),
+                    }
+                )
+
+        if matched_events:
+            first_ev = matched_events[0]
+            first_s = _format_local_time_only(_to_utc_dt(first_ev["start_at_utc"]), tz_name)
+            first_e = _format_local_time_only(_to_utc_dt(first_ev["end_at_utc"]), tz_name)
+            extra = f" (+{len(matched_events) - 1} more)" if len(matched_events) > 1 else ""
+            warning = (
+                f"Overlaps with existing calendar event '{first_ev['title']}' "
+                f"({first_s} - {first_e}){extra}. Existing events will not be rescheduled automatically."
+            )
+            info = {
+                "has_conflict": True,
+                "conflict_warning": warning,
+                "conflicting_events": matched_events,
+            }
+            conflicts[key] = info
+            if isinstance(item, ActionRecord):
+                setattr(item, "_conflict_warning", info)
+            elif isinstance(item, ProposedActionSpec):
+                item.params["conflict_warning"] = warning
+                item.params["conflicting_events"] = matched_events
+            elif isinstance(item, dict):
+                if "params" in item and isinstance(item["params"], dict):
+                    item["params"]["conflict_warning"] = warning
+                    item["params"]["conflicting_events"] = matched_events
+                else:
+                    item["conflict_warning"] = warning
+                    item["conflicting_events"] = matched_events
+
+    return conflicts
+
+
 def create_plan_from_intelligence(
     db: Session,
     session: ConversationSession,
@@ -416,6 +597,13 @@ def create_plan_from_intelligence(
 ) -> Plan:
     """Create a validated, dependency-ordered Plan from structured IntelligenceOutput."""
     settings = get_settings()
+    prefs = db.scalars(select(InstallationPreference).limit(1)).first()
+    effective_tz, _ = resolve_effective_timezone(
+        explicit_tz=tz_name or None,
+        prefs=prefs,
+        safe_default=settings.default_timezone,
+    )
+    tz_name = effective_tz
     if intel.kind == "unsupported":
         raise PolicyRejectionError(
             intel.unsupported_reason
@@ -476,10 +664,38 @@ def create_plan_from_intelligence(
         time_hint = params.pop("time_hint", None)
         conflict_options = params.pop("conflict_options", None)
         uncertainty_prompt = params.pop("uncertainty_prompt", None)
+        duration_explicit = params.pop("duration_explicit", None)
+        params.pop("conflict_warning", None)
+        params.pop("conflicting_events", None)
+
+        # Apply preference precedence without ever overriding explicit user numbers
+        if spec.action_type == ActionType.CALENDAR_CREATE_EVENT.value:
+            explicit_dur = int(params["duration_minutes"]) if (duration_explicit is True and params.get("duration_minutes")) else (
+                int(params["duration_minutes"]) if (duration_explicit is None and params.get("duration_minutes") not in (None, 60)) else None
+            )
+            eff_dur, _dur_src = resolve_effective_duration_minutes(
+                explicit_duration=explicit_dur,
+                prefs=prefs,
+                safe_default=settings.default_event_duration_minutes,
+            )
+            params["duration_minutes"] = eff_dur
+            if params.get("start_at_utc"):
+                cal_start = _to_utc_dt(str(params["start_at_utc"]))
+                params["end_at_utc"] = (cal_start + timedelta(minutes=eff_dur)).isoformat()
 
         # Resolve data dependencies from upstream actions (e.g., reminder offset or message time)
         if spec.action_type == ActionType.REMINDER_CREATE.value:
             src_ref = params.get("source_action_ref")
+            if params.get("offset_minutes") is None and src_ref:
+                pref_rem_off = getattr(prefs, "default_reminder_offset_minutes", None) if prefs is not None else None
+                if pref_rem_off is not None:
+                    eff_off, _off_src = resolve_effective_reminder_offset(
+                        explicit_offset=None,
+                        prefs=prefs,
+                        safe_default=None,
+                    )
+                    if eff_off is not None:
+                        params["offset_minutes"] = eff_off
             if src_ref and src_ref in ref_to_params:
                 upstream = ref_to_params[src_ref]
                 if upstream.get("start_at_utc") and params.get("offset_minutes") is not None:
@@ -561,6 +777,7 @@ def create_plan_from_intelligence(
 
     session.active_plan_id = plan.id
     recompute_plan_states(db, plan)
+    check_plan_calendar_conflicts(db, plan.actions)
     rev1.change_summary = _format_revision_summary("Initial plan created", plan)
     db.flush()
     return plan
@@ -850,6 +1067,9 @@ def _apply_single_correction(
         time_hint = params.pop("time_hint", None)
         conflict_options = params.pop("conflict_options", None)
         uncertainty_prompt = params.pop("uncertainty_prompt", None)
+        params.pop("duration_explicit", None)
+        params.pop("conflict_warning", None)
+        params.pop("conflicting_events", None)
 
         cal_actions = [
             a for a in active_non_cancelled if a.action_type == ActionType.CALENDAR_CREATE_EVENT.value
@@ -1246,7 +1466,14 @@ def patch_action_params(
 
     from app.core.security import sanitize_single_line_text
 
-    merged = {**json.loads(action.params_json), **new_params}
+    sanitized_new = {
+        k: v
+        for k, v in new_params.items()
+        if k not in {"conflict_warning", "conflicting_events", "explanation", "duration_explicit"}
+    }
+    if not sanitized_new:
+        raise ValidationDomainError("At least one editable parameter must be provided to update an action.")
+    merged = {**json.loads(action.params_json), **sanitized_new}
     for sl_field, sl_max in (("title", 200), ("subject", 300), ("recipient_query", 120)):
         if sl_field in new_params and merged.get(sl_field) is not None:
             cleaned_sl = sanitize_single_line_text(str(merged[sl_field]), sl_max)
