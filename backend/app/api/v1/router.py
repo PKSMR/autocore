@@ -213,6 +213,14 @@ def interpret_command(req: InterpretRequest, db: Session = Depends(get_db)) -> I
             raise PolicyRejectionError(
                 intel.unsupported_reason or "This request is not supported by AutoCore."
             )
+        if intel.kind in {"approval", "rejection"}:
+            raise ValidationDomainError(
+                "Please use the Approve or Reject controls on your plan to confirm or decline actions."
+            )
+        if intel.kind == "clarification" and not intel.actions:
+            raise ValidationDomainError(
+                intel.summary or "Please clarify your request with a specific action, date, or contact."
+            )
 
         if intel.kind == "correction" and active_plan is not None:
             updated_plan, changes = apply_corrections_to_plan(
@@ -385,6 +393,8 @@ def retry_action(
 @router.get("/contacts", response_model=list[ContactResponse])
 def list_contacts(
     q: str | None = Query(default=None, max_length=120),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
 ) -> list[ContactResponse]:
     contacts = list(db.scalars(select(Contact).order_by(Contact.name)).all())
@@ -397,7 +407,7 @@ def list_contacts(
             or ql in (c.relationship_label or "").lower()
             or ql in (c.aliases_json or "").lower()
         ]
-    return [to_contact_response(c) for c in contacts]
+    return [to_contact_response(c) for c in contacts[offset : offset + limit]]
 
 
 @router.post("/contacts", response_model=ContactResponse, status_code=201)
@@ -492,8 +502,14 @@ def download_calendar_ics(event_id: str, db: Session = Depends(get_db)) -> Respo
 
 
 @router.get("/tasks", response_model=list[TaskResponse])
-def list_tasks(db: Session = Depends(get_db)) -> list[TaskResponse]:
-    tasks = list(db.scalars(select(TaskItem).order_by(desc(TaskItem.created_at))).all())
+def list_tasks(
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+) -> list[TaskResponse]:
+    tasks = list(
+        db.scalars(select(TaskItem).order_by(desc(TaskItem.created_at)).offset(offset).limit(limit)).all()
+    )
     return [
         TaskResponse(
             id=t.id,
@@ -518,7 +534,10 @@ def update_task(task_id: str, req: TaskUpdateRequest, db: Session = Depends(get_
         if t is None:
             raise NotFoundError("Task", task_id)
         if req.title is not None:
-            t.title = sanitize_single_line_text(req.title, 200)
+            cleaned_title = sanitize_single_line_text(req.title, 200)
+            if not cleaned_title:
+                raise ValidationDomainError("Task title cannot be empty.")
+            t.title = cleaned_title
         if req.description is not None:
             t.description = req.description[:2000]
         if req.status is not None:
@@ -540,8 +559,14 @@ def update_task(task_id: str, req: TaskUpdateRequest, db: Session = Depends(get_
 
 
 @router.get("/reminders", response_model=list[ReminderResponse])
-def list_reminders(db: Session = Depends(get_db)) -> list[ReminderResponse]:
-    rems = list(db.scalars(select(ReminderItem).order_by(ReminderItem.remind_at_utc)).all())
+def list_reminders(
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+) -> list[ReminderResponse]:
+    rems = list(
+        db.scalars(select(ReminderItem).order_by(ReminderItem.remind_at_utc).offset(offset).limit(limit)).all()
+    )
     return [
         ReminderResponse(
             id=r.id,
@@ -618,9 +643,13 @@ def acknowledge_reminder(reminder_id: str, db: Session = Depends(get_db)) -> Rem
 
 
 @router.get("/drafts", response_model=list[CommunicationDraftResponse])
-def list_drafts(db: Session = Depends(get_db)) -> list[CommunicationDraftResponse]:
+def list_drafts(
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+) -> list[CommunicationDraftResponse]:
     drafts = list(
-        db.scalars(select(CommunicationDraft).order_by(desc(CommunicationDraft.created_at))).all()
+        db.scalars(select(CommunicationDraft).order_by(desc(CommunicationDraft.created_at)).offset(offset).limit(limit)).all()
     )
     return [
         CommunicationDraftResponse(
@@ -657,17 +686,23 @@ def get_history(
 
 @router.delete("/history")
 def clear_local_history(db: Session = Depends(get_db)) -> dict:
+    from sqlalchemy import delete as sa_delete, update as sa_update
+
     with transactional_session(db):
-        plans = list(db.scalars(select(Plan)).all())
-        count = len(plans)
-        for p in plans:
-            db.delete(p)
-        sessions = list(db.scalars(select(ConversationSession)).all())
-        for s in sessions:
-            db.delete(s)
+        # Clear ORM references and detach domain rows safely before bulk delete so SQLite
+        # ON DELETE SET NULL / CASCADE works cleanly without SQLAlchemy SAWarning mismatches.
+        db.expire_all()
+        plan_count = len(list(db.scalars(select(Plan.id)).all()))
+        # Explicitly detach preserved local domain tables from actions/plans first
+        db.execute(sa_update(CalendarEvent).values(action_id=None))
+        db.execute(sa_update(TaskItem).values(action_id=None, plan_id=None))
+        db.execute(sa_update(ReminderItem).values(action_id=None, plan_id=None))
+        db.execute(sa_update(CommunicationDraft).values(action_id=None))
+        db.execute(sa_delete(Plan))
+        db.execute(sa_delete(ConversationSession))
         db.flush()
     return {
-        "deleted_plans": count,
+        "deleted_plans": plan_count,
         "notice": (
             "Local plan and conversation history deleted. "
             "Deleting local history does not reverse any previously executed external actions."

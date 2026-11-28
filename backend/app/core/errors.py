@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+from zoneinfo import ZoneInfoNotFoundError
 
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError as PydanticValidationError
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +118,44 @@ def register_exception_handlers(app: FastAPI) -> None:
                     "details": {"fields": safe_errors},
                     "recoverable": True,
                     "recovery_hint": "Check the highlighted fields and try again.",
+                }
+            },
+        )
+
+    @app.exception_handler(PydanticValidationError)
+    async def handle_pydantic_validation_error(_request: Request, exc: PydanticValidationError) -> JSONResponse:
+        safe_errors = [
+            {
+                "loc": [str(part) for part in err.get("loc", [])],
+                "msg": str(err.get("msg", "Invalid value")),
+                "type": str(err.get("type", "value_error")),
+            }
+            for err in exc.errors()
+        ]
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": {
+                    "code": "VALIDATION_ERROR",
+                    "message": safe_errors[0]["msg"] if safe_errors else "Invalid parameters provided.",
+                    "details": {"fields": safe_errors},
+                    "recoverable": True,
+                    "recovery_hint": "Check the highlighted fields and try again.",
+                }
+            },
+        )
+
+    @app.exception_handler(ZoneInfoNotFoundError)
+    async def handle_zoneinfo_error(_request: Request, exc: ZoneInfoNotFoundError) -> JSONResponse:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": {
+                    "code": "VALIDATION_ERROR",
+                    "message": f"Unknown timezone: {exc}",
+                    "details": {},
+                    "recoverable": True,
+                    "recovery_hint": "Provide a valid IANA timezone such as Asia/Kolkata or UTC.",
                 }
             },
         )

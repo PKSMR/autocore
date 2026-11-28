@@ -4,6 +4,7 @@ import re
 from datetime import datetime, timedelta
 
 from app.planning.datetime_resolver import (
+    _resolve_time_internal,
     extract_reminder_offset_minutes,
     resolve_datetime,
     resolve_time_expression,
@@ -418,7 +419,10 @@ def _try_parse_correction(
         re.search(r"\b(nahi|instead|actually|make\s+it|change\s+(?:time\s+)?to|update\s+to|kar\s+do)\b", lower)
     )
     if has_correction_cue and offset is None:
-        h, m, mer, _ = resolve_time_expression(cleaned_for_time)
+        h, m, mer, _ambig, t_inv, t_err = _resolve_time_internal(cleaned_for_time)
+        if t_inv:
+            from app.core.errors import ValidationDomainError
+            raise ValidationDomainError(t_err or "Invalid time in correction.")
         if h is not None:
             new_mer = mer if mer in {"am", "pm"} else None
             hour_12_or_24 = h
@@ -508,6 +512,9 @@ def parse_command_deterministic(
 
     # If user says "Aman ko mat bhejna" without a replacement, don't generate a WhatsApp action for Aman
     dt_res = resolve_datetime(text, reference_now_utc, tz_name)
+    if dt_res.date_invalid or dt_res.time_invalid:
+        from app.core.errors import ValidationDomainError
+        raise ValidationDomainError(dt_res.invalid_reason or "Invalid date or time in command.")
     offset_min = extract_reminder_offset_minutes(text)
 
     if (
@@ -531,8 +538,8 @@ def parse_command_deterministic(
         cal_ref = "act_cal"
         cal_params: dict = {
             "title": event_title,
-            "start_at_utc": None if conflict_note else (dt_res.start_at_utc.isoformat() if dt_res.start_at_utc else None),
-            "end_at_utc": None if conflict_note else ((dt_res.start_at_utc + timedelta(minutes=60)).isoformat() if dt_res.start_at_utc else None),
+            "start_at_utc": None if (conflict_note or dt_res.dst_nonexistent) else (dt_res.start_at_utc.isoformat() if dt_res.start_at_utc else None),
+            "end_at_utc": None if (conflict_note or dt_res.dst_nonexistent) else ((dt_res.start_at_utc + timedelta(minutes=60)).isoformat() if dt_res.start_at_utc else None),
             "duration_minutes": 60,
             "timezone": dt_res.timezone,
             "date_missing": bool(conflict_note or dt_res.date_missing),
@@ -541,6 +548,8 @@ def parse_command_deterministic(
         }
         if conflict_opts:
             cal_params["conflict_options"] = conflict_opts
+        elif dt_res.dst_options:
+            cal_params["conflict_options"] = dt_res.dst_options
         if uncertainty_hint:
             cal_params["uncertainty_prompt"] = uncertainty_hint
         if dt_res.time_ambiguous and dt_res.hour is not None:

@@ -391,28 +391,42 @@ def resolve_clarification(
                 )
 
     elif clr.field_name == "start_at_utc":
-        ref_utc = _plan_reference_utc(plan, now_utc)
-        orig_dt = resolve_datetime(plan.source_transcript, ref_utc, plan.timezone)
-        fallback_hm = _extract_fixed_time_from_clarification(clr, options, orig_dt)
-
         expr = _normalize_clarification_expr(raw_answer)
-        dt_res = resolve_datetime(
-            expr,
-            ref_utc,
-            plan.timezone,
-            fallback_date=orig_dt.date_resolved,
-            fallback_time=fallback_hm,
-        )
-        if not dt_res.start_at_utc or dt_res.time_ambiguous or dt_res.kal_ambiguous:
-            raise ValidationDomainError(
-                dt_res.ambiguity_note or "Please provide a clear date and time (e.g., 'tomorrow 10 AM')."
+        # Support exact ISO-8601 timestamp choices (e.g. DST fold disambiguation)
+        if "T" in expr and ("+" in expr or expr.endswith("Z")):
+            try:
+                iso_dt = datetime.fromisoformat(expr.replace("Z", "+00:00"))
+                if iso_dt.tzinfo is None:
+                    iso_dt = iso_dt.replace(tzinfo=tz)
+                chosen_utc = iso_dt.astimezone(timezone.utc)
+            except ValueError as exc:
+                raise ValidationDomainError("Invalid timestamp option.") from exc
+        else:
+            ref_utc = _plan_reference_utc(plan, now_utc)
+            orig_dt = resolve_datetime(plan.source_transcript, ref_utc, plan.timezone)
+            fallback_hm = _extract_fixed_time_from_clarification(clr, options, orig_dt)
+
+            dt_res = resolve_datetime(
+                expr,
+                ref_utc,
+                plan.timezone,
+                fallback_date=orig_dt.date_resolved,
+                fallback_time=fallback_hm,
             )
-        params["start_at_utc"] = dt_res.start_at_utc.isoformat()
+            if dt_res.date_invalid or dt_res.time_invalid:
+                raise ValidationDomainError(dt_res.invalid_reason or "Invalid date or time provided.")
+            if not dt_res.start_at_utc or dt_res.time_ambiguous or dt_res.kal_ambiguous or dt_res.dst_nonexistent:
+                raise ValidationDomainError(
+                    dt_res.ambiguity_note or "Please provide a clear date and time (e.g., 'tomorrow 10 AM')."
+                )
+            chosen_utc = dt_res.start_at_utc
+        params["start_at_utc"] = chosen_utc.isoformat()
         params["end_at_utc"] = (
-            dt_res.start_at_utc + timedelta(minutes=int(params.get("duration_minutes") or 60))
+            chosen_utc + timedelta(minutes=int(params.get("duration_minutes") or 60))
         ).isoformat()
         params["date_missing"] = False
         params["time_ambiguous"] = False
+        params["ambiguity_note"] = None
 
     elif clr.field_name == "reminder_offset_or_time":
         raw_clean = raw_answer.strip()
@@ -440,7 +454,9 @@ def resolve_clarification(
                 fallback_date=orig_dt.date_resolved,
                 fallback_time=fallback_hm,
             )
-            if not dt_res.start_at_utc or dt_res.time_ambiguous or dt_res.kal_ambiguous:
+            if dt_res.date_invalid or dt_res.time_invalid:
+                raise ValidationDomainError(dt_res.invalid_reason or "Invalid date or time provided.")
+            if not dt_res.start_at_utc or dt_res.time_ambiguous or dt_res.kal_ambiguous or dt_res.dst_nonexistent:
                 raise ValidationDomainError(
                     dt_res.ambiguity_note or "Please provide an offset in minutes (e.g. 30) or a clear date and time."
                 )

@@ -203,6 +203,9 @@ def _enrich_dates_deterministically(out: IntelligenceOutput, prompt_payload: dic
         return out
     ref_dt = datetime.fromisoformat(str(ref_raw))
     dt_res = resolve_datetime(instruction, ref_dt, tz_name)
+    if dt_res.date_invalid or dt_res.time_invalid:
+        from app.core.errors import ValidationDomainError
+        raise ValidationDomainError(dt_res.invalid_reason or "Invalid date or time in command.")
 
     cal_ref_id: str | None = None
     for act in out.actions:
@@ -221,6 +224,8 @@ def _enrich_dates_deterministically(out: IntelligenceOutput, prompt_payload: dic
             act.params["time_ambiguous"] = dt_res.time_ambiguous or dt_res.kal_ambiguous
             if dt_res.ambiguity_note:
                 act.params["ambiguity_note"] = dt_res.ambiguity_note
+            if dt_res.dst_options:
+                act.params["conflict_options"] = dt_res.dst_options
             if dt_res.time_ambiguous and dt_res.hour is not None:
                 act.params["hour_hint"] = dt_res.hour
                 act.params["minute_hint"] = dt_res.minute or 0
