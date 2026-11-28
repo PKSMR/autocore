@@ -160,3 +160,32 @@ def test_parser_standup_ics_and_cancel_plan_generalizations():
     )
     guarded = _apply_post_llm_safety_guards(past_text, fake_llm, det)
     assert [a.action_type for a in guarded.actions] == ["calendar_create_event"]
+
+    # Guard 4b: LLM emitting duplicate calendar_create_event when resolving negative constraint (e.g. dev_16)
+    neg_text = "Kal subah 10 baje appointment add kar do, Aman ko mat bhejna"
+    det_neg = parse_command_deterministic(neg_text, ref, "Asia/Kolkata")
+    assert [a.action_type for a in det_neg.actions] == ["calendar_create_event"]
+    fake_dup_llm = IntelligenceOutput(
+        kind="new_plan",
+        interpretation_mode="local_llm",
+        language_detected="hinglish",
+        summary="Duplicate calendar actions",
+        actions=[
+            ProposedActionSpec(
+                ref_id="a1",
+                action_type="calendar_create_event",
+                params={"title": "Appointment", "start_at_utc": "2026-04-21T04:30:00+00:00"},
+                human_title="Appointment",
+                human_description="Appointment",
+            ),
+            ProposedActionSpec(
+                ref_id="a2",
+                action_type="calendar_create_event",
+                params={"title": "Aman", "start_at_utc": "2026-04-21T04:30:00+00:00"},
+                human_title="Aman",
+                human_description="Aman",
+            ),
+        ],
+    )
+    guarded_neg = _apply_post_llm_safety_guards(neg_text, fake_dup_llm, det_neg)
+    assert [a.action_type for a in guarded_neg.actions] == ["calendar_create_event"]

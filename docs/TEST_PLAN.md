@@ -28,7 +28,7 @@ Markers in `backend/pyproject.toml`:
 Automated benchmarks verified TTS-generated Indian voices (`edge-tts`), which **must NOT substitute for genuine human voice validation** before final submission. Execute this shared team check across all 3 speakers:
 1. Ensure local Whisper Small is cached & SHA-256 verified (`python scripts/setup_models.py --whisper-only --whisper-model small --verify-only`).
 2. Start AutoCore (`docker compose --profile local-llm up -d` or local `uvicorn`) and seed demo contacts (`POST /api/v1/contacts/seed-demo`).
-3. Record genuine WAV/WebM/MP3/M4A clips (`<= 60s`, `<= 10 MB`) from **Pankaj, Daksh, and Aryan** into `tests/fixtures/human_audio/` covering:
+3. Record the **30** genuine WAV/WebM/MP3/M4A clips (`10` each from **Pankaj, Daksh, and Aryan**, `<= 60s`, `<= 10 MB`) into `tests/fixtures/human_audio/` matching the slots in `tests/fixtures/human_speech_manifest.json` covering:
    - **Accents & Languages:** Pure English, Devanagari Hindi, and natural Hinglish.
    - **Acoustic Conditions:** Quiet room, fan/AC background noise, rapid cadence.
    - **Critical Edge Tokens:** Contact names (`Aman`, `Rahul`, `Dr. Meera`), numbers & times (`9 baje`, `10:30 AM`, `15 min`), negations (`mat bhejna`, `do not email`), and spoken corrections (`"10 nahi, 11 baje"`).
