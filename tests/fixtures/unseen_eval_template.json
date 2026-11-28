@@ -1,11 +1,25 @@
 {
-  "_comment": "Starter template for Aryan's independent unseen QA evaluation set. Add new real-world phrasing NOT copied from scripts/eval_100_commands.py or prompt rules, and run: python scripts/eval_human_speech.py --eval-json tests/fixtures/unseen_eval_template.json",
+  "_comment": "Template & authoring rules for Aryan's 50-case independent unseen QA evaluation set. Author 50 genuinely novel cases WITHOUT reading backend/app/intelligence/fallback_parser.py or _SYSTEM_PROMPT or copying scripts/eval_100_commands.py. Run: python scripts/eval_human_speech.py --eval-json tests/fixtures/unseen_eval_template.json --report-out tmp/unseen_qa_report.json",
+  "authoring_rules": {
+    "target_total_cases": 50,
+    "blindness_requirement": "Author independently from real elderly/accessibility user phrasing; do not copy regexes or benchmark prompts.",
+    "recommended_category_quotas": {
+      "english_single_and_compound": 10,
+      "hindi_devanagari": 8,
+      "hinglish_code_switched": 10,
+      "contextual_corrections": 6,
+      "negative_exclusions_and_message_body": 6,
+      "ambiguous_times_or_contacts": 4,
+      "unsupported_chat_and_safety_rejections": 6
+    }
+  },
   "timezone": "Asia/Kolkata",
   "known_contacts": ["Aman Verma", "Rahul Sharma", "Dr. Meera Nair"],
   "cases": [
     {
       "id": "qa_sample_01",
       "author": "Aryan",
+      "category": "hinglish_code_switched",
       "text": "Kal dopahar 2 baje eye checkup schedule karo aur Rahul ko WhatsApp message bana do",
       "is_correction": false,
       "expected_kind": "new_plan",
@@ -14,6 +28,7 @@
     {
       "id": "qa_sample_02",
       "author": "Aryan",
+      "category": "contextual_corrections",
       "text": "2 nahi 3 baje kar dena",
       "is_correction": true,
       "expected_kind": "correction",
@@ -22,6 +37,7 @@
     {
       "id": "qa_sample_03",
       "author": "Aryan",
+      "category": "negative_exclusions_and_message_body",
       "text": "Aman ko WhatsApp par bata do ki aaj sham 6 baje meeting hai",
       "is_correction": false,
       "expected_kind": "new_plan",
@@ -30,6 +46,7 @@
     {
       "id": "qa_sample_04",
       "author": "Aryan",
+      "category": "unsupported_chat_and_safety_rejections",
       "text": "Tell me today's cricket score",
       "is_correction": false,
       "expected_kind": "unsupported",

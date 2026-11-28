@@ -3,7 +3,7 @@
 ## [HIGH] `meridiem` clarification resolves `"8:00 PM"` to `10:00 PM` when `start_at_utc` is initially `None`
 
 - **Severity:** High (incorrect appointment/reminder timestamp scheduled)
-- **Status:** Confirmed reproducible (`100%` deterministic) against `backend/app/services/plans.py`
+- **Status:** **RESOLVED** (fixed in `4de0f0e` / `main` checkpoint `78631bb`; verified by `backend/tests/test_meridiem_and_time_regression.py` and `frontend/e2e/zz_meridiemClarification.spec.ts`)
 - **Relevant Source Files:**
   - `backend/app/planning/engine.py` (`_create_clarification_if_needed`, lines 121–151)
   - `backend/app/services/plans.py` (`resolve_clarification`, lines 260–276)

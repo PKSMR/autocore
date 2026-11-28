@@ -46,6 +46,7 @@ models/llm/
 models/bin/
 *.zip
 tmp/
+tests/fixtures/human_audio/
 *.wav
 *.webm
 *.mp3

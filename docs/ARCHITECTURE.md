@@ -4,7 +4,8 @@
 AutoCore is implemented as a **modular monolith** in Python/FastAPI with SQLite (WAL mode + foreign keys) and an optional isolated `llama-server` container for local LLM inference. All subsystems communicate in-process through strictly typed Pydantic contracts; no subsystem can bypass the central policy and orchestration engine.
 
 ## Subsystem Layers
-1. **Human Interaction (`backend/app/harness/index.html`, `frontend/`):**
+1. **Human Interaction (`frontend/`, `backend/app/harness/index.html`):**
+   - Production React 19 + TypeScript accessible SPA (`frontend/dist`, built into `backend/Dockerfile` and served by FastAPI at `/`; falls back to `backend/app/harness/index.html` only when `frontend/dist` is absent).
    - Explicit user-initiated mic capture, Wispr Flow-compatible input field, transcript editing, clarification prompts, approval controls, and Web Speech Synthesis feedback.
 2. **Speech Processing (`backend/app/speech/engine.py`):**
    - Validates audio size (`<= 10 MB`), container magic bytes (`wav`, `webm`, `ogg`, `mp3`, `m4a`), and duration (`<= 60s`).

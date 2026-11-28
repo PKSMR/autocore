@@ -1,5 +1,5 @@
 {
-  "_comment": "Record genuine human WAV/WebM/MP3/M4A files from Pankaj, Daksh, and Aryan into tests/fixtures/human_audio/ (gitignored if large or keep <1MB test clips local) and run: python scripts/eval_human_speech.py --audio-manifest tests/fixtures/human_speech_manifest.json",
+  "_comment": "Record genuine human WAV/WebM/MP3/M4A files from Pankaj, Daksh, and Aryan into tests/fixtures/human_audio/ (gitignored) and run: python scripts/eval_human_speech.py --audio-manifest tests/fixtures/human_speech_manifest.json --report-out tmp/human_speech_report.json",
   "clips": [
     {
       "id": "hum_hi_implicit_01",
@@ -8,6 +8,7 @@
       "condition": "quiet_room",
       "file": "human_audio/pankaj_hi_implicit.wav",
       "reference_text": "कल सुबह नौ बजे डॉक्टर के पास जाना है, अमन को व्हाट्सएप पर बता दो",
+      "critical_tokens": ["9", "अमन"],
       "expected_kind": "new_plan",
       "expected_actions": ["calendar_create_event", "whatsapp_prepare"]
     },
@@ -18,28 +19,54 @@
       "condition": "normal_office_fan_noise",
       "file": "human_audio/daksh_hinglish_compound.wav",
       "reference_text": "Kal subah 10 baje doctor ki appointment calendar mein add kar do, Aman ko WhatsApp par bata do aur ek ghante pehle reminder laga dena",
+      "critical_tokens": ["10", "Aman"],
       "expected_kind": "new_plan",
       "expected_actions": ["calendar_create_event", "reminder_create", "whatsapp_prepare"]
     },
     {
-      "id": "hum_hinglish_negation_03",
+      "id": "hum_hinglish_correction_03",
+      "speaker": "Daksh",
+      "language": "hinglish",
+      "condition": "quiet_room",
+      "is_correction": true,
+      "file": "human_audio/daksh_hinglish_correction.wav",
+      "reference_text": "10 nahi, 11 baje kar do",
+      "critical_tokens": ["11"],
+      "expected_kind": "correction",
+      "expected_actions": ["update_time"]
+    },
+    {
+      "id": "hum_hinglish_negation_04",
       "speaker": "Aryan",
       "language": "hinglish",
       "condition": "indian_english_accent_fast",
       "file": "human_audio/aryan_negation.wav",
       "reference_text": "Kal 10 AM meeting add karo, email mat bhejna, sirf reminder 15 min pehle lagana",
+      "critical_tokens": ["10", "15"],
       "expected_kind": "new_plan",
       "expected_actions": ["calendar_create_event", "reminder_create"]
     },
     {
-      "id": "hum_en_casual_04",
-      "speaker": "Daksh",
+      "id": "hum_en_casual_05",
+      "speaker": "Aryan",
       "language": "en",
-      "condition": "background_music_low",
-      "file": "human_audio/daksh_casual_refusal.wav",
+      "condition": "background_noise_low",
+      "file": "human_audio/aryan_casual_refusal.wav",
       "reference_text": "Tell me a Hindi joke",
+      "critical_tokens": ["joke"],
       "expected_kind": "unsupported",
       "expected_actions": []
+    },
+    {
+      "id": "hum_en_ics_06",
+      "speaker": "Pankaj",
+      "language": "en",
+      "condition": "rapid_cadence",
+      "file": "human_audio/pankaj_en_ics.wav",
+      "reference_text": "Friday 4 PM dentist appointment schedule karo and export .ics file",
+      "critical_tokens": ["4"],
+      "expected_kind": "new_plan",
+      "expected_actions": ["calendar_create_event", "calendar_export_ics"]
     }
   ]
 }
