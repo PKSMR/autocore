@@ -63,6 +63,7 @@ class Settings(BaseSettings):
     max_actions_per_plan: int = 10
     max_retry_attempts: int = 2
     rate_limit_per_minute: int = 120
+    trusted_proxy_headers: bool = False
     default_event_duration_minutes: int = 60
 
     # Optional external integrations (disabled in keyless standalone mode)

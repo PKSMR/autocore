@@ -553,7 +553,7 @@ def recompute_plan_states(db: Session, plan: Plan) -> None:
         plan.status = "awaiting_approval"
     elif ActionStatus.EXECUTING.value in statuses:
         plan.status = "executing"
-    elif statuses <= {ActionStatus.READY.value, ActionStatus.APPROVED.value, ActionStatus.CANCELLED.value}:
+    elif statuses & {ActionStatus.READY.value, ActionStatus.APPROVED.value}:
         plan.status = "ready"
     elif statuses <= {ActionStatus.COMPLETED.value, ActionStatus.CANCELLED.value}:
         plan.status = "completed"

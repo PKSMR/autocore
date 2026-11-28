@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.connectors.local_calendar import generate_ics_content
 from app.connectors.registry import get_connector_registry
 from app.core.config import get_settings
-from app.core.errors import NotFoundError, PolicyRejectionError, ValidationDomainError
+from app.core.errors import NotFoundError, PolicyRejectionError, StalePlanVersionError, ValidationDomainError
 from app.core.security import sanitize_single_line_text
 from app.intelligence.llm_adapter import get_intelligence_service
 from app.orchestration.engine import execute_plan, record_plan_approvals, retry_failed_action
@@ -125,13 +125,25 @@ async def transcribe_audio(
     effective_lang = language_hint
 
     if "multipart/form-data" in content_type:
+        max_multipart = settings.max_audio_bytes + 65536
         cl_raw = request.headers.get("content-length")
-        if cl_raw and cl_raw.isdigit() and int(cl_raw) > settings.max_audio_bytes + 65536:
+        if cl_raw and cl_raw.isdigit() and int(cl_raw) > max_multipart:
             return TranscriptionResponse(
                 status="transcription_failed",
                 text="",
                 message=f"Uploaded audio exceeds {settings.max_audio_bytes // (1024 * 1024)} MB limit.",
             )
+        # Pre-stream chunked body with hard byte cap before multipart parser allocates buffers
+        raw_buf = bytearray()
+        async for chunk in request.stream():
+            raw_buf.extend(chunk)
+            if len(raw_buf) > max_multipart:
+                return TranscriptionResponse(
+                    status="transcription_failed",
+                    text="",
+                    message=f"Uploaded audio exceeds {settings.max_audio_bytes // (1024 * 1024)} MB limit.",
+                )
+        request._body = bytes(raw_buf)
         try:
             form = await request.form()
             file_obj = form.get("file")
@@ -180,47 +192,63 @@ def interpret_command(req: InterpretRequest, db: Session = Depends(get_db)) -> I
     if not clean_text:
         raise ValidationDomainError("Command text cannot be empty.")
 
-    with transactional_session(db):
-        prefs = _get_or_create_preferences(db)
-        tz_name = req.timezone or prefs.timezone or settings.default_timezone
+    # Phase 1 (read-only snapshot, no SQLite BEGIN IMMEDIATE write lock held during slow LLM I/O)
+    prefs = db.scalars(select(InstallationPreference).limit(1)).first()
+    tz_name = req.timezone or (prefs.timezone if prefs else None) or settings.default_timezone
+    existing_session = db.get(ConversationSession, req.session_id) if req.session_id else None
+    snap_plan_id: str | None = None
+    snap_plan_version: int | None = None
+    active_context: dict | None = None
+    if existing_session is not None and not req.force_new_plan and existing_session.active_plan_id:
+        snap_plan = db.get(Plan, existing_session.active_plan_id)
+        if snap_plan is not None:
+            snap_plan_id = snap_plan.id
+            snap_plan_version = snap_plan.current_version
+            active_context = build_active_plan_context(snap_plan)
 
-        session: ConversationSession | None = None
-        if req.session_id:
-            session = db.get(ConversationSession, req.session_id)
+    known_names = [c.name for c in db.scalars(select(Contact)).all()]
+    now_utc = datetime.now(timezone.utc)
+    db.rollback()
+
+    # Phase 2 (stateless/HTTP LLM or deterministic parsing outside ANY DB write transaction)
+    intel_service = get_intelligence_service()
+    intel = intel_service.interpret(
+        text=clean_text,
+        reference_now_utc=now_utc,
+        tz_name=tz_name,
+        known_contact_names=known_names,
+        active_plan_summary=active_context,
+    )
+
+    if intel.kind == "unsupported":
+        raise PolicyRejectionError(
+            intel.unsupported_reason or "This request is not supported by AutoCore."
+        )
+    if intel.kind in {"approval", "rejection"}:
+        raise ValidationDomainError(
+            "Please use the Approve or Reject controls on your plan to confirm or decline actions."
+        )
+    if intel.kind == "clarification" and not intel.actions:
+        raise ValidationDomainError(
+            intel.summary or "Please clarify your request with a specific action, date, or contact."
+        )
+
+    # Phase 3 (atomic transactional write commit with optimistic version check for corrections)
+    with transactional_session(db):
+        _get_or_create_preferences(db)
+        session = db.get(ConversationSession, req.session_id) if req.session_id else None
         if session is None:
             session = ConversationSession(title=clean_text[:80])
             db.add(session)
             db.flush()
 
         active_plan: Plan | None = None
-        if not req.force_new_plan and session.active_plan_id:
-            active_plan = db.get(Plan, session.active_plan_id)
-
-        known_names = [c.name for c in db.scalars(select(Contact)).all()]
-        active_context = build_active_plan_context(active_plan)
-        now_utc = datetime.now(timezone.utc)
-
-        intel_service = get_intelligence_service()
-        intel = intel_service.interpret(
-            text=clean_text,
-            reference_now_utc=now_utc,
-            tz_name=tz_name,
-            known_contact_names=known_names,
-            active_plan_summary=active_context,
-        )
-
-        if intel.kind == "unsupported":
-            raise PolicyRejectionError(
-                intel.unsupported_reason or "This request is not supported by AutoCore."
-            )
-        if intel.kind in {"approval", "rejection"}:
-            raise ValidationDomainError(
-                "Please use the Approve or Reject controls on your plan to confirm or decline actions."
-            )
-        if intel.kind == "clarification" and not intel.actions:
-            raise ValidationDomainError(
-                intel.summary or "Please clarify your request with a specific action, date, or contact."
-            )
+        if not req.force_new_plan and snap_plan_id:
+            active_plan = db.get(Plan, snap_plan_id)
+            if intel.kind == "correction":
+                if active_plan is None or active_plan.current_version != snap_plan_version:
+                    actual_v = active_plan.current_version if active_plan else 0
+                    raise StalePlanVersionError(snap_plan_version or 0, actual_v)
 
         if intel.kind == "correction" and active_plan is not None:
             updated_plan, changes = apply_corrections_to_plan(
