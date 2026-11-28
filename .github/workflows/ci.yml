@@ -65,29 +65,31 @@ jobs:
       - name: Run Chromium and Firefox E2E + Axe accessibility tests cleanly on Linux
         run: |
           export PYTHONPATH=${{ github.workspace }}/backend
-          export AUTOCORE_DATABASE_URL="sqlite:///$(pwd)/ci_e2e.db"
+          export AUTOCORE_DATABASE_URL="sqlite:///${{ github.workspace }}/ci_e2e.db"
           export AUTOCORE_LLM_PROVIDER=disabled
           export AUTOCORE_STT_ENABLED=false
           export AUTOCORE_RATE_LIMIT_PER_MINUTE=500
+
           python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 &
           UVI_PID=$!
-          trap "kill $UVI_PID || true" EXIT
+          trap 'kill $UVI_PID 2>/dev/null || true' EXIT
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:8000/api/v1/ready; then break; fi
             sleep 1
           done
-          cd frontend
-          PLAYWRIGHT_SKIP_WEBSERVER=1 PLAYWRIGHT_BROWSER=chromium npx playwright test
-          rm -f ../ci_e2e.db ../ci_e2e.db-wal ../ci_e2e.db-shm
-          kill $UVI_PID || true
-          wait $UVI_PID || true
+          (cd "${{ github.workspace }}/frontend" && PLAYWRIGHT_SKIP_WEBSERVER=1 PLAYWRIGHT_BROWSER=chromium npx playwright test)
+
+          kill $UVI_PID 2>/dev/null || true
+          wait $UVI_PID 2>/dev/null || true
+          rm -f "${{ github.workspace }}/ci_e2e.db" "${{ github.workspace }}/ci_e2e.db-wal" "${{ github.workspace }}/ci_e2e.db-shm"
+
           python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 &
           UVI_PID=$!
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:8000/api/v1/ready; then break; fi
             sleep 1
           done
-          PLAYWRIGHT_SKIP_WEBSERVER=1 PLAYWRIGHT_BROWSER=firefox npx playwright test
+          (cd "${{ github.workspace }}/frontend" && PLAYWRIGHT_SKIP_WEBSERVER=1 PLAYWRIGHT_BROWSER=firefox npx playwright test)
 
   docker-build-smoke:
     runs-on: ubuntu-latest
