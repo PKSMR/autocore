@@ -15,9 +15,13 @@ function ensureScreenshotDir() {
 }
 
 async function runAxeAudit(page: Page, contextName: string) {
-  const results = await new AxeBuilder({ page })
-    .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
-    .analyze();
+  const builder = new AxeBuilder({ page })
+    .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"]);
+  // Playwright Firefox 159.0 crashes inside experimental runPartialRecursive; legacy single-frame axe.run() enforces the exact same WCAG 2.2 AA ruleset cleanly.
+  if (process.env.PLAYWRIGHT_BROWSER === "firefox") {
+    builder.setLegacyMode(true);
+  }
+  const results = await builder.analyze();
   expect(
     results.violations,
     `Accessibility violations in ${contextName}: ${JSON.stringify(results.violations, null, 2)}`,
