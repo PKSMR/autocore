@@ -73,8 +73,9 @@ _EMAIL_CUES = re.compile(
     re.IGNORECASE,
 )
 _TASK_COMPLETE_CUES = re.compile(
-    r"\b((?:mark|complete|finish|done)\s+(?:(?:my|the|this)\s+)?(?:[\w-]+\s+){0,6}?tasks?(?:\s+as\s+(?:complete|completed|done|finished))?|"
-    r"(?:task|kaam|work)\b.{0,28}\b(?:complete|completed|done|finished|kar\s+do|ho\s+gaya|khatam))\b|"
+    r"\b(?:(?:mark|set)\s+(?:my|the|this|that)?\s*(?:[\w-]+\s+){0,6}?tasks?(?:\s+as\s+(?:complete|completed|done|finished))?|"
+    r"(?:complete|finish)\s+(?:my|the|this|that)\s+(?:[\w-]+\s+){0,6}?tasks?\b(?!\s+(?:add|create|bana))|"
+    r"(?:task|kaam|work)\b(?!\s+(?:add|create|bana|likh|note)\b).{0,32}\b(?:is\s+done|as\s+(?:complete|completed|done|finished)|(?:complete|completed|done|finished|khatam|poora|pura)(?:\s+(?:kar\s*(?:do|dena|na)|ho\s+gaya|karo))?|ho\s+gaya|khatam\s+kar\s*(?:do|dena)))\b|"
     r"(?:टास्क|तास्क|काम)\s*(?:पूरा|कम्प्लीट|खत्म|हो\s*गया)",
     re.IGNORECASE,
 )
@@ -109,7 +110,7 @@ _NEGATED_ACTION_CLAUSE_RE = re.compile(
     r"whatsapp|message|msg|email|mail|inform|tell|"
     r"add|create|schedule|book|export|remind)\b[^,;.!?]*(?:[,;.!?]|\b(?:just|instead|but|only)\b|$)|"
     r"\b[A-Za-z\u0900-\u097F.]+\s+ko\s+(?:whatsapp|wp|message|msg|email|mail)?\s*(?:mat|nahi)\s*(?:bhej(?:na|o)?|bata(?:na|o)?|kar(?:na|o)?)?\b|"
-    r"[A-Za-z\u0900-\u097F.]+\s+को\s+(?:व्हाट्सएप|मैसेज|ईमेल)?\s*(?:मत|नहीं)\s*(?:भेज(?:ना|ो)?|बता(?:ना|ओ)?)|"
+    r"[A-Za-z\u0900-\u097F.]+\s+को\s+(?:व्हाट्स\s*[एऐ]प|मैसेज|ईमेल)?\s*(?:मत|नहीं)\s*(?:भेज(?:ना|ो)?|बता(?:ना|ओ)?|कर(?:ना|ो|ें)?)?|"
     r"\b(?:cancel|abort|remove|delete|hatao|hata\s+do)\s+mat\b",
     re.IGNORECASE,
 )
@@ -130,7 +131,7 @@ def _extract_negative_constraints(text: str) -> tuple[bool, bool, list[str]]:
         r"\b((?:(?:dr|mr|mrs|ms)\.?\s+)?[A-Za-z]+)\s+ko\s+(?:message|whatsapp|email)\s+mat\b",
         r"\b((?:(?:dr|mr|mrs|ms)\.?\s+)?[A-Za-z]+)\s+ko\s+nahi\b",
         r"\b(?:don'?t|do\s+not|no|never|skip)\s+(?:send(?:ing)?\s+(?:whatsapp|message|email|mail)\s+to\s+|(?:message|messag(?:e|ing)|whatsapp|email|mail|inform|tell)\s+)((?:(?:dr|mr|mrs|ms)\.?\s+)?[A-Za-z]+)\b",
-        r"((?:(?:डॉ\.?\s+)?[\u0900-\u097F]+|[A-Za-z]+))\s+को\s+(?:मत|नहीं)\s*(?:भेज|बता)",
+        r"((?:(?:डॉ\.?\s+)?[\u0900-\u097F]+|[A-Za-z]+))\s+को\s+(?:व्हाट्स\s*[एऐ]प|मैसेज|ईमेल)?\s*(?:मत|नहीं)\s*(?:भेज|बता|कर)",
     ):
         for m in re.finditer(pat, lower, re.IGNORECASE):
             cand = m.group(1).strip()
@@ -143,7 +144,7 @@ def _extract_negative_constraints(text: str) -> tuple[bool, bool, list[str]]:
         re.search(
             r"(?:whatsapp|wp|message|msg|bata)\s+(?:mat|nahi|na|don'?t|do\s+not)\b|"
             r"\b(?:don'?t|do\s+not|no|without|mat|nahi)\s+(?:send(?:ing)?\s+)?(?:a\s+|an\s+|any\s+)?(?:whatsapp|wp|message|msg)\b|"
-            r"(?:व्हाट्सएप|मैसेज)\s*(?:मत|नहीं)\s*(?:भेजना|करना)",
+            r"(?:व्हाट्स\s*[एऐ]प|मैसेज)\s*(?:मत|नहीं)\s*(?:भेज(?:ना|ो)?|कर(?:ना|ो|ें)?)",
             lower,
         )
     )
