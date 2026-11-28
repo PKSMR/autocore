@@ -10,7 +10,6 @@ export default defineConfig({
     exclude: ["**/node_modules/**", "**/dist/**", "e2e/**"],
     testTimeout: 20000,
     maxWorkers: 2,
-    minWorkers: 1,
     css: {
       modules: {
         classNameStrategy: "non-scoped",
