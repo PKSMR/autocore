@@ -282,7 +282,7 @@ export function AppShell({
             >
               <button
                 type="button"
-                aria-label="English"
+                aria-label="EN (English)"
                 aria-pressed={uiLanguage === "en"}
                 className={[
                   styles.quickButton,
@@ -297,7 +297,7 @@ export function AppShell({
               <button
                 type="button"
                 lang="hi"
-                aria-label="हिंदी (Hindi)"
+                aria-label="हिं (हिंदी)"
                 aria-pressed={uiLanguage === "hi"}
                 className={[
                   styles.quickButton,

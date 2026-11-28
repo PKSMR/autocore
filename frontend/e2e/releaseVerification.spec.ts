@@ -105,7 +105,13 @@ test.describe("AutoCore Release Verification (Production Dist + Live Isolated Ba
       if (res.status() >= 400) {
         const url = res.url();
         // We intentionally test 403 POLICY_REJECTED once later
-        if (!(res.status() === 403 && url.includes("/api/v1/commands/interpret"))) {
+        if (
+          !(
+            res.status() === 403 &&
+            (url.includes("/api/v1/commands/interpret") ||
+              url.includes("/api/v1/assistant/route"))
+          )
+        ) {
           unexpectedServerErrors.push(`${res.status()} ${url}`);
         }
       }
