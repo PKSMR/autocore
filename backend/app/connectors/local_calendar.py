@@ -1,37 +1,81 @@
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
 from app.connectors.base import ConnectorExecutionResult
 from app.core.security import sanitize_multiline_text, sanitize_single_line_text
-from app.persistence.models import CalendarEvent
+from app.persistence.models import CalendarEvent, ReminderItem
 from app.planning.datetime_resolver import get_zoneinfo
 from app.schemas.actions import ActionStatus, ActionType, ErrorClassification
 
+_UNSAFE_ICS_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_UID_STRIP_RE = re.compile(r"[\r\n\x00-\x1f\x7f]+")
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    """Normalize naive SQLite datetimes as UTC and convert timezone-aware datetimes to UTC."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
 
 def _escape_ics_text(value: str) -> str:
+    """Escape RFC 5545 TEXT values and neutralize CR/LF/control-char property injection."""
+    cleaned = _UNSAFE_ICS_CTRL_RE.sub("", value)
+    cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
     return (
-        value.replace("\\", "\\\\")
+        cleaned.replace("\\", "\\\\")
         .replace(";", "\\;")
         .replace(",", "\\,")
-        .replace("\r\n", "\\n")
         .replace("\n", "\\n")
-        .replace("\r", "")
     )
 
 
+def _sanitize_ics_uid(value: str | None, fallback_id: str | None = None) -> str:
+    """Sanitize UID to prevent CR/LF/property injection while preserving stable identifiers."""
+    cleaned = _UID_STRIP_RE.sub("", value or "").strip()
+    if not cleaned:
+        cleaned = f"{fallback_id or uuid4().hex}@autocore.local"
+    return cleaned.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,")
+
+
+def _fold_ics_line(line: str, max_octets: int = 75) -> str:
+    """Fold an iCalendar content line at <= 75 UTF-8 octets per RFC 5545 Section 3.1."""
+    if len(line.encode("utf-8")) <= max_octets:
+        return line
+
+    parts: list[str] = []
+    current: list[str] = []
+    current_bytes = 0
+    limit = max_octets
+    for ch in line:
+        ch_bytes = len(ch.encode("utf-8"))
+        if current_bytes + ch_bytes > limit and current:
+            parts.append("".join(current))
+            current = [ch]
+            current_bytes = ch_bytes
+            limit = max_octets - 1
+        else:
+            current.append(ch)
+            current_bytes += ch_bytes
+    if current:
+        parts.append("".join(current))
+    return "\r\n ".join(parts)
+
+
 def _format_ics_utc(dt: datetime) -> str:
-    utc_dt = dt.astimezone(timezone.utc)
-    return utc_dt.strftime("%Y%m%dT%H%M%SZ")
+    return _ensure_utc(dt).strftime("%Y%m%dT%H%M%SZ")
 
 
 def generate_ics_content(event: CalendarEvent, reminder_minutes: int | None = None) -> str:
     """Build RFC 5545 iCalendar text for export."""
+    uid = _sanitize_ics_uid(event.ics_uid, fallback_id=getattr(event, "id", None))
     lines = [
         "BEGIN:VCALENDAR",
         "VERSION:2.0",
@@ -39,7 +83,7 @@ def generate_ics_content(event: CalendarEvent, reminder_minutes: int | None = No
         "CALSCALE:GREGORIAN",
         "METHOD:PUBLISH",
         "BEGIN:VEVENT",
-        f"UID:{_escape_ics_text(event.ics_uid)}",
+        f"UID:{uid}",
         f"DTSTAMP:{_format_ics_utc(datetime.now(timezone.utc))}",
         f"DTSTART:{_format_ics_utc(event.start_at_utc)}",
         f"DTEND:{_format_ics_utc(event.end_at_utc)}",
@@ -58,7 +102,8 @@ def generate_ics_content(event: CalendarEvent, reminder_minutes: int | None = No
             "END:VALARM",
         ])
     lines.extend(["END:VEVENT", "END:VCALENDAR"])
-    return "\r\n".join(lines) + "\r\n"
+    folded = [_fold_ics_line(line) for line in lines]
+    return "\r\n".join(folded) + "\r\n"
 
 
 class LocalCalendarConnector:
@@ -83,11 +128,21 @@ class LocalCalendarConnector:
         # Idempotency: check if event already exists for this action_id
         existing = db.scalars(select(CalendarEvent).where(CalendarEvent.action_id == action_id)).first()
         if existing is not None:
+            start_utc = _ensure_utc(existing.start_at_utc)
+            end_utc = _ensure_utc(existing.end_at_utc)
             return ConnectorExecutionResult(
                 final_status=ActionStatus.COMPLETED,
                 summary=f"Internal calendar event already created: {existing.title}.",
                 external_ref=existing.id,
-                payload={"event_id": existing.id, "ics_uid": existing.ics_uid, "storage": "local_sqlite"},
+                payload={
+                    "event_id": existing.id,
+                    "ics_uid": existing.ics_uid,
+                    "start_at_utc": start_utc.isoformat(),
+                    "end_at_utc": end_utc.isoformat(),
+                    "timezone": existing.timezone,
+                    "storage": "local_sqlite",
+                    "ics_export_url": f"/api/v1/calendar/events/{existing.id}/ics",
+                },
             )
 
         start_raw = params.get("start_at_utc")
@@ -101,17 +156,13 @@ class LocalCalendarConnector:
             )
 
         start_at = datetime.fromisoformat(start_raw) if isinstance(start_raw, str) else start_raw
-        if start_at.tzinfo is None:
-            start_at = start_at.replace(tzinfo=timezone.utc)
-        start_at = start_at.astimezone(timezone.utc)
+        start_at = _ensure_utc(start_at)
 
         duration = int(params.get("duration_minutes") or 60)
         end_raw = params.get("end_at_utc")
         if end_raw:
             end_at = datetime.fromisoformat(end_raw) if isinstance(end_raw, str) else end_raw
-            if end_at.tzinfo is None:
-                end_at = end_at.replace(tzinfo=timezone.utc)
-            end_at = end_at.astimezone(timezone.utc)
+            end_at = _ensure_utc(end_at)
         else:
             end_at = start_at + timedelta(minutes=duration)
 
@@ -189,7 +240,6 @@ class LocalCalendarExportConnector:
         if not event_id and params.get("title"):
             q_title = str(params["title"]).strip().lower()
             if q_title:
-                from sqlalchemy import desc, select
                 candidates = list(db.scalars(select(CalendarEvent).order_by(desc(CalendarEvent.created_at))).all())
                 matched = next((ev for ev in candidates if q_title in ev.title.lower() or ev.title.lower() in q_title), None)
                 if matched is not None:
@@ -214,7 +264,11 @@ class LocalCalendarExportConnector:
                 error_classification=ErrorClassification.VALIDATION,
             )
 
-        ics_text = generate_ics_content(event)
+        linked_rem = db.scalars(select(ReminderItem).where(ReminderItem.linked_event_id == event.id)).first()
+        ics_text = generate_ics_content(
+            event,
+            reminder_minutes=linked_rem.offset_minutes if linked_rem else None,
+        )
         return ConnectorExecutionResult(
             final_status=ActionStatus.AWAITING_USER_ACTION,
             summary=f"Calendar .ics file prepared for '{event.title}'. Ready to import into an external calendar app.",

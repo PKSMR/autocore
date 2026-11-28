@@ -35,15 +35,18 @@ def run_migrations_online() -> None:
     connectable = config.attributes.get("connection")
     if connectable is None:
         engine = create_autocore_engine(configured_url or get_settings().database_url)
-        with engine.connect() as connection:
-            context.configure(
-                connection=connection,
-                target_metadata=target_metadata,
-                render_as_batch=True,
-                compare_type=True,
-            )
-            with context.begin_transaction():
-                context.run_migrations()
+        try:
+            with engine.connect() as connection:
+                context.configure(
+                    connection=connection,
+                    target_metadata=target_metadata,
+                    render_as_batch=True,
+                    compare_type=True,
+                )
+                with context.begin_transaction():
+                    context.run_migrations()
+        finally:
+            engine.dispose()
     else:
         context.configure(
             connection=connectable,

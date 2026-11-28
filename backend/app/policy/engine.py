@@ -23,6 +23,7 @@ class PolicyEvaluation:
 def has_valid_approval(db: Session, action: ActionRecord) -> bool:
     approval = db.scalars(
         select(ApprovalRecord).where(
+            ApprovalRecord.plan_id == action.plan_id,
             ApprovalRecord.action_id == action.id,
             ApprovalRecord.plan_version == action.plan_version,
             ApprovalRecord.params_hash == action.params_hash,
