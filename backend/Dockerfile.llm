@@ -1,12 +1,24 @@
 FROM ubuntu:24.04
 
+ARG TARGETARCH
 ARG LLAMA_CPP_TAG=b12810
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates curl libgomp1 && \
     rm -rf /var/lib/apt/lists/* && \
-    curl -fL -o /tmp/llama.tar.gz "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_CPP_TAG}/llama-${LLAMA_CPP_TAG}-bin-ubuntu-x64.tar.gz" && \
+    case "${TARGETARCH}" in \
+      amd64|"") \
+        LLAMA_ASSET="llama-${LLAMA_CPP_TAG}-bin-ubuntu-x64.tar.gz"; \
+        LLAMA_SHA256="63b94be37dcc34cb4933554d4f998e9649841b23da7ffc71d1f66d63762464d7" ;; \
+      arm64) \
+        LLAMA_ASSET="llama-${LLAMA_CPP_TAG}-bin-ubuntu-arm64.tar.gz"; \
+        LLAMA_SHA256="993d6b073e097bc987d2a34dbc49bab47f79eb2470339c15e34aba3f28aa44d9" ;; \
+      *) \
+        echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac && \
+    curl -fL -o /tmp/llama.tar.gz "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_CPP_TAG}/${LLAMA_ASSET}" && \
+    echo "${LLAMA_SHA256}  /tmp/llama.tar.gz" | sha256sum -c - && \
     mkdir -p /opt/llama && \
     tar -xzf /tmp/llama.tar.gz -C /opt/llama --strip-components=1 && \
     rm -f /tmp/llama.tar.gz && \

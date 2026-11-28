@@ -25,7 +25,7 @@ services:
       AUTOCORE_EXPOSE_DIAGNOSTICS: "true"
     volumes:
       - autocore_data:/app/data
-      - ./models:/app/models
+      - ./models:/app/models:ro
     restart: unless-stopped
     mem_limit: 2048m
     healthcheck:

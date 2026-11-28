@@ -9,9 +9,17 @@ models/*.gguf
 models/*.bin
 models/whisper
 models/llm
+models/bin
 node_modules
 frontend/node_modules
+frontend/dist
+frontend/coverage
+frontend/e2e
+backend/tests
+test-results
+playwright-report
 .env
 *.db
 *.db-wal
 *.db-shm
+*.zip

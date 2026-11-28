@@ -1,0 +1,64 @@
+name: AutoCore CI
+
+on:
+  push:
+    branches: [main, "release/**"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install backend + dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements-dev.txt
+      - name: Run pytest with SQLAlchemy warning elevation
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: |
+          pytest backend/tests -q -W error::sqlalchemy.exc.SAWarning
+
+  frontend-checks:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npx vitest run --coverage
+      - run: npm run build
+
+  docker-build-smoke:
+    runs-on: ubuntu-latest
+    needs: [backend-tests, frontend-checks]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build production backend+frontend container image
+        run: docker build -f backend/Dockerfile -t autocore-app:ci .
+      - name: Verify keyless fallback container startup and readiness
+        run: |
+          docker run -d --name autocore-ci -p 127.0.0.1:8000:8000 autocore-app:ci
+          trap "docker rm -f autocore-ci || true" EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8000/api/v1/ready; then
+              echo ""
+              curl -fsS http://127.0.0.1:8000/ | head -n 5
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs autocore-ci
+          exit 1
