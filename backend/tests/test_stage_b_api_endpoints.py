@@ -578,3 +578,8 @@ def test_stage_b_briefing_templates_and_portability_endpoints(client: TestClient
     assert app_rep.status_code == 200
     assert app_rep.json()["updated"]["contacts"] == 1
     assert client.get("/api/v1/contacts").json()[0]["relationship_label"] == "friend"
+
+    # Strict timezone validation returns 422 on invalid IANA timezone
+    bad_tz = client.patch("/api/v1/preferences", json={"timezone": "Mars/Olympus"})
+    assert bad_tz.status_code == 422
+    assert client.get("/api/v1/briefing/daily?timezone=Mars/Olympus").status_code == 422

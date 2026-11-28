@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import hmac
 import json
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Body, Depends, Query, Request, Response
 from fastapi.responses import JSONResponse
@@ -37,7 +38,6 @@ from app.persistence.models import (
     ReminderItem,
     TaskItem,
 )
-from app.planning.datetime_resolver import get_zoneinfo
 from app.planning.engine import apply_corrections_to_plan, create_plan_from_intelligence, patch_action_params
 from app.schemas.api import (
     ActionPatchRequest,
@@ -526,6 +526,13 @@ def interpret_command(
     )
 
 
+def _validate_timezone_strict(tz_name: str) -> ZoneInfo:
+    try:
+        return ZoneInfo(tz_name)
+    except (ZoneInfoNotFoundError, KeyError, ValueError) as exc:
+        raise ValidationDomainError(f"Invalid timezone: {tz_name!r}.") from exc
+
+
 @router.post("/assistant/route", response_model=AssistantRouteResponse)
 def route_assistant_command(
     req: AssistantRouteRequest,
@@ -539,7 +546,7 @@ def route_assistant_command(
 
     prefs = db.scalars(select(InstallationPreference).limit(1)).first()
     tz_name = req.timezone or (prefs.timezone if prefs else None) or settings.default_timezone
-    get_zoneinfo(tz_name)
+    _validate_timezone_strict(tz_name)
     pref_lang = (getattr(prefs, "ui_language", None) or getattr(prefs, "preferred_language", None) or "en")
     if pref_lang == "auto":
         pref_lang = "en"
@@ -1059,7 +1066,7 @@ def check_calendar_conflicts_endpoint(
     req: CalendarConflictCheckRequest,
     db: Session = Depends(get_db),
 ) -> CalendarConflictCheckResponse:
-    tz = get_zoneinfo(req.timezone)
+    tz = _validate_timezone_strict(req.timezone)
     start_utc = (
         req.start_at_utc.replace(tzinfo=timezone.utc)
         if req.start_at_utc.tzinfo is None
@@ -1364,7 +1371,7 @@ def update_preferences(req: PreferencesUpdateRequest, db: Session = Depends(get_
     with transactional_session(db):
         p = _get_or_create_preferences(db)
         if req.timezone is not None:
-            get_zoneinfo(req.timezone)
+            _validate_timezone_strict(req.timezone)
             p.timezone = req.timezone
         if req.preferred_language is not None:
             p.preferred_language = req.preferred_language
@@ -1429,7 +1436,7 @@ def get_daily_briefing(
     settings = _app_settings(request)
     prefs = db.scalars(select(InstallationPreference).limit(1)).first()
     tz_val = timezone_name or (prefs.timezone if prefs else None) or settings.default_timezone
-    get_zoneinfo(tz_val)
+    _validate_timezone_strict(tz_val)
     lang_val = language or (prefs.ui_language if prefs else None) or "en"
     briefing = build_daily_briefing(db, timezone_name=tz_val, language=lang_val)
     return DailyBriefingResponse(**briefing)
