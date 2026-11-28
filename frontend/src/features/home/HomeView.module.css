@@ -33,6 +33,13 @@
   line-height: 1.55;
 }
 
+.utilityRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
 /* Instruction composer */
 .composerCard {
   display: flex;
@@ -150,6 +157,36 @@
 .exampleIcon {
   flex-shrink: 0;
   color: var(--ink-soft);
+}
+
+.undoCandidateList {
+  list-style: none;
+  margin: var(--space-2) 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.undoCandidateItem {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  background-color: var(--canvas);
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.undoCheckboxRow {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--target-min);
+  font-size: var(--text-supporting);
+  cursor: pointer;
 }
 
 @media (min-width: 768px) {

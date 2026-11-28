@@ -167,6 +167,53 @@
   color: var(--ink-soft);
 }
 
+.conflictList {
+  margin: var(--space-1) 0 0;
+  padding-left: var(--space-5);
+  font-size: var(--text-meta);
+}
+
+.explanationBox {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  background-color: var(--surface-quiet);
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-meta);
+  color: var(--ink-soft);
+}
+
+.explanationTitle {
+  margin: 0;
+  font-size: var(--text-meta);
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.explanationList {
+  margin: 0;
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: var(--space-1);
+}
+
+.explanationRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.explanationTerm {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.explanationDesc {
+  margin: 0;
+}
+
 .actionsBar {
   display: flex;
   flex-wrap: wrap;

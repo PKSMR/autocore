@@ -1,6 +1,7 @@
 import { useId, useState } from "react";
 import { Alert, Button, TextField } from "../../components/ui";
 import type { ClarificationItem } from "../../types/autocore";
+import { useHomeText, type ExtraHomeKey } from "./homeLabels";
 import styles from "./ClarificationPanel.module.css";
 
 export interface ClarificationPanelProps {
@@ -17,27 +18,30 @@ export interface ClarificationPanelProps {
   ) => void;
 }
 
-function getFreeTextHint(clr: ClarificationItem): { label: string; placeholder: string } {
+function getFreeTextHintKeys(clr: ClarificationItem): {
+  labelKey: ExtraHomeKey;
+  placeholderKey: ExtraHomeKey;
+} {
   switch (clr.field_name) {
     case "recipient_contact_or_address":
       return {
-        label: "Enter phone number or email address",
-        placeholder: "e.g. +919800000101 or name@example.com",
+        labelKey: "extra.hintContactLabel",
+        placeholderKey: "extra.hintContactPlaceholder",
       };
     case "reminder_offset_or_time":
       return {
-        label: "Or enter minutes before or a specific date and time",
-        placeholder: "e.g. 20 or tomorrow 9 AM",
+        labelKey: "extra.hintOffsetLabel",
+        placeholderKey: "extra.hintOffsetPlaceholder",
       };
     case "start_at_utc":
       return {
-        label: "Or enter a clear date and time",
-        placeholder: "e.g. tomorrow 11 AM or 2026-11-29 10:30 AM",
+        labelKey: "extra.hintStartLabel",
+        placeholderKey: "extra.hintStartPlaceholder",
       };
     default:
       return {
-        label: "Or type your answer",
-        placeholder: "Enter your answer...",
+        labelKey: "extra.hintDefaultLabel",
+        placeholderKey: "extra.hintDefaultPlaceholder",
       };
   }
 }
@@ -48,6 +52,7 @@ export function ClarificationPanel({
   mutatingClarificationId,
   onResolve,
 }: ClarificationPanelProps) {
+  const { tx } = useHomeText();
   const [draftAnswers, setDraftAnswers] = useState<Record<string, string>>({});
   const headingId = useId();
 
@@ -58,20 +63,23 @@ export function ClarificationPanel({
       <Alert
         variant="warning"
         role="status"
-        title={`Answer ${clarifications.length} question${clarifications.length === 1 ? "" : "s"} before approving`}
+        title={tx("extra.clarificationHeader", {
+          count: clarifications.length,
+          plural: clarifications.length === 1 ? "" : "s",
+        })}
       >
-        Approval and execution are blocked until these details are confirmed.
+        {tx("extra.clarificationBlockedNote")}
       </Alert>
 
       <h3 id={headingId} className="sr-only">
-        Clarification questions
+        {tx("extra.clarificationQuestionsAria")}
       </h3>
 
       {clarifications.map((clr) => {
         const isThisBusy = isMutating && mutatingClarificationId === clr.id;
         const allowFreeText = clr.allowed_format !== "choice";
         const textVal = draftAnswers[clr.id] ?? "";
-        const { label, placeholder } = getFreeTextHint(clr);
+        const { labelKey, placeholderKey } = getFreeTextHintKeys(clr);
 
         return (
           <div key={clr.id} className={styles.itemCard}>
@@ -109,11 +117,11 @@ export function ClarificationPanel({
               >
                 <div className={styles.freeTextInputWrap}>
                   <TextField
-                    label={label}
+                    label={tx(labelKey)}
                     value={textVal}
                     disabled={isMutating}
-                    placeholder={placeholder}
-                    helpText={!textVal.trim() ? "Type an answer above to enable Save answer." : undefined}
+                    placeholder={tx(placeholderKey)}
+                    helpText={!textVal.trim() ? tx("extra.typeToEnableSave") : undefined}
                     onChange={(e) =>
                       setDraftAnswers((prev) => ({ ...prev, [clr.id]: e.target.value }))
                     }
@@ -125,21 +133,21 @@ export function ClarificationPanel({
                   disabled={isMutating || !textVal.trim()}
                   loading={isThisBusy}
                 >
-                  Save answer
+                  {tx("extra.saveAnswer")}
                 </Button>
               </form>
             )}
 
             <div className={styles.cancelRow}>
               <span className={styles.cancelHint}>
-                Do not want this action? Cancel it from the plan.
+                {tx("extra.cancelActionHint")}
               </span>
               <Button
                 variant="secondary"
                 disabled={isMutating}
                 onClick={() => onResolve(clr.id, { cancelClarification: true })}
               >
-                Cancel this action
+                {tx("extra.cancelThisAction")}
               </Button>
             </div>
           </div>

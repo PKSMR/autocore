@@ -1,31 +1,47 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
-import { ArrowUpRight, Eraser, Sparkles } from "lucide-react";
+import { ArrowUpRight, BookOpen, CalendarDays, Eraser, RotateCcw, Sparkles, Volume2 } from "lucide-react";
 import { ApiError, autoCoreApi } from "../../api/client";
-import { Alert, Button, Card, LoadingState, TextArea } from "../../components/ui";
-import { useAccessibility } from "../../context/AccessibilityContext";
+import { Alert, Button, Card, LoadingState, StatusLabel, TextArea } from "../../components/ui";
 import { useCapabilities } from "../../context/CapabilitiesContext";
 import { useDueReminders } from "../../context/DueRemindersContext";
 import { usePlanWorkflowContext } from "../../context/PlanWorkflowContext";
 import { useSpeechFeedback } from "../../hooks/useSpeechFeedback";
 import { useVoiceRecorder, type RecordedAudioResult } from "../../hooks/useVoiceRecorder";
-import { ActionPlan } from "./ActionPlan";
+import { ActionPlan, buildPlanSpokenText } from "./ActionPlan";
 import { CapabilityNotice } from "./CapabilityNotice";
+import { DailyBriefingCard } from "./DailyBriefingCard";
+import { useHomeText } from "./homeLabels";
+import { OnboardingGuide } from "./OnboardingGuide";
+import { RetrievalResultsCard } from "./RetrievalResultsCard";
+import { TemplatesPanel } from "./TemplatesPanel";
 import { VoiceRecorder } from "./VoiceRecorder";
 import styles from "./HomeView.module.css";
-
-const EXAMPLE_INSTRUCTIONS = [
-  "Remind me to take my medicine at 8 PM.",
-  "Schedule a doctor appointment tomorrow at 11 AM.",
-  "Prepare a WhatsApp message for Aman.",
-] as const;
 
 const MAX_COMMAND_CHARS = 1000;
 const DEVANAGARI_RE = /[\u0900-\u097F]/;
 
 export function HomeView() {
-  const { capabilities, backendStatus, canRecordAudio, canInterpretCommands } = useCapabilities();
+  const {
+    capabilities,
+    backendStatus,
+    canRecordAudio,
+    canInterpretCommands,
+    needsUnlock,
+  } = useCapabilities();
   const { setVoiceCaptureActive } = useDueReminders();
-  const { timezone, preferredLanguage, ttsEnabled } = useAccessibility();
+  const {
+    t,
+    tx,
+    uiLanguage,
+    timezone,
+    preferredLanguage,
+    ttsEnabled,
+    assistedMode,
+    onboardingCompleted,
+    briefingOnStartup,
+    preferencesLoading,
+    updatePreferences,
+  } = useHomeText();
   const workflow = usePlanWorkflowContext();
 
   const {
@@ -51,11 +67,22 @@ export function HomeView() {
   const [pendingTranscript, setPendingTranscript] = useState<string | null>(null);
   const [dismissedUnsupported, setDismissedUnsupported] = useState(false);
 
+  const [voiceConfirmTranscript, setVoiceConfirmTranscript] = useState("");
+  const [onboardingDismissedSession, setOnboardingDismissedSession] = useState(false);
+  const [onboardingReplayOpen, setOnboardingReplayOpen] = useState(false);
+  const [undoCancelLinked, setUndoCancelLinked] = useState(false);
+  const [guidedEditingInstruction, setGuidedEditingInstruction] = useState(false);
+
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const instructionDraftRef = useRef<string>(instructionDraft);
   instructionDraftRef.current = instructionDraft;
   const transcribeControllerRef = useRef<AbortController | null>(null);
+  const recordTargetRef = useRef<"composer" | "voice_confirm">("composer");
   const wisprCheckboxId = useId();
+
+  const planKey = activePlan
+    ? `${activePlan.id}:${activePlan.current_version}:${activePlan.status}`
+    : null;
 
   const {
     isSupported: speechSupported,
@@ -63,9 +90,13 @@ export function HomeView() {
     notice: speechNotice,
     speak,
     stop: stopSpeaking,
+    replay: replaySpeaking,
   } = useSpeechFeedback({
     enabled: ttsEnabled,
     preferredLanguage,
+    uiLanguage,
+    planKey,
+    routeKey: "home",
   });
 
   const handleRecordingComplete = useCallback(
@@ -73,11 +104,12 @@ export function HomeView() {
       transcribeControllerRef.current?.abort();
       const controller = new AbortController();
       transcribeControllerRef.current = controller;
+      const target = recordTargetRef.current;
 
       setIsTranscribing(true);
       setTranscriptionAlert(null);
       setPendingTranscript(null);
-      setAnnouncement("Recording stopped. Transcribing your audio.");
+      setAnnouncement(tx("extra.recordingStoppedAnnounce"));
 
       const langHint =
         preferredLanguage === "en" || preferredLanguage === "hi" ? preferredLanguage : null;
@@ -92,25 +124,32 @@ export function HomeView() {
 
         if (res.status === "transcription_successful" && res.text.trim()) {
           const cleanTranscript = res.text.trim();
+
+          if (target === "voice_confirm") {
+            setVoiceConfirmTranscript(cleanTranscript);
+            setAnnouncement(cleanTranscript);
+            return;
+          }
+
           const hasExistingText = instructionDraftRef.current.trim().length > 0;
 
           if (hasExistingText) {
             setPendingTranscript(cleanTranscript);
-            setAnnouncement("Transcription ready. Choose whether to append or replace your text.");
+            setAnnouncement(tx("extra.transcriptChoiceAnnounce"));
           } else {
             setInstructionDraft(cleanTranscript);
             setUsingWisprFlow(false);
             setTextOrigin("voice_stt");
             setFieldError(null);
-            setAnnouncement("Transcription placed into the instruction box for your review.");
+            setAnnouncement(tx("extra.transcriptReviewAnnounce"));
             textareaRef.current?.focus();
           }
 
           if (result.stoppedAtLimit) {
             setTranscriptionAlert({
               variant: "info",
-              title: "60-second recording limit reached",
-              message: "Recording stopped automatically at 60 seconds. Review your text below.",
+              title: t("voice.limitReachedTitle"),
+              message: t("voice.limitReachedBody"),
             });
           }
           return;
@@ -119,17 +158,17 @@ export function HomeView() {
         if (res.status === "no_speech_detected") {
           setTranscriptionAlert({
             variant: "warning",
-            title: "No speech detected",
-            message: res.message || "No speech was heard. Try speaking again or type below.",
+            title: t("voice.noSpeechTitle"),
+            message: res.message || t("voice.noSpeechBody"),
           });
-          setAnnouncement("No speech detected.");
+          setAnnouncement(tx("extra.noSpeechAnnounce"));
           return;
         }
 
         if (res.status === "model_loading") {
           setTranscriptionAlert({
             variant: "info",
-            title: "Speech model is loading",
+            title: t("voice.modelLoadingTitle"),
             message: res.message,
           });
           return;
@@ -137,8 +176,8 @@ export function HomeView() {
 
         setTranscriptionAlert({
           variant: "warning",
-          title: "Could not transcribe audio",
-          message: res.message || "Transcription unavailable. Typing and Wispr Flow still work.",
+          title: t("voice.transcriptUnavailableTitle"),
+          message: res.message || tx("extra.transcriptFallbackMsg"),
         });
       } catch (err) {
         if (controller.signal.aborted) return;
@@ -148,12 +187,12 @@ export function HomeView() {
             : new ApiError({
                 status: 0,
                 code: "TRANSCRIPTION_FAILED",
-                message: "Unable to transcribe audio right now. Your text is preserved.",
+                message: tx("extra.transcriptErrorFallback"),
               });
         if (!apiErr.isAborted) {
           setTranscriptionAlert({
             variant: "error",
-            title: "Transcription failed",
+            title: t("voice.transcriptFailedTitle"),
             message: apiErr.message,
           });
         }
@@ -164,7 +203,7 @@ export function HomeView() {
         }
       }
     },
-    [preferredLanguage, setInstructionDraft, setTextOrigin, setUsingWisprFlow],
+    [preferredLanguage, setInstructionDraft, setTextOrigin, setUsingWisprFlow, t, tx],
   );
 
   useEffect(() => {
@@ -191,6 +230,42 @@ export function HomeView() {
     };
   }, [isMicOrSpeechCaptureActive, setVoiceCaptureActive]);
 
+  // Trigger optional startup briefing once per session when enabled
+  useEffect(() => {
+    if (
+      !briefingOnStartup ||
+      backendStatus !== "available" ||
+      needsUnlock ||
+      preferencesLoading ||
+      workflow.startupBriefingAttemptedRef.current
+    ) {
+      return;
+    }
+    workflow.startupBriefingAttemptedRef.current = true;
+    void workflow.fetchDailyBriefing({ timezone, language: uiLanguage }).then((briefing) => {
+      if (briefing && ttsEnabled && !isMicOrSpeechCaptureActive) {
+        const spoken =
+          uiLanguage === "hi"
+            ? briefing.summary_hi || briefing.summary
+            : briefing.summary_en || briefing.summary;
+        if (spoken) {
+          speak(spoken);
+        }
+      }
+    });
+  }, [
+    backendStatus,
+    briefingOnStartup,
+    isMicOrSpeechCaptureActive,
+    needsUnlock,
+    preferencesLoading,
+    speak,
+    timezone,
+    ttsEnabled,
+    uiLanguage,
+    workflow,
+  ]);
+
   // Announce plan version transitions politely without interrupting user typing or re-speaking on Home revisit
   useEffect(() => {
     if (!activePlan) {
@@ -201,12 +276,18 @@ export function HomeView() {
     if (workflow.lastSpokenKeyRef.current === key) return;
     workflow.lastSpokenKeyRef.current = key;
 
-    const feedback = lastInterpretResponse?.spoken_feedback || activePlan.spoken_summary;
-    if (feedback) {
-      setAnnouncement(feedback);
-      if (ttsEnabled && pendingMutation === null && !isMicOrSpeechCaptureActive) {
-        speak(feedback);
-      }
+    const announcementText =
+      lastInterpretResponse?.spoken_feedback || activePlan.spoken_summary;
+    const ttsText = buildPlanSpokenText(
+      activePlan,
+      lastInterpretResponse?.spoken_feedback,
+      uiLanguage,
+    );
+    if (announcementText) {
+      setAnnouncement(announcementText);
+    }
+    if (ttsText && ttsEnabled && pendingMutation === null && !isMicOrSpeechCaptureActive) {
+      speak(ttsText);
     }
   }, [
     activePlan,
@@ -215,15 +296,22 @@ export function HomeView() {
     pendingMutation,
     speak,
     ttsEnabled,
+    uiLanguage,
     workflow.lastSpokenKeyRef,
   ]);
+
+  const exampleInstructions = [
+    t("home.example1"),
+    t("home.example2"),
+    t("home.example3"),
+  ];
 
   const handleSelectExample = (example: string) => {
     setInstructionDraft(example);
     setTextOrigin("manual_text");
     setFieldError(null);
     workflow.dismissNotices();
-    setAnnouncement(`Inserted example instruction: ${example}`);
+    setAnnouncement(tx("extra.exampleInsertedAnnounce", { example }));
     textareaRef.current?.focus();
   };
 
@@ -231,7 +319,7 @@ export function HomeView() {
     setInstructionDraft("");
     setTextOrigin("manual_text");
     setFieldError(null);
-    setAnnouncement("Instruction cleared.");
+    setAnnouncement(tx("extra.clearedAnnounce"));
     textareaRef.current?.focus();
   };
 
@@ -247,7 +335,7 @@ export function HomeView() {
     setPendingTranscript(null);
     setFieldError(null);
     setAnnouncement(
-      mode === "replace" ? "Replaced instruction with transcript." : "Appended transcript.",
+      mode === "replace" ? tx("extra.replacedAnnounce") : tx("extra.appendedAnnounce"),
     );
     textareaRef.current?.focus();
   };
@@ -257,35 +345,49 @@ export function HomeView() {
 
     const trimmed = instructionDraft.trim();
     if (!trimmed) {
-      setFieldError("Please enter or dictate an instruction before reviewing a plan.");
+      setFieldError(t("home.validationEmpty"));
       textareaRef.current?.focus();
       return;
     }
 
     if (trimmed.length > MAX_COMMAND_CHARS) {
-      setFieldError(`Instruction must be ${MAX_COMMAND_CHARS} characters or fewer.`);
+      setFieldError(
+        t("home.validationTooLong", { max: MAX_COMMAND_CHARS, count: trimmed.length }),
+      );
       textareaRef.current?.focus();
       return;
     }
 
     setFieldError(null);
     setDismissedUnsupported(false);
+    setGuidedEditingInstruction(false);
     stopSpeaking();
-    setAnnouncement("Understanding your instruction.");
+    setAnnouncement(tx("extra.understandingAnnounce"));
     const response = await workflow.interpret({
       text: trimmed,
       timezone,
       forceNewPlan,
     });
-    if (response && response.plan) {
-      if (instructionDraftRef.current.trim() === trimmed) {
-        setInstructionDraft("");
+    if (response) {
+      if (response.plan) {
+        if (instructionDraftRef.current.trim() === trimmed) {
+          setInstructionDraft("");
+        }
+        setTextOrigin("manual_text");
+      } else if (
+        response.spoken_feedback &&
+        !activePlan &&
+        ttsEnabled &&
+        !isMicOrSpeechCaptureActive
+      ) {
+        setAnnouncement(response.spoken_feedback);
+        speak(response.spoken_feedback);
       }
-      setTextOrigin("manual_text");
     }
   };
 
-  const handleStartRecording = () => {
+  const handleStartRecording = (target: "composer" | "voice_confirm" = "composer") => {
+    recordTargetRef.current = target;
     stopSpeaking();
     void recorder.startRecording();
   };
@@ -293,12 +395,24 @@ export function HomeView() {
   const handleStartNewCommand = () => {
     stopSpeaking();
     setDismissedUnsupported(false);
+    setGuidedEditingInstruction(false);
+    setVoiceConfirmTranscript("");
     workflow.resetWorkflow();
     setFieldError(null);
-    setAnnouncement("Started a fresh command.");
+    setAnnouncement(tx("extra.freshCommandAnnounce"));
     requestAnimationFrame(() => {
       textareaRef.current?.focus();
     });
+  };
+
+  const handleOpenBriefing = async () => {
+    stopSpeaking();
+    const res = await workflow.fetchDailyBriefing({ timezone, language: uiLanguage });
+    if (res && ttsEnabled && !isMicOrSpeechCaptureActive) {
+      const spoken =
+        uiLanguage === "hi" ? res.summary_hi || res.summary : res.summary_en || res.summary;
+      if (spoken) speak(spoken);
+    }
   };
 
   const hasPlanWorkspace = Boolean(activePlan || lastInterpretResponse);
@@ -309,6 +423,16 @@ export function HomeView() {
     capabilities?.stt.state === "downloading" ||
     capabilities?.stt.state === "initializing";
 
+  const showOnboardingCard =
+    onboardingReplayOpen ||
+    (!onboardingCompleted &&
+      !onboardingDismissedSession &&
+      !preferencesLoading &&
+      !needsUnlock &&
+      !hasPlanWorkspace);
+
+  const showComposerSection = !assistedMode || !hasPlanWorkspace || guidedEditingInstruction;
+
   return (
     <div className={styles.workspace}>
       {/* Transition between introductory voice hero and compact review-focused workspace */}
@@ -316,56 +440,179 @@ export function HomeView() {
         <>
           <section className={styles.hero} aria-labelledby="home-hero-heading">
             <h1 id="home-hero-heading" className={`display-hero ${styles.headline}`}>
-              YOUR VOICE. YOUR CONTROL.
+              {t("home.heroTitle")}
             </h1>
-            <p className={styles.lead}>
-              Tell AutoCore what you want to do. Speak, type, or dictate with Wispr Flow, then
-              review and approve every action before anything runs.
-            </p>
+            <p className={styles.lead}>{t("home.heroLead")}</p>
+            <div className={styles.utilityRow}>
+              <Button
+                variant="secondary"
+                disabled={backendStatus !== "available" || needsUnlock}
+                loading={workflow.briefingLoading}
+                onClick={() => void handleOpenBriefing()}
+                leadingIcon={<CalendarDays size={16} />}
+              >
+                {tx("extra.dailyBriefingBtn")}
+              </Button>
+              <Button
+                id="home-welcome-guide-btn"
+                variant="quiet"
+                onClick={() => setOnboardingReplayOpen(true)}
+                leadingIcon={<BookOpen size={16} />}
+              >
+                {tx("extra.welcomeGuideBtn")}
+              </Button>
+              {assistedMode && (
+                <StatusLabel variant="accent">
+                  {tx("extra.guidedBannerTitle")} · {tx("extra.guidedStepOf", { step: 1 })}
+                </StatusLabel>
+              )}
+            </div>
           </section>
 
           {needsProminentCapabilityAlert && <CapabilityNotice />}
 
-          <VoiceRecorder
-            canRecordAudio={canRecordAudio}
-            sttDetail={capabilities?.stt.detail}
-            isBrowserSupported={recorder.isBrowserSupported}
-            isSecureContext={recorder.isSecureContext}
-            recorderStatus={recorder.status}
-            elapsedSeconds={recorder.elapsedSeconds}
-            audioLevel={recorder.audioLevel}
-            recorderError={recorder.errorMessage}
-            isTranscribing={isTranscribing}
-            isInterpreting={isInterpreting}
-            onStartRecording={handleStartRecording}
-            onStopRecording={recorder.stopRecording}
-            onCancelRecording={recorder.cancelRecording}
-            onClearError={recorder.clearError}
-          />
+          {assistedMode && (
+            <Alert
+              variant="info"
+              title={tx("extra.guidedStep1")}
+              actions={
+                <Button
+                  variant="secondary"
+                  disabled={!speechSupported}
+                  onClick={() => speak(`${tx("extra.guidedStep1")}. ${tx("extra.guidedStep1Hint")}`)}
+                  leadingIcon={<Volume2 size={16} />}
+                >
+                  {tx("extra.guidedRepeatSpeech")}
+                </Button>
+              }
+            >
+              {tx("extra.guidedStep1Hint")}
+            </Alert>
+          )}
+
+          {showComposerSection && (
+            <VoiceRecorder
+              canRecordAudio={canRecordAudio}
+              sttDetail={capabilities?.stt.detail}
+              isBrowserSupported={recorder.isBrowserSupported}
+              isSecureContext={recorder.isSecureContext}
+              recorderStatus={recorder.status}
+              elapsedSeconds={recorder.elapsedSeconds}
+              audioLevel={recorder.audioLevel}
+              recorderError={recorder.errorMessage}
+              isTranscribing={isTranscribing && recordTargetRef.current === "composer"}
+              isInterpreting={isInterpreting}
+              onStartRecording={() => handleStartRecording("composer")}
+              onStopRecording={recorder.stopRecording}
+              onCancelRecording={recorder.cancelRecording}
+              onClearError={recorder.clearError}
+            />
+          )}
         </>
       ) : (
         <section className={styles.compactHeader} aria-labelledby="home-compact-heading">
           <h1 id="home-compact-heading" className={`display-section ${styles.headline}`}>
-            YOUR VOICE. YOUR CONTROL.
+            {t("home.heroTitle")}
           </h1>
-          <VoiceRecorder
-            compact
-            canRecordAudio={canRecordAudio}
-            sttDetail={capabilities?.stt.detail}
-            isBrowserSupported={recorder.isBrowserSupported}
-            isSecureContext={recorder.isSecureContext}
-            recorderStatus={recorder.status}
-            elapsedSeconds={recorder.elapsedSeconds}
-            audioLevel={recorder.audioLevel}
-            recorderError={recorder.errorMessage}
-            isTranscribing={isTranscribing}
-            isInterpreting={isInterpreting}
-            onStartRecording={handleStartRecording}
-            onStopRecording={recorder.stopRecording}
-            onCancelRecording={recorder.cancelRecording}
-            onClearError={recorder.clearError}
-          />
+          {(!assistedMode || guidedEditingInstruction) && (
+            <VoiceRecorder
+              compact
+              canRecordAudio={canRecordAudio}
+              sttDetail={capabilities?.stt.detail}
+              isBrowserSupported={recorder.isBrowserSupported}
+              isSecureContext={recorder.isSecureContext}
+              recorderStatus={recorder.status}
+              elapsedSeconds={recorder.elapsedSeconds}
+              audioLevel={recorder.audioLevel}
+              recorderError={recorder.errorMessage}
+              isTranscribing={isTranscribing && recordTargetRef.current === "composer"}
+              isInterpreting={isInterpreting}
+              onStartRecording={() => handleStartRecording("composer")}
+              onStopRecording={recorder.stopRecording}
+              onCancelRecording={recorder.cancelRecording}
+              onClearError={recorder.clearError}
+            />
+          )}
         </section>
+      )}
+
+      {workflow.navigationNotice && (
+        <Alert
+          variant="info"
+          actions={
+            <Button variant="quiet" onClick={workflow.dismissNotices}>
+              {t("common.dismiss")}
+            </Button>
+          }
+        >
+          {workflow.navigationNotice}
+        </Alert>
+      )}
+
+      <DailyBriefingCard
+        briefing={workflow.briefingData}
+        loading={workflow.briefingLoading}
+        error={workflow.briefingError}
+        isSpeaking={isSpeaking}
+        speechSupported={speechSupported}
+        speechNotice={speechNotice}
+        onRefresh={() => void handleOpenBriefing()}
+        onSpeak={speak}
+        onStopSpeaking={stopSpeaking}
+        onClose={workflow.clearBriefing}
+      />
+
+      <RetrievalResultsCard
+        retrieval={workflow.retrievalResult}
+        onClose={workflow.clearRetrieval}
+      />
+
+      {(workflow.undoPromptMessage || workflow.undoCandidatesPrompt.length > 0) && (
+        <Alert
+          variant="info"
+          title={t("undo.title")}
+          actions={
+            <Button variant="quiet" onClick={workflow.clearUndoPrompt}>
+              {t("common.dismiss")}
+            </Button>
+          }
+        >
+          <div>{workflow.undoPromptMessage || t("undo.subtitle")}</div>
+          {workflow.undoCandidatesPrompt.length > 0 && (
+            <>
+              <label className={styles.undoCheckboxRow}>
+                <input
+                  type="checkbox"
+                  checked={undoCancelLinked}
+                  onChange={(e) => setUndoCancelLinked(e.target.checked)}
+                />
+                <span>{t("undo.cancelLinkedReminders")}</span>
+              </label>
+              <ul className={styles.undoCandidateList}>
+                {workflow.undoCandidatesPrompt.map((cand) => (
+                  <li key={cand.action_id} className={styles.undoCandidateItem}>
+                    <span>{cand.target_title || cand.human_title}</span>
+                    <Button
+                      variant="destructive"
+                      loading={pendingMutation === "undoing" && workflow.mutationTargetId === cand.action_id}
+                      disabled={isMutating}
+                      leadingIcon={<RotateCcw size={16} />}
+                      onClick={() =>
+                        void workflow.performUndo({
+                          actionId: cand.action_id,
+                          expectedTargetUpdatedAt: cand.target_updated_at,
+                          cancelLinkedReminders: undoCancelLinked,
+                        })
+                      }
+                    >
+                      {t("undo.button")}
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+        </Alert>
       )}
 
       {transcriptionAlert && (
@@ -374,7 +621,7 @@ export function HomeView() {
           title={transcriptionAlert.title}
           actions={
             <Button variant="secondary" onClick={() => setTranscriptionAlert(null)}>
-              Dismiss
+              {t("common.dismiss")}
             </Button>
           }
         >
@@ -385,22 +632,22 @@ export function HomeView() {
       {pendingTranscript && (
         <Alert
           variant="info"
-          title="New voice transcript ready"
+          title={t("voice.transcriptReadyTitle")}
           actions={
             <>
               <Button variant="primary" onClick={() => handleApplyTranscript("append")}>
-                Append to current text
+                {t("voice.appendTranscript")}
               </Button>
               <Button variant="secondary" onClick={() => handleApplyTranscript("replace")}>
-                Replace current text
+                {t("voice.replaceTranscript")}
               </Button>
               <Button variant="secondary" onClick={() => setPendingTranscript(null)}>
-                Discard
+                {t("voice.discardTranscript")}
               </Button>
             </>
           }
         >
-          <div>Your instruction box already has text. Choose what to do with this transcript:</div>
+          <div>{t("voice.transcriptReadyBody")}</div>
           <blockquote
             className={styles.transcriptQuote}
             lang={DEVANAGARI_RE.test(pendingTranscript) ? "hi" : undefined}
@@ -411,139 +658,140 @@ export function HomeView() {
       )}
 
       {/* Native editable instruction / correction box */}
-      <Card variant="strong" className={styles.composerCard}>
-        <TextArea
-          ref={textareaRef}
-          label={activePlan ? "Make a correction or give a new instruction" : "Your instruction"}
-          value={instructionDraft}
-          onChange={(e) => {
-            const nextVal = e.target.value;
-            setInstructionDraft(nextVal);
-            if (nextVal.trim().length > MAX_COMMAND_CHARS) {
-              setFieldError(`Instruction must be ${MAX_COMMAND_CHARS} characters or fewer (${nextVal.trim().length} entered).`);
-            } else if (fieldError) {
-              setFieldError(null);
+      {showComposerSection && (
+        <Card variant="strong" className={styles.composerCard}>
+          <TextArea
+            ref={textareaRef}
+            label={activePlan ? t("home.correctionLabel") : t("home.instructionLabel")}
+            value={instructionDraft}
+            onChange={(e) => {
+              const nextVal = e.target.value;
+              setInstructionDraft(nextVal);
+              if (nextVal.trim().length > MAX_COMMAND_CHARS) {
+                setFieldError(
+                  t("home.validationTooLong", {
+                    max: MAX_COMMAND_CHARS,
+                    count: nextVal.trim().length,
+                  }),
+                );
+              } else if (fieldError) {
+                setFieldError(null);
+              }
+            }}
+            rows={activePlan ? 2 : 3}
+            error={fieldError ?? undefined}
+            placeholder={
+              activePlan ? t("home.placeholderCorrection") : t("home.placeholderDefault")
             }
-          }}
-          rows={activePlan ? 2 : 3}
-          error={fieldError ?? undefined}
-          placeholder={
-            activePlan
-              ? "e.g. 10 nahi, 11 baje — or type a new command..."
-              : "Type or dictate with Wispr Flow..."
-          }
-          helpText={
-            <>
-              Supports English, <span lang="hi">हिंदी</span> (Hindi), and Hinglish. You can type
-              directly or dictate into this box with Wispr Flow. Press Enter for a new line.
-            </>
-          }
-        />
-
-        <label className={styles.sourceOption} htmlFor={wisprCheckboxId}>
-          <input
-            id={wisprCheckboxId}
-            type="checkbox"
-            className={styles.sourceCheckbox}
-            checked={usingWisprFlow}
-            onChange={(e) => setUsingWisprFlow(e.target.checked)}
+            helpText={
+              <>
+                {tx("extra.supportsLanguagesLead")} <span lang="hi">हिंदी</span>{" "}
+                {tx("extra.supportsLanguagesTail")}
+              </>
+            }
           />
-          <span>I am dictating with Wispr Flow (optional label)</span>
-        </label>
 
-        <div className={styles.composerFooter}>
-          <div className={styles.composerActions}>
-            <Button
-              variant={!activePlan || instructionDraft.trim().length > 0 ? "primary" : "secondary"}
-              disabled={!canInterpretCommands || isTranscribing || (isMutating && !isInterpreting)}
-              loading={isInterpreting}
-              onClick={() => void submitInterpretation(false)}
-              leadingIcon={<Sparkles size={18} />}
-            >
-              {activePlan ? "Update or review plan" : "Review my plan"}
-            </Button>
+          <label className={styles.sourceOption} htmlFor={wisprCheckboxId}>
+            <input
+              id={wisprCheckboxId}
+              type="checkbox"
+              className={styles.sourceCheckbox}
+              checked={usingWisprFlow}
+              onChange={(e) => setUsingWisprFlow(e.target.checked)}
+            />
+            <span>{t("home.wisprLabel")}</span>
+          </label>
 
-            {activePlan && (
+          <div className={styles.composerFooter}>
+            <div className={styles.composerActions}>
               <Button
-                variant="secondary"
-                disabled={!canInterpretCommands || isTranscribing || isMutating}
-                onClick={() => void submitInterpretation(true)}
+                variant={!activePlan || instructionDraft.trim().length > 0 ? "primary" : "secondary"}
+                disabled={!canInterpretCommands || isTranscribing || (isMutating && !isInterpreting)}
+                loading={isInterpreting}
+                onClick={() => void submitInterpretation(false)}
+                leadingIcon={<Sparkles size={18} />}
               >
-                Start as new plan
+                {activePlan ? t("home.updatePlan") : t("home.reviewPlan")}
               </Button>
-            )}
 
-            {instructionDraft.length > 0 && (
-              <Button
-                variant="quiet"
-                disabled={isMutating}
-                onClick={handleClear}
-                leadingIcon={<Eraser size={18} />}
-              >
-                Clear text
-              </Button>
-            )}
+              {activePlan && (
+                <Button
+                  variant="secondary"
+                  disabled={!canInterpretCommands || isTranscribing || isMutating}
+                  onClick={() => void submitInterpretation(true)}
+                >
+                  {t("home.startNewPlan")}
+                </Button>
+              )}
+
+              {instructionDraft.length > 0 && (
+                <Button
+                  variant="quiet"
+                  disabled={isMutating}
+                  onClick={handleClear}
+                  leadingIcon={<Eraser size={18} />}
+                >
+                  {t("home.clearText")}
+                </Button>
+              )}
+            </div>
+            <span className={styles.charCount}>
+              {t("home.charCount", { count: instructionDraft.length, max: MAX_COMMAND_CHARS })}
+            </span>
           </div>
-          <span className={styles.charCount}>
-            {instructionDraft.length} / {MAX_COMMAND_CHARS} chars
-          </span>
-        </div>
 
-        {activePlan && (
-          <p className={styles.sessionNote}>
-            Active plan session (v{activePlan.current_version}). Corrections like “10 nahi, 11
-            baje” update this plan and linked actions; “Start as new plan” begins a fresh plan.
-          </p>
-        )}
+          {activePlan && (
+            <p className={styles.sessionNote}>
+              {t("home.sessionNote", { version: activePlan.current_version })}
+            </p>
+          )}
 
-        {isInterpreting && <LoadingState label="Understanding your instruction..." />}
+          {isInterpreting && <LoadingState label={t("home.interpreting")} />}
 
-        {activePlan && lastInterpretResponse?.outcome === "unsupported" && !dismissedUnsupported && (
-          <Alert
-            variant="warning"
-            title="Request not supported"
-            actions={
-              <Button variant="secondary" onClick={() => setDismissedUnsupported(true)}>
-                Dismiss
-              </Button>
-            }
-          >
-            {lastInterpretResponse.message}
-          </Alert>
-        )}
+          {activePlan && lastInterpretResponse?.outcome === "unsupported" && !dismissedUnsupported && (
+            <Alert
+              variant="warning"
+              title={t("home.unsupportedTitle")}
+              actions={
+                <Button variant="secondary" onClick={() => setDismissedUnsupported(true)}>
+                  {t("common.dismiss")}
+                </Button>
+              }
+            >
+              {lastInterpretResponse.message}
+            </Alert>
+          )}
 
-        {workflow.error && (!activePlan || workflow.lastErrorOrigin === "interpret") && (
-          <Alert
-            variant={workflow.error.isPolicyRejected ? "error" : "warning"}
-            title={
-              workflow.error.isPolicyRejected
-                ? "Instruction not permitted"
-                : "Could not interpret instruction"
-            }
-            actions={
-              <Button variant="quiet" onClick={workflow.dismissNotices}>
-                Dismiss
-              </Button>
-            }
-          >
-            <div>{workflow.error.message}</div>
-            {workflow.error.recoveryHint && <div>{workflow.error.recoveryHint}</div>}
-          </Alert>
-        )}
-      </Card>
+          {workflow.error && (!activePlan || workflow.lastErrorOrigin === "interpret") && (
+            <Alert
+              variant={workflow.error.isPolicyRejected ? "error" : "warning"}
+              title={
+                workflow.error.isPolicyRejected
+                  ? t("home.policyRejectedTitle")
+                  : t("home.interpretErrorTitle")
+              }
+              actions={
+                <Button variant="quiet" onClick={workflow.dismissNotices}>
+                  {t("common.dismiss")}
+                </Button>
+              }
+            >
+              <div>{workflow.error.message}</div>
+              {workflow.error.recoveryHint && <div>{workflow.error.recoveryHint}</div>}
+            </Alert>
+          )}
+        </Card>
+      )}
 
       {!hasPlanWorkspace && (
         <>
           <section className={styles.examplesSection} aria-labelledby="examples-heading">
             <h2 id="examples-heading" className={styles.examplesHeading}>
-              Example instructions
+              {t("home.examplesHeading")}
             </h2>
-            <p className={styles.examplesSubtext}>
-              Select an example to place it in the instruction box for editing. Selecting an
-              example never submits or runs an action.
-            </p>
+            <p className={styles.examplesSubtext}>{t("home.examplesSubtext")}</p>
             <div className={styles.examplesGrid}>
-              {EXAMPLE_INSTRUCTIONS.map((example) => (
+              {exampleInstructions.map((example) => (
                 <button
                   key={example}
                   type="button"
@@ -557,6 +805,31 @@ export function HomeView() {
             </div>
           </section>
 
+          <TemplatesPanel
+            canInvoke={canInterpretCommands && !isTranscribing}
+            isMutating={isMutating}
+            invokingTemplateId={
+              pendingMutation === "invoking_template" ? workflow.mutationTargetId : null
+            }
+            onInvokeTemplate={(templateId) => {
+              stopSpeaking();
+              void workflow.invokeTemplate(templateId, timezone);
+            }}
+          />
+
+          <OnboardingGuide
+            open={showOnboardingCard}
+            isReplay={onboardingReplayOpen}
+            returnFocusTo={() => document.getElementById("home-welcome-guide-btn")}
+            onDismiss={(markCompleted) => {
+              setOnboardingDismissedSession(true);
+              setOnboardingReplayOpen(false);
+              if (markCompleted && !onboardingCompleted) {
+                void updatePreferences({ onboarding_completed: true });
+              }
+            }}
+          />
+
           {!needsProminentCapabilityAlert && <CapabilityNotice />}
         </>
       )}
@@ -569,7 +842,32 @@ export function HomeView() {
         speechNotice={speechNotice}
         onSpeakSummary={speak}
         onStopSpeaking={stopSpeaking}
+        onReplaySummary={replaySpeaking}
         onStartNewCommand={handleStartNewCommand}
+        canVoiceConfirmMic={canRecordAudio && recorder.isBrowserSupported && recorder.isSecureContext}
+        isVoiceConfirmRecording={
+          recorder.status === "recording" && recordTargetRef.current === "voice_confirm"
+        }
+        isVoiceConfirmTranscribing={
+          isTranscribing && recordTargetRef.current === "voice_confirm"
+        }
+        voiceConfirmTranscript={voiceConfirmTranscript}
+        onVoiceConfirmTranscriptChange={setVoiceConfirmTranscript}
+        onStartVoiceConfirmMic={() => handleStartRecording("voice_confirm")}
+        onStopVoiceConfirmMic={recorder.stopRecording}
+        onCancelVoiceConfirmMic={recorder.cancelRecording}
+        onSubmitVoiceConfirm={(text) => {
+          stopSpeaking();
+          void workflow.submitVoiceConfirmation({
+            text,
+            timezone,
+            inputSource: usingWisprFlow ? "wispr_flow" : "voice_stt",
+          });
+        }}
+        onGuidedBackToComposer={() => {
+          setGuidedEditingInstruction(true);
+          requestAnimationFrame(() => textareaRef.current?.focus());
+        }}
       />
 
       <div className="sr-only" role="status" aria-live="polite">

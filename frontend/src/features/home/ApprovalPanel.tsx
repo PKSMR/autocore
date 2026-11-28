@@ -1,14 +1,25 @@
 import { useState } from "react";
-import { CheckCheck, Play, XCircle } from "lucide-react";
-import { Alert, Button, Card, Dialog, LoadingState, StatusLabel } from "../../components/ui";
-import type { PendingMutationType } from "../../hooks/usePlanWorkflow";
+import { CheckCheck, Mic, Play, Square, X, XCircle } from "lucide-react";
+import { Alert, Button, Card, Dialog, LoadingState, StatusLabel, TextField } from "../../components/ui";
+import type { PendingMutationType, VoiceAuthFeedbackState } from "../../hooks/usePlanWorkflow";
 import type { Plan } from "../../types/autocore";
+import { useHomeText } from "./homeLabels";
 import styles from "./ApprovalPanel.module.css";
 
 export interface ApprovalPanelProps {
   plan: Plan;
   selectedActionIds: string[];
   pendingMutation: PendingMutationType;
+  voiceAuthState?: VoiceAuthFeedbackState | null;
+  canVoiceConfirmMic?: boolean;
+  isVoiceConfirmRecording?: boolean;
+  isVoiceConfirmTranscribing?: boolean;
+  voiceConfirmTranscript?: string;
+  onVoiceConfirmTranscriptChange?: (text: string) => void;
+  onStartVoiceConfirmMic?: () => void;
+  onStopVoiceConfirmMic?: () => void;
+  onCancelVoiceConfirmMic?: () => void;
+  onSubmitVoiceConfirm?: (text: string) => void;
   onApprove: (decision: "approved" | "rejected", actionIds?: string[] | null) => void;
   onExecute: (actionIds?: string[] | null) => void;
 }
@@ -17,15 +28,28 @@ export function ApprovalPanel({
   plan,
   selectedActionIds,
   pendingMutation,
+  voiceAuthState = null,
+  canVoiceConfirmMic = false,
+  isVoiceConfirmRecording = false,
+  isVoiceConfirmTranscribing = false,
+  voiceConfirmTranscript = "",
+  onVoiceConfirmTranscriptChange,
+  onStartVoiceConfirmMic,
+  onStopVoiceConfirmMic,
+  onCancelVoiceConfirmMic,
+  onSubmitVoiceConfirm,
   onApprove,
   onExecute,
 }: ApprovalPanelProps) {
+  const { t, tx } = useHomeText();
   const [confirmRejectAllOpen, setConfirmRejectAllOpen] = useState(false);
+  const [voiceConfirmOpen, setVoiceConfirmOpen] = useState(false);
 
   const isMutating = pendingMutation !== null;
   const isApproving = pendingMutation === "approving";
   const isRejecting = pendingMutation === "rejecting";
   const isExecuting = pendingMutation === "executing";
+  const isVoiceConfirming = pendingMutation === "voice_confirming";
 
   const hasClarifications = plan.pending_clarifications.length > 0;
 
@@ -60,37 +84,42 @@ export function ApprovalPanel({
 
   return (
     <Card variant="strong" className={styles.panel}>
-      <h2 className={styles.sectionTitle}>Approval &amp; execution</h2>
+      <h2 className={styles.sectionTitle}>{tx("extra.approvalSectionTitle")}</h2>
 
-      <div className={styles.summaryGrid} aria-label="Plan approval status summary">
+      <div className={styles.summaryGrid} aria-label={tx("extra.approvalSummaryAria")}>
         {awaitingApprovalActions.length > 0 && (
           <StatusLabel variant="accent">
-            {awaitingApprovalActions.length} waiting for approval
+            {tx("extra.waitingApprovalCount", { count: awaitingApprovalActions.length })}
           </StatusLabel>
         )}
         {readyActions.length > 0 && (
           <StatusLabel variant="success">
-            {readyActions.length} approved &amp; ready to run
+            {tx("extra.approvedReadyCount", { count: readyActions.length })}
           </StatusLabel>
         )}
         {hasClarifications && (
           <StatusLabel variant="warning">
-            {plan.pending_clarifications.length} question
-            {plan.pending_clarifications.length === 1 ? "" : "s"} remaining
+            {tx("extra.questionsRemaining", {
+              count: plan.pending_clarifications.length,
+              plural: plan.pending_clarifications.length === 1 ? "" : "s",
+            })}
           </StatusLabel>
         )}
         {blockedActions.length > 0 && (
-          <StatusLabel variant="error">{blockedActions.length} blocked</StatusLabel>
+          <StatusLabel variant="error">
+            {tx("extra.blockedCount", { count: blockedActions.length })}
+          </StatusLabel>
         )}
         {cancelledActions.length > 0 && (
-          <StatusLabel variant="neutral">{cancelledActions.length} cancelled</StatusLabel>
+          <StatusLabel variant="neutral">
+            {tx("extra.cancelledCount", { count: cancelledActions.length })}
+          </StatusLabel>
         )}
       </div>
 
       {hasClarifications && (
         <p className={styles.explanation}>
-          Answer the open question(s) above first. Approval and execution stay disabled until
-          every blocking question is resolved.
+          {tx("extra.clarificationBlocksApproval")}
         </p>
       )}
 
@@ -98,7 +127,7 @@ export function ApprovalPanel({
       {awaitingApprovalActions.length > 0 && (
         <>
           <p className={styles.explanation}>
-            Approving confirms the plan details above. Approving never runs anything automatically.
+            {tx("extra.approvalNeverAutoRuns")}
           </p>
           <div className={styles.controlsRow}>
             <Button
@@ -108,7 +137,7 @@ export function ApprovalPanel({
               leadingIcon={<CheckCheck size={18} />}
               onClick={() => onApprove("approved", null)}
             >
-              Approve all pending ({awaitingApprovalActions.length})
+              {tx("extra.approveAllPending", { count: awaitingApprovalActions.length })}
             </Button>
 
             {selectedAwaitingIds.length > 0 &&
@@ -119,7 +148,7 @@ export function ApprovalPanel({
                   loading={isApproving}
                   onClick={() => onApprove("approved", selectedAwaitingIds)}
                 >
-                  Approve selected ({selectedAwaitingIds.length})
+                  {tx("extra.approveSelectedCount", { count: selectedAwaitingIds.length })}
                 </Button>
               )}
 
@@ -131,7 +160,7 @@ export function ApprovalPanel({
                 leadingIcon={<XCircle size={18} />}
                 onClick={() => onApprove("rejected", selectedAwaitingIds)}
               >
-                Reject selected ({selectedAwaitingIds.length})
+                {tx("extra.rejectSelectedCount", { count: selectedAwaitingIds.length })}
               </Button>
             )}
 
@@ -140,11 +169,146 @@ export function ApprovalPanel({
               disabled={isMutating}
               onClick={() => setConfirmRejectAllOpen(true)}
             >
-              Reject plan
+              {tx("extra.rejectPlan")}
             </Button>
+
+            {onSubmitVoiceConfirm && (
+              <Button
+                variant="secondary"
+                disabled={hasClarifications || isMutating}
+                aria-expanded={voiceConfirmOpen}
+                leadingIcon={<Mic size={16} />}
+                onClick={() => setVoiceConfirmOpen((prev) => !prev)}
+              >
+                {tx("extra.voiceConfirmBtn")}
+              </Button>
+            )}
           </div>
         </>
       )}
+
+      {/* Voice-guided confirmation (explicit_confirmation_context: true) */}
+      {onSubmitVoiceConfirm &&
+        !hasClarifications &&
+        (voiceConfirmOpen || Boolean(voiceAuthState)) && (
+          <div className={styles.voiceConfirmBox}>
+            <div className={styles.voiceConfirmHeader}>
+              <h3 className={styles.voiceConfirmTitle}>{tx("extra.voiceConfirmTitle")}</h3>
+              {voiceConfirmOpen && (
+                <Button
+                  variant="quiet"
+                  onClick={() => setVoiceConfirmOpen(false)}
+                  leadingIcon={<X size={16} />}
+                >
+                  {t("common.close")}
+                </Button>
+              )}
+            </div>
+            <p className={styles.explanation}>{tx("extra.voiceConfirmHelp")}</p>
+
+            {onStartVoiceConfirmMic && (
+              <div className={styles.controlsRow}>
+                {isVoiceConfirmRecording ? (
+                  <>
+                    <Button
+                      variant="destructive"
+                      onClick={onStopVoiceConfirmMic}
+                      leadingIcon={<Square size={16} />}
+                    >
+                      {t("voice.stopRecording")}
+                    </Button>
+                    <Button
+                      variant="quiet"
+                      onClick={onCancelVoiceConfirmMic}
+                      leadingIcon={<X size={16} />}
+                    >
+                      {t("common.cancel")}
+                    </Button>
+                  </>
+                ) : (
+                  <Button
+                    variant="secondary"
+                    disabled={!canVoiceConfirmMic || isVoiceConfirmTranscribing || isMutating}
+                    onClick={onStartVoiceConfirmMic}
+                    leadingIcon={<Mic size={16} />}
+                  >
+                    {tx("extra.voiceConfirmRecordBtn")}
+                  </Button>
+                )}
+              </div>
+            )}
+
+            {isVoiceConfirmTranscribing && <LoadingState label={t("voice.transcribing")} />}
+
+            <form
+              className={styles.panel}
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!voiceConfirmTranscript.trim() || isMutating) return;
+                onSubmitVoiceConfirm(voiceConfirmTranscript.trim());
+              }}
+            >
+              <TextField
+                label={tx("extra.voiceConfirmTranscriptLabel")}
+                value={voiceConfirmTranscript}
+                placeholder={tx("extra.voiceConfirmTranscriptPlaceholder")}
+                disabled={isMutating}
+                onChange={(e) => onVoiceConfirmTranscriptChange?.(e.target.value)}
+              />
+              <div className={styles.controlsRow}>
+                <Button
+                  type="submit"
+                  variant="primary"
+                  loading={isVoiceConfirming}
+                  disabled={isMutating || !voiceConfirmTranscript.trim()}
+                >
+                  {tx("extra.voiceConfirmSubmitBtn")}
+                </Button>
+              </div>
+            </form>
+
+            {voiceAuthState && (
+              <Alert
+                variant={voiceAuthState.rejectedReason ? "warning" : "info"}
+                title={
+                  voiceAuthState.rejectedReason
+                    ? t("route.voiceAuthRejected")
+                    : tx("extra.voiceConfirmTitle")
+                }
+              >
+                <div>
+                  <strong>{voiceAuthState.transcript}:</strong>{" "}
+                  {voiceAuthState.rejectedReason || voiceAuthState.message}
+                </div>
+                {voiceAuthState.payload?.needs_disambiguation &&
+                  voiceAuthState.payload.candidates.length > 0 && (
+                    <div>
+                      <p className={styles.explanation}>{tx("extra.voiceConfirmDisambiguate")}</p>
+                      <div className={styles.candidatesRow}>
+                        {voiceAuthState.payload.candidates.map((cand) => (
+                          <Button
+                            key={cand.action_id}
+                            variant="secondary"
+                            disabled={isMutating}
+                            onClick={() =>
+                              onApprove(
+                                voiceAuthState.payload?.decision === "reject_action"
+                                  ? "rejected"
+                                  : "approved",
+                                [cand.action_id],
+                              )
+                            }
+                          >
+                            {cand.title}
+                          </Button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+              </Alert>
+            )}
+          </div>
+        )}
 
       {/* Separate Execution controls */}
       {readyActions.length > 0 && (
@@ -153,9 +317,11 @@ export function ApprovalPanel({
 
           <div>
             <p className={styles.explanation}>
-              <strong>Ready to run:</strong> Running will carry out{" "}
-              {actionsToRunPreview.length} approved action
-              {actionsToRunPreview.length === 1 ? "" : "s"}:
+              <strong>{tx("extra.readyToRunPrefix")}</strong>{" "}
+              {tx("extra.readyToRunSummary", {
+                count: actionsToRunPreview.length,
+                plural: actionsToRunPreview.length === 1 ? "" : "s",
+              })}
             </p>
             <ul className={styles.runList}>
               {actionsToRunPreview.map((act) => (
@@ -164,7 +330,7 @@ export function ApprovalPanel({
             </ul>
           </div>
 
-          {isExecuting && <LoadingState label="Carrying out your approved actions..." />}
+          {isExecuting && <LoadingState label={tx("extra.runningApproved")} />}
 
           <div className={styles.controlsRow}>
             <Button
@@ -177,18 +343,31 @@ export function ApprovalPanel({
               }
             >
               {selectedReadyIds.length > 0
-                ? `Run selected approved (${selectedReadyIds.length})`
-                : `Run approved actions (${readyActions.length})`}
+                ? tx("extra.runSelectedApproved", { count: selectedReadyIds.length })
+                : tx("extra.runApprovedActions", { count: readyActions.length })}
             </Button>
 
             {awaitingApprovalActions.length === 0 && (
-              <Button
-                variant="quiet"
-                disabled={isMutating}
-                onClick={() => setConfirmRejectAllOpen(true)}
-              >
-                Cancel approved actions
-              </Button>
+              <>
+                <Button
+                  variant="quiet"
+                  disabled={isMutating}
+                  onClick={() => setConfirmRejectAllOpen(true)}
+                >
+                  {tx("extra.cancelApprovedActions")}
+                </Button>
+                {onSubmitVoiceConfirm && (
+                  <Button
+                    variant="secondary"
+                    disabled={isMutating}
+                    aria-expanded={voiceConfirmOpen}
+                    leadingIcon={<Mic size={16} />}
+                    onClick={() => setVoiceConfirmOpen((prev) => !prev)}
+                  >
+                    {tx("extra.voiceConfirmBtn")}
+                  </Button>
+                )}
+              </>
             )}
           </div>
         </>
@@ -198,11 +377,11 @@ export function ApprovalPanel({
         open={confirmRejectAllOpen}
         onClose={() => setConfirmRejectAllOpen(false)}
         dismissible={!isMutating}
-        title="Reject pending actions in this plan?"
+        title={tx("extra.rejectDialogTitle")}
         footer={
           <>
             <Button variant="secondary" onClick={() => setConfirmRejectAllOpen(false)}>
-              Keep plan
+              {tx("extra.keepPlan")}
             </Button>
             <Button
               variant="destructive"
@@ -212,14 +391,13 @@ export function ApprovalPanel({
                 onApprove("rejected", null);
               }}
             >
-              Reject pending actions
+              {tx("extra.rejectPendingActions")}
             </Button>
           </>
         }
       >
         <Alert variant="warning">
-          This marks all unexecuted pending or approved actions in this plan as cancelled. Already
-          completed actions will not be undone.
+          {tx("extra.rejectDialogWarn")}
         </Alert>
       </Dialog>
     </Card>

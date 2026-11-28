@@ -49,6 +49,13 @@
   color: var(--ink);
 }
 
+.badgesRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
 .summary {
   margin: 0;
   font-size: var(--text-supporting);
@@ -64,6 +71,18 @@
   color: var(--ink);
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.explanationNote {
+  padding: var(--space-2) var(--space-3);
+  background-color: var(--surface-quiet);
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-meta);
+  color: var(--ink-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
 .actionsRow {
@@ -111,4 +130,20 @@
   font-size: var(--text-meta);
   font-weight: 600;
   color: var(--status-success-ink);
+}
+
+.undoCheckboxRow {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--target-min);
+  font-size: var(--text-supporting);
+  cursor: pointer;
+}
+
+.dialogFooter {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-2);
 }

@@ -2,6 +2,7 @@ import { useId } from "react";
 import { Mic, MicOff, Square, X } from "lucide-react";
 import { Alert, Button, LoadingState } from "../../components/ui";
 import { MAX_RECORDING_SECONDS, type RecorderStatus } from "../../hooks/useVoiceRecorder";
+import { useHomeText } from "./homeLabels";
 import styles from "./VoiceRecorder.module.css";
 
 export interface VoiceRecorderProps {
@@ -45,6 +46,7 @@ export function VoiceRecorder({
   onCancelRecording,
   onClearError,
 }: VoiceRecorderProps) {
+  const { t, tx } = useHomeText();
   const noteId = useId();
   const isRecording = recorderStatus === "recording";
   const isRequesting = recorderStatus === "requesting_permission";
@@ -57,42 +59,39 @@ export function VoiceRecorder({
     isRequesting;
 
   const getStatusLabel = () => {
-    if (isRecording) return "Listening — speak clearly";
-    if (isRequesting) return "Waiting for microphone permission...";
-    if (isTranscribing) return "Transcribing your recording...";
-    if (!isBrowserSupported) return "Microphone recording unsupported in this browser";
-    if (!isSecureContext) return "Microphone requires localhost or HTTPS";
-    if (!canRecordAudio) return "Voice recording unavailable";
-    return compact ? "Speak a correction" : "Start speaking";
+    if (isRecording) return tx("extra.listening");
+    if (isRequesting) return tx("extra.micWaiting");
+    if (isTranscribing) return t("voice.transcribing");
+    if (!isBrowserSupported) return tx("extra.micUnsupportedBrowser");
+    if (!isSecureContext) return tx("extra.micRequiresHttps");
+    if (!canRecordAudio) return t("voice.unavailable");
+    return compact ? tx("extra.speakCorrection") : t("voice.startSpeaking");
   };
 
   const getHintText = () => {
     if (isRecording) {
-      return "Up to 60 seconds (10 MB). When you stop, AutoCore places the text in the box below for your review.";
+      return tx("extra.recordingHint");
     }
     if (!isBrowserSupported) {
-      return "Your browser does not support audio recording. You can type or dictate with Wispr Flow below.";
+      return tx("extra.unsupportedBrowserHint");
     }
     if (!isSecureContext) {
-      return "Open AutoCore on localhost or HTTPS to record audio. Typing and Wispr Flow dictation still work.";
+      return tx("extra.insecureContextHint");
     }
     if (!canRecordAudio) {
-      return (
-        sttDetail ||
-        "Local speech recognition is not ready right now. Typing and Wispr Flow dictation work normally below."
-      );
+      return sttDetail || tx("extra.sttUnavailableHint");
     }
     return (
       <>
-        Tap to record an instruction in English, <span lang="hi">हिंदी</span>, or Hinglish.
-        Nothing runs until you review and approve.
+        {tx("extra.micReadyHintPrefix")} <span lang="hi">हिंदी</span>,{" "}
+        {tx("extra.micReadyHintSuffix")}
       </>
     );
   };
 
   if (compact) {
     return (
-      <section className={styles.compactPanel} aria-label="Voice correction control">
+      <section className={styles.compactPanel} aria-label={tx("extra.voiceCorrectionLabel")}>
         <div className={styles.compactInfo}>
           {isRecording ? (
             <>
@@ -101,10 +100,10 @@ export function VoiceRecorder({
                 onClick={onStopRecording}
                 leadingIcon={<Square size={16} />}
               >
-                Stop recording ({formatSeconds(elapsedSeconds)})
+                {t("voice.stopRecording")} ({formatSeconds(elapsedSeconds)})
               </Button>
               <Button variant="quiet" onClick={onCancelRecording} leadingIcon={<X size={16} />}>
-                Cancel
+                {t("common.cancel")}
               </Button>
             </>
           ) : (
@@ -126,16 +125,16 @@ export function VoiceRecorder({
           {!isRecording && <span className={styles.compactText}>{getHintText()}</span>}
         </div>
 
-        {isTranscribing && <LoadingState label="Transcribing your recording..." />}
+        {isTranscribing && <LoadingState label={t("voice.transcribing")} />}
 
         {recorderError && (
           <div className={styles.fullWidthAlert}>
             <Alert
               variant="warning"
-              title="Microphone issue"
+              title={tx("extra.micIssue")}
               actions={
                 <Button variant="secondary" onClick={onClearError}>
-                  Dismiss
+                  {t("common.dismiss")}
                 </Button>
               }
             >
@@ -151,7 +150,7 @@ export function VoiceRecorder({
 
   if (!compact && !micReady && !isRecording) {
     return (
-      <section className={styles.unavailablePanel} aria-label="Voice input control">
+      <section className={styles.unavailablePanel} aria-label={tx("extra.voiceControlLabel")}>
         <div className={styles.unavailableRow}>
           <button
             type="button"
@@ -171,16 +170,16 @@ export function VoiceRecorder({
           </div>
         </div>
 
-        {isTranscribing && <LoadingState label="Transcribing your recording..." />}
+        {isTranscribing && <LoadingState label={t("voice.transcribing")} />}
 
         {recorderError && (
           <div className={styles.fullWidthAlert}>
             <Alert
               variant="warning"
-              title="Microphone issue"
+              title={tx("extra.micIssue")}
               actions={
                 <Button variant="secondary" onClick={onClearError}>
-                  Dismiss
+                  {t("common.dismiss")}
                 </Button>
               }
             >
@@ -193,7 +192,7 @@ export function VoiceRecorder({
   }
 
   return (
-    <section className={styles.panel} aria-label="Voice input control">
+    <section className={styles.panel} aria-label={tx("extra.voiceControlLabel")}>
       {!isRecording ? (
         <button
           type="button"
@@ -213,7 +212,7 @@ export function VoiceRecorder({
         <button
           type="button"
           className={`${styles.micButton} ${styles.micButtonRecording}`}
-          aria-label="Stop recording"
+          aria-label={t("voice.stopRecording")}
           aria-describedby={noteId}
           onClick={onStopRecording}
         >
@@ -227,7 +226,10 @@ export function VoiceRecorder({
         <>
           <div
             className={styles.timer}
-            aria-label={`Elapsed time ${elapsedSeconds} seconds of ${MAX_RECORDING_SECONDS}`}
+            aria-label={tx("extra.elapsedTime", {
+              seconds: elapsedSeconds,
+              max: MAX_RECORDING_SECONDS,
+            })}
           >
             {formatSeconds(elapsedSeconds)} / {formatSeconds(MAX_RECORDING_SECONDS)}
           </div>
@@ -243,20 +245,20 @@ export function VoiceRecorder({
               onClick={onStopRecording}
               leadingIcon={<Square size={18} />}
             >
-              Stop recording
+              {t("voice.stopRecording")}
             </Button>
             <Button
               variant="secondary"
               onClick={onCancelRecording}
               leadingIcon={<X size={18} />}
             >
-              Cancel
+              {t("common.cancel")}
             </Button>
           </div>
         </>
       )}
 
-      {isTranscribing && <LoadingState label="Transcribing your recording..." />}
+      {isTranscribing && <LoadingState label={t("voice.transcribing")} />}
 
       <p id={noteId} className={styles.hint}>
         {getHintText()}
@@ -266,10 +268,10 @@ export function VoiceRecorder({
         <div className={styles.fullWidthAlert}>
           <Alert
             variant="warning"
-            title="Microphone issue"
+            title={tx("extra.micIssue")}
             actions={
               <Button variant="secondary" onClick={onClearError}>
-                Dismiss
+                {t("common.dismiss")}
               </Button>
             }
           >
