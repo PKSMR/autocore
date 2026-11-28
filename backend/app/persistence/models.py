@@ -37,6 +37,13 @@ class InstallationPreference(Base):
     text_scale: Mapped[str] = mapped_column(String(16), default="normal", nullable=False)
     reduced_motion: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     demo_mode_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    ui_language: Mapped[str] = mapped_column(String(16), default="en", nullable=False)
+    input_language: Mapped[str] = mapped_column(String(16), default="auto", nullable=False)
+    assisted_mode: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    onboarding_completed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    default_reminder_offset_minutes: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
+    default_event_duration_minutes: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
+    briefing_on_startup: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
 
 
@@ -225,6 +232,7 @@ class CalendarEvent(Base):
     __table_args__ = (
         UniqueConstraint("ics_uid", name="uq_calendar_ics_uid"),
         Index("ix_calendar_events_start", "start_at_utc"),
+        Index("ix_calendar_events_status", "status"),
     )
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=lambda: new_id("evt"))
@@ -238,6 +246,7 @@ class CalendarEvent(Base):
     location: Mapped[str | None] = mapped_column(String(200), nullable=True)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     ics_uid: Mapped[str] = mapped_column(String(128), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="confirmed", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
 
@@ -310,3 +319,44 @@ class CommunicationDraft(Base):
     status: Mapped[str] = mapped_column(String(32), default="awaiting_user_action", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+
+
+class CommandTemplate(Base):
+    __tablename__ = "command_templates"
+    __table_args__ = (
+        UniqueConstraint("normalized_name", name="uq_command_templates_normalized_name"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=lambda: new_id("tpl"))
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    normalized_name: Mapped[str] = mapped_column(String(120), nullable=False, index=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    command_text: Mapped[str] = mapped_column(Text, nullable=False)
+    preferred_language: Mapped[str] = mapped_column(String(16), default="auto", nullable=False)
+    recurrence_rule: Mapped[str] = mapped_column(String(24), default="none", nullable=False)
+    recurrence_interval: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    recurrence_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+
+
+class CompensatingActionRecord(Base):
+    __tablename__ = "compensating_actions"
+    __table_args__ = (
+        Index("ix_compensating_actions_action_id", "action_id"),
+        Index("ix_compensating_actions_target", "target_type", "target_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=lambda: new_id("und"))
+    plan_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("plans.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    action_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("actions.id", ondelete="CASCADE"), nullable=False
+    )
+    target_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    target_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    previous_state_json: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)  # completed | rejected
+    summary: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)

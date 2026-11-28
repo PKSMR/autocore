@@ -4,9 +4,22 @@ from typing import Any
 
 from app.connectors.base import Connector
 from app.connectors.email_draft import EmailDraftConnector
-from app.connectors.local_calendar import LocalCalendarConnector, LocalCalendarExportConnector
-from app.connectors.local_reminders import LocalReminderConnector
-from app.connectors.local_tasks import LocalTaskCompleteConnector, LocalTaskCreateConnector
+from app.connectors.local_calendar import (
+    LocalCalendarConnector,
+    LocalCalendarExportConnector,
+    LocalCalendarRescheduleConnector,
+)
+from app.connectors.local_reminders import (
+    LocalReminderCancelConnector,
+    LocalReminderConnector,
+    LocalReminderRescheduleConnector,
+)
+from app.connectors.local_tasks import (
+    LocalTaskCompleteConnector,
+    LocalTaskCreateConnector,
+    LocalTaskRenameConnector,
+    LocalTaskReopenConnector,
+)
 from app.connectors.whatsapp import WhatsAppPrepareConnector
 from app.core.config import Settings
 from app.schemas.actions import ActionType
@@ -20,9 +33,14 @@ class ConnectorRegistry:
         for connector in (
             LocalCalendarConnector(),
             LocalCalendarExportConnector(),
+            LocalCalendarRescheduleConnector(),
             LocalTaskCreateConnector(),
             LocalTaskCompleteConnector(),
+            LocalTaskReopenConnector(),
+            LocalTaskRenameConnector(),
             LocalReminderConnector(),
+            LocalReminderRescheduleConnector(),
+            LocalReminderCancelConnector(),
             WhatsAppPrepareConnector(),
             EmailDraftConnector(),
         ):

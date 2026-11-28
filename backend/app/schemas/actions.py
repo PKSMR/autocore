@@ -12,9 +12,14 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 class ActionType(str, Enum):
     CALENDAR_CREATE_EVENT = "calendar_create_event"
     CALENDAR_EXPORT_ICS = "calendar_export_ics"
+    CALENDAR_RESCHEDULE = "calendar_reschedule"
     TASK_CREATE = "task_create"
     TASK_COMPLETE = "task_complete"
+    TASK_REOPEN = "task_reopen"
+    TASK_RENAME = "task_rename"
     REMINDER_CREATE = "reminder_create"
+    REMINDER_RESCHEDULE = "reminder_reschedule"
+    REMINDER_CANCEL = "reminder_cancel"
     WHATSAPP_PREPARE = "whatsapp_prepare"
     EMAIL_DRAFT = "email_draft"
 
@@ -141,13 +146,66 @@ class EmailDraftParams(StrictModel):
     body_template: str | None = Field(default=None, max_length=4000)
 
 
+class TaskReopenParams(StrictModel):
+    action_type: Literal["task_reopen"] = "task_reopen"
+    task_id: str | None = Field(default=None, max_length=32)
+    task_title_query: str | None = Field(default=None, max_length=200)
+
+
+class TaskRenameParams(StrictModel):
+    action_type: Literal["task_rename"] = "task_rename"
+    task_id: str | None = Field(default=None, max_length=32)
+    task_title_query: str | None = Field(default=None, max_length=200)
+    new_title: str = Field(min_length=1, max_length=200)
+
+
+class CalendarRescheduleParams(StrictModel):
+    action_type: Literal["calendar_reschedule"] = "calendar_reschedule"
+    event_id: str | None = Field(default=None, max_length=32)
+    event_title_query: str | None = Field(default=None, max_length=200)
+    new_start_at_utc: datetime | None = None
+    new_end_at_utc: datetime | None = None
+    duration_minutes: int | None = Field(default=None, ge=5, le=1440)
+    timezone: str = Field(default="Asia/Kolkata", min_length=1, max_length=64)
+
+    @model_validator(mode="after")
+    def check_interval(self) -> CalendarRescheduleParams:
+        if (
+            self.new_start_at_utc
+            and self.new_end_at_utc
+            and self.new_end_at_utc <= self.new_start_at_utc
+        ):
+            raise ValueError("new_end_at_utc must be strictly after new_start_at_utc")
+        return self
+
+
+class ReminderRescheduleParams(StrictModel):
+    action_type: Literal["reminder_reschedule"] = "reminder_reschedule"
+    reminder_id: str | None = Field(default=None, max_length=32)
+    reminder_title_query: str | None = Field(default=None, max_length=200)
+    new_remind_at_utc: datetime | None = None
+    offset_minutes: int | None = Field(default=None, ge=0, le=10080)
+    timezone: str = Field(default="Asia/Kolkata", min_length=1, max_length=64)
+
+
+class ReminderCancelParams(StrictModel):
+    action_type: Literal["reminder_cancel"] = "reminder_cancel"
+    reminder_id: str | None = Field(default=None, max_length=32)
+    reminder_title_query: str | None = Field(default=None, max_length=200)
+
+
 ActionParamsUnion = Annotated[
     Union[
         CalendarCreateParams,
         CalendarExportParams,
+        CalendarRescheduleParams,
         TaskCreateParams,
         TaskCompleteParams,
+        TaskReopenParams,
+        TaskRenameParams,
         ReminderCreateParams,
+        ReminderRescheduleParams,
+        ReminderCancelParams,
         WhatsAppPrepareParams,
         EmailDraftParams,
     ],
@@ -162,9 +220,14 @@ def validate_action_params(action_type: ActionType | str, raw_params: dict) -> A
     model_map: dict[str, type[StrictModel]] = {
         ActionType.CALENDAR_CREATE_EVENT.value: CalendarCreateParams,
         ActionType.CALENDAR_EXPORT_ICS.value: CalendarExportParams,
+        ActionType.CALENDAR_RESCHEDULE.value: CalendarRescheduleParams,
         ActionType.TASK_CREATE.value: TaskCreateParams,
         ActionType.TASK_COMPLETE.value: TaskCompleteParams,
+        ActionType.TASK_REOPEN.value: TaskReopenParams,
+        ActionType.TASK_RENAME.value: TaskRenameParams,
         ActionType.REMINDER_CREATE.value: ReminderCreateParams,
+        ActionType.REMINDER_RESCHEDULE.value: ReminderRescheduleParams,
+        ActionType.REMINDER_CANCEL.value: ReminderCancelParams,
         ActionType.WHATSAPP_PREPARE.value: WhatsAppPrepareParams,
         ActionType.EMAIL_DRAFT.value: EmailDraftParams,
     }

@@ -83,6 +83,67 @@ _DEVA_MATRAS = {
 }
 _DEVA_VIRAMA = "्"
 
+# Curated Hindi / Hinglish / English alternate spellings for contact lookup (only for contact resolution, never body replacement).
+_ALTERNATE_SPELLING_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("maa", "ma", "mummy", "mummi", "mom", "mata", "माँ", "मां", "मम्मी"),
+    ("papa", "paapa", "dad", "daddy", "baba", "पिता", "पापा", "डैड"),
+    ("bhai", "bhaiya", "bhaiyya", "brother", "bro", "भाई", "भैया"),
+    ("behen", "bhen", "behna", "sister", "didi", "बहन", "दीदी"),
+    ("beta", "son", "बेटा"),
+    ("beti", "daughter", "बेटी"),
+    ("dost", "friend", "mitr", "दोस्त", "मित्र"),
+    ("doctor", "daktar", "doc", "dr", "डॉक्टर", "डाक्टर"),
+)
+_ALTERNATE_CANONICAL_MAP: dict[str, set[str]] = {}
+for _group in _ALTERNATE_SPELLING_GROUPS:
+    _norm_group = {g.lower() for g in _group}
+    for _item in _norm_group:
+        _ALTERNATE_CANONICAL_MAP[_item] = _norm_group
+
+
+def parse_aliases_payload(raw_json: str | None) -> tuple[list[str], str | None]:
+    """Decode aliases_json supporting both legacy JSON list and structured dict with pronunciation_hint."""
+    if not raw_json:
+        return [], None
+    try:
+        parsed = json.loads(raw_json)
+    except json.JSONDecodeError:
+        return [], None
+    if isinstance(parsed, list):
+        return [str(a) for a in parsed if isinstance(a, str) and a.strip()], None
+    if isinstance(parsed, dict):
+        raw_aliases = parsed.get("aliases") or []
+        aliases = [str(a) for a in raw_aliases if isinstance(a, str) and a.strip()]
+        hint_raw = parsed.get("pronunciation_hint")
+        hint = str(hint_raw).strip() if isinstance(hint_raw, str) and hint_raw.strip() else None
+        return aliases, hint
+    return [], None
+
+
+def serialize_aliases_payload(aliases: list[str], pronunciation_hint: str | None = None) -> str:
+    """Encode aliases and optional pronunciation_hint safely into aliases_json."""
+    clean_aliases: list[str] = []
+    seen_lower: set[str] = set()
+    for a in aliases:
+        cleaned = sanitize_single_line_text(a, 64)
+        if cleaned and cleaned.lower() not in seen_lower:
+            seen_lower.add(cleaned.lower())
+            clean_aliases.append(cleaned)
+    clean_hint = sanitize_single_line_text(pronunciation_hint, 120) if pronunciation_hint else None
+    if clean_hint:
+        return json.dumps({"aliases": clean_aliases, "pronunciation_hint": clean_hint})
+    return json.dumps(clean_aliases)
+
+
+def get_contact_aliases(contact: Contact) -> list[str]:
+    aliases, _ = parse_aliases_payload(contact.aliases_json)
+    return aliases
+
+
+def get_contact_pronunciation_hint(contact: Contact) -> str | None:
+    _, hint = parse_aliases_payload(contact.aliases_json)
+    return hint
+
 
 def _transliterate_devanagari(text: str) -> str:
     """Lightweight deterministic Devanagari-to-Latin phonetic transliteration."""
@@ -159,20 +220,26 @@ def resolve_contact_by_query(db: Session, query: str) -> ContactResolutionResult
     if len(exact_full) > 1:
         return ContactResolutionResult(status="ambiguous", matches=exact_full)
 
-    # 3. First name / token / alias / relationship matches (plus honorific-insensitive)
+    # 3. First name / token / alias / relationship / pronunciation hint matches (plus honorific-insensitive)
     q_stripped = _HONORIFIC_PREFIX_RE.sub("", q).strip()
+    q_alt_forms = _ALTERNATE_CANONICAL_MAP.get(q_stripped or q, set())
     matched: list[Contact] = []
     for c in contacts:
+        raw_aliases, hint = parse_aliases_payload(c.aliases_json)
         tokens = c.normalized_name.split()
-        aliases = [a.lower() for a in json.loads(c.aliases_json or "[]")]
+        aliases = [a.lower() for a in raw_aliases]
+        if hint:
+            aliases.append(hint.lower())
         rel = (c.relationship_label or "").lower()
         name_no_hon = _HONORIFIC_PREFIX_RE.sub("", c.normalized_name).strip()
+        contact_terms = set(tokens) | set(aliases) | ({rel} if rel else set())
         if (
             q in tokens
             or q in aliases
             or (rel and q == rel)
             or c.normalized_name.startswith(q + " ")
             or (q_stripped and (q_stripped == name_no_hon or name_no_hon.startswith(q_stripped + " ") or q_stripped in name_no_hon.split() or q_stripped in aliases))
+            or (q_alt_forms and bool(q_alt_forms & contact_terms))
         ):
             matched.append(c)
 
@@ -186,11 +253,21 @@ def resolve_contact_by_query(db: Session, query: str) -> ContactResolutionResult
     if q_phon:
         phon_matched: list[Contact] = []
         q_tokens = q_phon.split()
+        q_phon_alts = _ALTERNATE_CANONICAL_MAP.get(q_phon, set())
         for c in contacts:
+            raw_aliases, hint = parse_aliases_payload(c.aliases_json)
             c_phon = _canonical_phonetic(c.name)
             c_tokens = c_phon.split()
-            aliases = [_canonical_phonetic(a) for a in json.loads(c.aliases_json or "[]")]
-            if q_phon == c_phon or c_phon.startswith(q_phon + " ") or all(qt in c_tokens or qt in aliases for qt in q_tokens):
+            aliases = [_canonical_phonetic(a) for a in raw_aliases]
+            if hint:
+                aliases.append(_canonical_phonetic(hint))
+            rel_phon = _canonical_phonetic(c.relationship_label) if c.relationship_label else ""
+            if (
+                q_phon == c_phon
+                or c_phon.startswith(q_phon + " ")
+                or all(qt in c_tokens or qt in aliases or (rel_phon and qt == rel_phon) for qt in q_tokens)
+                or (q_phon_alts and any(_canonical_phonetic(alt) in (set(c_tokens) | set(aliases) | ({rel_phon} if rel_phon else set())) for alt in q_phon_alts))
+            ):
                 phon_matched.append(c)
         if len(phon_matched) == 1:
             return ContactResolutionResult(status="resolved", matches=phon_matched, selected=phon_matched[0])
@@ -201,13 +278,14 @@ def resolve_contact_by_query(db: Session, query: str) -> ContactResolutionResult
 
 
 def to_contact_response(contact: Contact) -> ContactResponse:
+    aliases, _ = parse_aliases_payload(contact.aliases_json)
     return ContactResponse(
         id=contact.id,
         name=contact.name,
         phone_e164=contact.phone_e164,
         email=contact.email,
         relationship_label=contact.relationship_label,
-        aliases=json.loads(contact.aliases_json or "[]"),
+        aliases=aliases,
         is_demo=contact.is_demo,
         created_at=contact.created_at,
         updated_at=contact.updated_at,
@@ -254,8 +332,133 @@ def update_contact(db: Session, contact_id: str, req: ContactUpdateRequest) -> C
     if req.relationship_label is not None:
         contact.relationship_label = sanitize_single_line_text(req.relationship_label, 64) or None
     if req.aliases is not None:
-        aliases = [sanitize_single_line_text(a, 64) for a in req.aliases if sanitize_single_line_text(a, 64)]
-        contact.aliases_json = json.dumps(aliases)
+        _, existing_hint = parse_aliases_payload(contact.aliases_json)
+        contact.aliases_json = serialize_aliases_payload(req.aliases, existing_hint)
+    db.flush()
+    return contact
+
+
+def find_duplicate_aliases(
+    db: Session,
+    aliases: list[str],
+    exclude_contact_id: str | None = None,
+) -> list[dict[str, str]]:
+    """Detect aliases that already belong to another contact (exact normalized or phonetic match)."""
+    cleaned = [sanitize_single_line_text(a, 64) for a in aliases if sanitize_single_line_text(a, 64)]
+    if not cleaned:
+        return []
+
+    others = list(db.scalars(select(Contact).order_by(Contact.name)).all())
+    conflicts: list[dict[str, str]] = []
+    for candidate in cleaned:
+        cand_lower = candidate.lower()
+        cand_phon = _canonical_phonetic(candidate)
+        for other in others:
+            if exclude_contact_id and other.id == exclude_contact_id:
+                continue
+            other_aliases, _ = parse_aliases_payload(other.aliases_json)
+            other_lower = {a.lower() for a in other_aliases}
+            other_phons = {_canonical_phonetic(a) for a in other_aliases if _canonical_phonetic(a)}
+            if cand_lower in other_lower or (cand_phon and cand_phon in other_phons):
+                conflicts.append(
+                    {
+                        "alias": candidate,
+                        "conflicting_contact_id": other.id,
+                        "conflicting_contact_name": other.name,
+                    }
+                )
+    return conflicts
+
+
+def add_contact_alias(
+    db: Session,
+    contact_id: str,
+    alias: str,
+    *,
+    allow_duplicate: bool = False,
+) -> Contact:
+    contact = db.get(Contact, contact_id)
+    if not contact:
+        raise NotFoundError("Contact", contact_id)
+    clean_alias = sanitize_single_line_text(alias, 64)
+    if not clean_alias:
+        raise ValidationDomainError("Alias cannot be empty.")
+
+    if not allow_duplicate:
+        conflicts = find_duplicate_aliases(db, [clean_alias], exclude_contact_id=contact_id)
+        if conflicts:
+            raise ValidationDomainError(
+                f"Alias '{clean_alias}' is already used by another contact ({conflicts[0]['conflicting_contact_name']}).",
+                details={"conflicts": conflicts},
+            )
+
+    aliases, hint = parse_aliases_payload(contact.aliases_json)
+    if clean_alias.lower() not in {a.lower() for a in aliases}:
+        aliases.append(clean_alias)
+        contact.aliases_json = serialize_aliases_payload(aliases, hint)
+        db.flush()
+    return contact
+
+
+def update_contact_alias(
+    db: Session,
+    contact_id: str,
+    old_alias: str,
+    new_alias: str,
+    *,
+    allow_duplicate: bool = False,
+) -> Contact:
+    contact = db.get(Contact, contact_id)
+    if not contact:
+        raise NotFoundError("Contact", contact_id)
+    clean_old = sanitize_single_line_text(old_alias, 64)
+    clean_new = sanitize_single_line_text(new_alias, 64)
+    if not clean_old or not clean_new:
+        raise ValidationDomainError("Both old_alias and new_alias must be non-empty.")
+
+    aliases, hint = parse_aliases_payload(contact.aliases_json)
+    idx = next((i for i, a in enumerate(aliases) if a.lower() == clean_old.lower()), None)
+    if idx is None:
+        raise NotFoundError("ContactAlias", clean_old)
+
+    if not allow_duplicate:
+        conflicts = find_duplicate_aliases(db, [clean_new], exclude_contact_id=contact_id)
+        if conflicts:
+            raise ValidationDomainError(
+                f"Alias '{clean_new}' is already used by another contact ({conflicts[0]['conflicting_contact_name']}).",
+                details={"conflicts": conflicts},
+            )
+
+    aliases[idx] = clean_new
+    contact.aliases_json = serialize_aliases_payload(aliases, hint)
+    db.flush()
+    return contact
+
+
+def delete_contact_alias(db: Session, contact_id: str, alias: str) -> Contact:
+    contact = db.get(Contact, contact_id)
+    if not contact:
+        raise NotFoundError("Contact", contact_id)
+    clean_alias = sanitize_single_line_text(alias, 64)
+    aliases, hint = parse_aliases_payload(contact.aliases_json)
+    remaining = [a for a in aliases if a.lower() != clean_alias.lower()]
+    if len(remaining) == len(aliases):
+        raise NotFoundError("ContactAlias", clean_alias)
+    contact.aliases_json = serialize_aliases_payload(remaining, hint)
+    db.flush()
+    return contact
+
+
+def set_contact_pronunciation_hint(
+    db: Session,
+    contact_id: str,
+    pronunciation_hint: str | None,
+) -> Contact:
+    contact = db.get(Contact, contact_id)
+    if not contact:
+        raise NotFoundError("Contact", contact_id)
+    aliases, _ = parse_aliases_payload(contact.aliases_json)
+    contact.aliases_json = serialize_aliases_payload(aliases, pronunciation_hint)
     db.flush()
     return contact
 
