@@ -68,7 +68,9 @@ describe("AutoCore Frontend Foundation & Shell", () => {
     expect(screen.getByRole("link", { name: /Skip to main content/i })).toBeInTheDocument();
     expect(screen.getByLabelText(/Your instruction/i)).toBeInTheDocument();
 
-    expect(await screen.findByText(/Typing & dictation ready/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Ready for typing & Wispr Flow dictation/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Typing & dictation ready/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Voice-first command workspace/i)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Review my plan/i })).toBeEnabled();
     expect(
       screen.getByRole("button", { name: /Voice recording unavailable|Microphone recording unsupported/i }),
@@ -204,5 +206,70 @@ describe("AutoCore Frontend Foundation & Shell", () => {
     );
     expect(document.activeElement).toBe(secondBtn);
     trigger.remove();
+  });
+
+  it("renders utility header titles without subtitles or backend status badges across all seven routes in EN and HI while keeping header controls", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    expect(await screen.findByText(/Ready for typing & Wispr Flow dictation/i)).toBeInTheDocument();
+
+    // Language selector and Guided mode controls remain in the utility header
+    const enBtn = screen.getByRole("button", { name: "EN (English)" });
+    const hiBtn = screen.getByRole("button", { name: /हिं \(हिंदी\)/ });
+    const guidedBtn = screen.getByRole("button", { name: /^Guided mode$/i });
+    expect(enBtn).toHaveAttribute("aria-pressed", "true");
+    expect(hiBtn).toHaveAttribute("aria-pressed", "false");
+    expect(guidedBtn).toHaveAttribute("aria-pressed", "false");
+
+    const routesEn = [
+      { hash: "#/home", title: "Home", desc: "Voice-first command workspace" },
+      { hash: "#/history", title: "History", desc: "Recent plans and execution records" },
+      { hash: "#/contacts", title: "Contacts", desc: "Manage recipients for messages and emails" },
+      { hash: "#/calendar", title: "Calendar", desc: "Local agenda and iCalendar exports" },
+      { hash: "#/tasks", title: "Tasks", desc: "Pending and completed tasks" },
+      { hash: "#/reminders", title: "Reminders", desc: "Due and upcoming reminders" },
+      { hash: "#/settings", title: "Accessibility & settings", desc: "Language, guided mode, text size, and data controls" },
+    ];
+
+    for (const r of routesEn) {
+      act(() => {
+        window.location.hash = r.hash;
+        window.dispatchEvent(new HashChangeEvent("hashchange"));
+      });
+      await waitFor(() => {
+        expect(screen.queryByText(r.desc)).not.toBeInTheDocument();
+      });
+      expect(screen.getAllByText(r.title).length).toBeGreaterThanOrEqual(1);
+      expect(screen.queryByText(/Typing & dictation ready/i)).not.toBeInTheDocument();
+      expect(screen.queryByText(/Checking backend/i)).not.toBeInTheDocument();
+    }
+
+    await user.click(hiBtn);
+    await waitFor(() => {
+      expect(document.documentElement.lang).toBe("hi");
+    });
+
+    const routesHi = [
+      { hash: "#/home", title: "होम", desc: "आवाज़-आधारित निर्देश कार्यक्षेत्र" },
+      { hash: "#/history", title: "इतिहास", desc: "हाल की योजनाएं और निष्पादन रिकॉर्ड" },
+      { hash: "#/contacts", title: "संपर्क", desc: "संदेश और ईमेल प्राप्तकर्ताओं को प्रबंधित करें" },
+      { hash: "#/calendar", title: "कैलेंडर", desc: "स्थानीय समय-सारणी और iCalendar निर्यात" },
+      { hash: "#/tasks", title: "कार्य", desc: "लंबित और पूर्ण कार्य" },
+      { hash: "#/reminders", title: "रिमाइंडर", desc: "देय और आगामी रिमाइंडर" },
+      { hash: "#/settings", title: "सुलभता और सेटिंग्स", desc: "भाषा, मार्गदर्शित मोड, अक्षर आकार और डेटा नियंत्रण" },
+    ];
+
+    for (const r of routesHi) {
+      act(() => {
+        window.location.hash = r.hash;
+        window.dispatchEvent(new HashChangeEvent("hashchange"));
+      });
+      await waitFor(() => {
+        expect(screen.queryByText(r.desc)).not.toBeInTheDocument();
+      });
+      expect(screen.getAllByText(r.title).length).toBeGreaterThanOrEqual(1);
+      expect(screen.queryByText(/टाइपिंग और डिक्टेशन तैयार हैं/i)).not.toBeInTheDocument();
+    }
   });
 });

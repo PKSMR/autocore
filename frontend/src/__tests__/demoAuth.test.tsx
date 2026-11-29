@@ -175,7 +175,7 @@ describe("Protected Demo Mode Authentication & ICS Blob Downloads", () => {
     const dialog = await screen.findByRole("dialog", { name: /Demo access required/i });
     expect(dialog).toBeInTheDocument();
     expect(capabilitiesLoadCount).toBe(0);
-    expect(screen.getByText(/Demo access locked/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Demo access locked/i)).not.toBeInTheDocument();
 
     const tokenInput = within(dialog).getByLabelText(/Demo access token/i) as HTMLInputElement;
     expect(tokenInput.type).toBe("password");
@@ -195,7 +195,8 @@ describe("Protected Demo Mode Authentication & ICS Blob Downloads", () => {
     await waitFor(() => {
       expect(screen.queryByRole("dialog", { name: /Demo access required/i })).not.toBeInTheDocument();
     });
-    expect(await screen.findByText(/Typing & dictation ready/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Ready for typing & Wispr Flow dictation/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Typing & dictation ready/i)).not.toBeInTheDocument();
     expect(capabilitiesLoadCount).toBe(1);
     expect(JSON.stringify(window.localStorage)).not.toContain("demo-secret-token");
     expect(window.location.href).not.toContain("demo-secret-token");
@@ -235,7 +236,8 @@ describe("Protected Demo Mode Authentication & ICS Blob Downloads", () => {
 
     render(<App />);
 
-    expect(await screen.findByText(/Typing & dictation ready/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Ready for typing & Wispr Flow dictation/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Typing & dictation ready/i)).not.toBeInTheDocument();
     expect(screen.queryByRole("dialog", { name: /Demo access required/i })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Sign out/i })).not.toBeInTheDocument();
   });

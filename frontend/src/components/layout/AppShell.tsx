@@ -18,7 +18,6 @@ import styles from "./AppShell.module.css";
 export interface AppShellProps {
   currentRoute: AppRoute;
   onNavigate: (route: AppRoute) => void;
-  statusSlot?: ReactNode;
   pwaSlot?: ReactNode;
   authSlot?: ReactNode;
   pwaBannerSlot?: ReactNode;
@@ -46,7 +45,6 @@ const FOCUSABLE_SELECTOR =
 export function AppShell({
   currentRoute,
   onNavigate,
-  statusSlot,
   pwaSlot,
   authSlot,
   pwaBannerSlot,
@@ -272,7 +270,6 @@ export function AppShell({
         <div className={styles.utilityHeader}>
           <div className={styles.pageHeadingGroup}>
             <span className={styles.utilityTitle}>{t(activeConfig.titleKey)}</span>
-            <span className={styles.utilitySubtitle}>{t(activeConfig.descriptionKey)}</span>
           </div>
           <div className={styles.utilityStatus}>
             <div
@@ -327,7 +324,6 @@ export function AppShell({
             </button>
 
             {pwaSlot}
-            {statusSlot}
             {authSlot}
           </div>
         </div>
