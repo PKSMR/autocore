@@ -1,0 +1,105 @@
+{
+  "release_name": "Operation Finality",
+  "branch": "release/finality",
+  "baseline_aegis_commit": "2d41645ce8d283fc252a46370f4ed2b84480b7fc",
+  "date": "2026-11-29",
+  "verdict": "CONDITIONAL_GO",
+  "alembic_head": "0004_finality_revisions_and_bindings",
+  "backend_tests": {
+    "pytest_command": ".venv\\Scripts\\python.exe -m pytest -q -W error::sqlalchemy.exc.SAWarning backend/tests",
+    "passed": 207,
+    "failed": 0,
+    "skipped": 0,
+    "branch_coverage_pct": 79,
+    "statements_total": 8986,
+    "branches_total": 3666,
+    "finality_new_tests": 9,
+    "pyav_audio_tests_executed": true,
+    "ruff_ci_critical_errors": 0
+  },
+  "frontend_checks": {
+    "typecheck_errors": 0,
+    "vitest_files": 17,
+    "vitest_passed": 111,
+    "vitest_total": 111,
+    "finality_new_tests": 3,
+    "coverage_pct": {
+      "statements": 76.5,
+      "branches": 66.63,
+      "functions": 74.25,
+      "lines": 79.05
+    },
+    "vite_build_seconds": 3.23,
+    "npm_audit_total_vulnerabilities": 0,
+    "npm_audit_prod_vulnerabilities": 0
+  },
+  "dependency_and_tool_checks": {
+    "pip_check_ok": true,
+    "pip_audit_vulnerabilities": 0,
+    "models_verified_sha256": "6/6",
+    "sqlite_wal_backup_restore_status": "ok",
+    "sqlite_wal_restored_revision": "0004_finality_revisions_and_bindings"
+  },
+  "playwright_e2e_and_axe": {
+    "chromium_open": {"passed": 3, "skipped": 1, "axe_violations": 0, "duration_seconds": 21.9},
+    "chromium_protected_demo": {"passed": 1, "axe_violations": 0, "duration_seconds": 7.4},
+    "edge_open": {"passed": 3, "skipped": 1, "axe_violations": 0, "duration_seconds": 24.3},
+    "edge_protected_demo": {"passed": 1, "axe_violations": 0, "duration_seconds": 8.1},
+    "webkit_open": {"passed": 3, "skipped": 1, "axe_violations": 0, "duration_seconds": 35.8},
+    "webkit_protected_demo": {"passed": 1, "axe_violations": 0, "duration_seconds": 3.2},
+    "firefox_windows_note": "firefox-1572 crashed on bare about:blank browserContext.newPage() (Target crashed) on Windows 11; Linux Firefox covered in .github/workflows/ci.yml."
+  },
+  "docker_compose": {
+    "config_ordinary_ok": true,
+    "config_protected_missing_token_fails_closed": true,
+    "build_ok": true,
+    "local_llm_profile_ready_and_stop_fallback_ok": true,
+    "protected_diagnostics_404": true,
+    "protected_pwa_200_vs_api_401": true,
+    "protected_untrusted_xfp_ignored": true,
+    "protected_restart_session_persistence": true,
+    "protected_logout_durable_revocation": true,
+    "ordinary_zero_secret_ok": true,
+    "arm64_runtime_tested": false
+  },
+  "ai_benchmarks": {
+    "post_final_edit_deterministic_and_whisper": {
+      "eval110_det_intent_pct": 100.0,
+      "frozen_116_det_intent_pct": 99.14,
+      "regression_64_det_intent_pct": 100.0,
+      "holdout_v2_48_det_intent_pct": 100.0,
+      "omega_enhancement_det": "29/29 (100.0%)",
+      "speech_decode_transcribe_p50_ms": 2835.54,
+      "health_while_speech_all_200": true
+    },
+    "live_lfm3_port_8089_pre_minor_is_superset_tweak": {
+      "eval110_fast_hybrid_intent_pct": 100.0,
+      "frozen_116_fast_hybrid_intent_pct": 99.14,
+      "regression_64_fast_hybrid_intent_pct": 100.0,
+      "holdout_v2_48_fast_hybrid_intent_pct": 100.0,
+      "omega_enhancement_fast_hybrid": "29/29 (100.0%)",
+      "eval_human_speech_starter": "4/4 (100.0%)",
+      "llama_server_startup_ms": 2486.21,
+      "lfm3_planning_p50_ms": 5775.61,
+      "health_while_inference_and_speech_n": 261,
+      "health_while_inference_and_speech_p50_ms": 5.31,
+      "health_while_inference_and_speech_all_200": true
+    }
+  },
+  "adversarial_review": {
+    "reviewer": "finality-reviewer",
+    "vectors_passed": 9,
+    "vectors_total": 9,
+    "blocking_findings": 0,
+    "non_blocking_findings_addressed": 2
+  },
+  "human_qa_remaining_external": [
+    "30_genuine_human_audio_clips",
+    "50_case_blind_unseen_qa_eval",
+    "physical_wispr_flow_dictation",
+    "physical_browser_microphone_capture",
+    "physical_nvda_and_voiceover_screen_readers",
+    "physical_pwa_install",
+    "native_arm64_vm_runtime"
+  ]
+}

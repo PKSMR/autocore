@@ -17,9 +17,10 @@ npm run typecheck
 npx vitest run
 npm run build
 ```
-Automated verification totals on `release/aegis`:
-- **Backend (`backend/tests/`):** `pytest -v -W error::sqlalchemy.exc.SAWarning --cov=app` -> **`198 passed`** (`83%` statement coverage), including Operation Aegis authorization adversarial tests (`test_aegis_authz_adversarial.py`), session/retrieval/undo/import hardening tests (`test_aegis_data_and_session.py`), evaluator integrity self-tests (`test_evaluator_integrity.py`), and intelligence arbitration/time-correction tests (`test_aegis_intelligence.py`).
-- **Frontend (`frontend/`):** `npm run typecheck` (`0` errors), `npx vitest run` (`16` files, **`108/108` passed**, including `aegisSafety.test.tsx`), `npm run build` clean.
+Automated verification totals on `release/finality`:
+- **Backend (`backend/tests/`):** `pytest -q -W error::sqlalchemy.exc.SAWarning --cov=backend/app --cov-branch` -> **`207 passed, 0 skipped`** (`79%` branch coverage), including all PyAV audio resource-protection tests (`test_security_speech_and_auth.py`), Operation Finality stale/ambiguous undo, stateful import preview, concurrent CAS, migration `0004`, and evaluator self-tests (`test_finality_undo_and_safety.py`).
+- **Frontend (`frontend/`):** `npm run typecheck` (`0` errors), `npx vitest run` (`17` files, **`111/111` passed**, including `finalityUndoAndImport.test.tsx`), `npm run build` clean, `npm audit` & `npm audit --omit=dev` (`0` vulnerabilities).
+- **Security & Tooling:** `ruff check --select E9,F63,F7,F82 backend/app backend/tests scripts` (`0` errors), `pip check` clean, `pip-audit` (`0` known vulnerabilities), `setup_models.py --verify-only` (`6/6 [OK]`), WAL `backup_db.py` roundtrip clean (`0004_finality_revisions_and_bindings`).
 - Playwright E2E + `@axe-core/playwright` WCAG 2.2 AA specs (`releaseVerification.spec.ts`, `zz_meridiemClarification.spec.ts`, `omegaStageBAcceptance.spec.ts`) run cleanly on **Chromium** (open & protected), **Microsoft Edge** (`PLAYWRIGHT_CHANNEL=msedge`, open & protected), and **WebKit** (`PLAYWRIGHT_BROWSER=webkit`, open & protected).
 - **Firefox (`firefox-1572`) Note:** Windows hosts crash on `browserContext.newPage()` even on minimal static HTML (`Target crashed`); Linux CI (`.github/workflows/ci.yml`) runs functional Firefox E2E with `PLAYWRIGHT_SKIP_AXE_ON_FIREFOX=1` due to an upstream `@axe-core/playwright` `runPartial`/`frame.evaluate` tab crash.
 
