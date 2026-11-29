@@ -45,6 +45,7 @@ import type {
   UndoEligibleTargetResponse,
   UndoExecuteRequest,
   UndoExecuteResponse,
+  UndoProposeRequest,
 } from "../types/autocore";
 
 const BASE = "/api/v1";
@@ -549,6 +550,13 @@ export const autoCoreApi = {
   getEligibleUndo: (limit = 20, signal?: AbortSignal) =>
     request<UndoEligibleTargetResponse[]>(`/undo/eligible?limit=${limit}`, { signal }),
 
+  proposeUndo: (req: UndoProposeRequest, signal?: AbortSignal) =>
+    request<ConfirmationProposalResponse>("/undo/propose", {
+      method: "POST",
+      body: JSON.stringify(req),
+      signal,
+    }),
+
   executeUndo: (req: UndoExecuteRequest, signal?: AbortSignal) =>
     request<UndoExecuteResponse>("/undo", {
       method: "POST",
@@ -597,17 +605,40 @@ export const autoCoreApi = {
     return { filename, content, size };
   },
 
-  previewImport: (payload: unknown, signal?: AbortSignal) =>
-    request<ImportPreviewResponse>("/import/preview", {
+  previewImport: (
+    payload: unknown,
+    optionsOrSignal?: AbortSignal | { replaceExisting?: boolean; signal?: AbortSignal },
+  ) => {
+    const isSignal =
+      typeof optionsOrSignal === "object" &&
+      optionsOrSignal !== null &&
+      "aborted" in optionsOrSignal;
+    const signal = isSignal
+      ? (optionsOrSignal as AbortSignal)
+      : (optionsOrSignal as { signal?: AbortSignal } | undefined)?.signal;
+    const hasOptionsObj =
+      typeof optionsOrSignal === "object" && optionsOrSignal !== null && !isSignal;
+    const replaceExisting = hasOptionsObj
+      ? (optionsOrSignal as { replaceExisting?: boolean }).replaceExisting
+      : undefined;
+    const bodyPayload =
+      typeof replaceExisting === "boolean"
+        ? { bundle: payload, replace_existing: replaceExisting }
+        : payload;
+
+    return request<ImportPreviewResponse>("/import/preview", {
       method: "POST",
-      body: JSON.stringify(payload),
+      body: JSON.stringify(bodyPayload),
       signal,
-    }),
+    });
+  },
 
   applyImport: (
     payload: unknown,
     replaceExisting = false,
-    optionsOrSignal?: AbortSignal | { expectedPreviewHash?: string | null; signal?: AbortSignal },
+    optionsOrSignal?:
+      | AbortSignal
+      | { expectedPreviewHash?: string | null; previewId?: string | null; signal?: AbortSignal },
   ) => {
     const strictReplace = replaceExisting === true;
     const isSignal =
@@ -621,6 +652,9 @@ export const autoCoreApi = {
     const expectedPreviewHash = hasOptionsObj
       ? (optionsOrSignal as { expectedPreviewHash?: string | null }).expectedPreviewHash
       : undefined;
+    const previewId = hasOptionsObj
+      ? (optionsOrSignal as { previewId?: string | null }).previewId
+      : undefined;
 
     if (hasOptionsObj) {
       return request<ImportApplyResponse>("/import/apply", {
@@ -629,6 +663,7 @@ export const autoCoreApi = {
           bundle: payload,
           replace_existing: strictReplace,
           ...(expectedPreviewHash ? { expected_preview_hash: expectedPreviewHash } : {}),
+          ...(previewId ? { preview_id: previewId } : {}),
         }),
         signal,
       });

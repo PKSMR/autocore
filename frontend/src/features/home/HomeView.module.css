@@ -180,6 +180,49 @@
   border-radius: var(--radius-sm);
 }
 
+.undoCandidateInfo {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.undoCandidateTitle {
+  font-weight: 600;
+}
+
+.undoCandidateMeta {
+  font-size: var(--text-supporting);
+  color: var(--ink-soft);
+}
+
+.undoProposalCard {
+  margin-top: var(--space-2);
+  padding: var(--space-3);
+  background-color: var(--canvas);
+  border: var(--border-width) solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.undoProposalMeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-supporting);
+  color: var(--ink-soft);
+}
+
+.undoProposalActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
 .undoCheckboxRow {
   display: inline-flex;
   align-items: center;

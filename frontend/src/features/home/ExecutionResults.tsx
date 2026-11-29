@@ -31,6 +31,7 @@ export interface ExecutionResultsProps {
   onRetryAction: (actionId: string) => void;
   onUndoAction?: (params: {
     actionId: string;
+    expectedTargetRevision?: number | null;
     expectedTargetUpdatedAt?: string | null;
     cancelLinkedReminders?: boolean;
   }) => Promise<unknown>;
@@ -479,6 +480,9 @@ export function ExecutionResults({
                 const actionId = undoConfirmAction.id;
                 await onUndoAction({
                   actionId,
+                  ...(typeof target?.target_revision === "number"
+                    ? { expectedTargetRevision: target.target_revision }
+                    : {}),
                   expectedTargetUpdatedAt: target?.target_updated_at ?? null,
                   cancelLinkedReminders,
                 });

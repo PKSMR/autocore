@@ -165,6 +165,7 @@ export function SettingsView({ onBackHome }: { onBackHome: () => void }) {
   const [previewingImport, setPreviewingImport] = useState(false);
   const [importPreview, setImportPreview] = useState<ImportPreviewResponse | null>(null);
   const [replaceExisting, setReplaceExisting] = useState(false);
+  const [importOptionNotice, setImportOptionNotice] = useState<string | null>(null);
   const [confirmImportOpen, setConfirmImportOpen] = useState(false);
   const [applyingImport, setApplyingImport] = useState(false);
   const [importResult, setImportResult] = useState<ImportApplyResponse | null>(null);
@@ -355,6 +356,7 @@ export function SettingsView({ onBackHome }: { onBackHome: () => void }) {
     setImportPreview(null);
     setImportResult(null);
     setImportError(null);
+    setImportOptionNotice(null);
     setPortabilitySuccess(null);
 
     if (!file) {
@@ -381,9 +383,12 @@ export function SettingsView({ onBackHome }: { onBackHome: () => void }) {
     if (!importPayload || previewingImport) return;
     setPreviewingImport(true);
     setImportError(null);
+    setImportOptionNotice(null);
     setImportResult(null);
     try {
-      const preview = await autoCoreApi.previewImport(importPayload);
+      const preview = await autoCoreApi.previewImport(importPayload, {
+        replaceExisting: Boolean(replaceExisting),
+      });
       if (!preview.valid) {
         setImportError(t("settings.importInvalidFile"));
         setImportPreview(null);
@@ -407,6 +412,7 @@ export function SettingsView({ onBackHome }: { onBackHome: () => void }) {
     try {
       const res = await autoCoreApi.applyImport(importPayload, Boolean(replaceExisting), {
         expectedPreviewHash: importPreview.preview_hash ?? null,
+        ...(importPreview.preview_id ? { previewId: importPreview.preview_id } : {}),
       });
       setImportResult(res);
       setConfirmImportOpen(false);
@@ -938,6 +944,36 @@ export function SettingsView({ onBackHome }: { onBackHome: () => void }) {
             </Alert>
           )}
 
+          {importOptionNotice && (
+            <Alert variant="info" title={t("settings.importLabel")}>
+              {importOptionNotice}
+            </Alert>
+          )}
+
+          <label className={styles.checkboxLabel}>
+            <input
+              type="checkbox"
+              checked={replaceExisting}
+              disabled={previewingImport || applyingImport}
+              onChange={(e) => {
+                const nextChecked = e.target.checked;
+                setReplaceExisting(nextChecked);
+                if (importPreview) {
+                  setImportPreview(null);
+                  setConfirmImportOpen(false);
+                  setImportOptionNotice(
+                    pickLocale(
+                      uiLanguage,
+                      "Import mode changed. Preview the import again to lock the updated option before applying.",
+                      "आयात विकल्प बदल गया है। लागू करने से पहले नया विकल्प लॉक करने के लिए कृपया फिर से पूर्वावलोकन करें।",
+                    ),
+                  );
+                }
+              }}
+            />
+            <span>{t("settings.importReplaceExisting")}</span>
+          </label>
+
           <div className={styles.optionRow}>
             <Button
               variant="secondary"
@@ -978,15 +1014,6 @@ export function SettingsView({ onBackHome }: { onBackHome: () => void }) {
                   </ul>
                 </Alert>
               )}
-
-              <label className={styles.checkboxLabel}>
-                <input
-                  type="checkbox"
-                  checked={replaceExisting}
-                  onChange={(e) => setReplaceExisting(e.target.checked)}
-                />
-                <span>{t("settings.importReplaceExisting")}</span>
-              </label>
 
               <div className={styles.optionRow}>
                 <Button

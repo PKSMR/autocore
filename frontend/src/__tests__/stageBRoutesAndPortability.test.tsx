@@ -339,23 +339,23 @@ describe("Stage B Routes, Localization, Undo, Aliases & Data Portability", () =>
       expect(exportCsvSpy).toHaveBeenCalledWith("calendar_events", { download: true }),
     );
 
-    // Data Portability: JSON import preview + duplicate warning + explicit confirm + apply
+    // Data Portability: JSON import option binding + preview + duplicate warning + explicit confirm + apply
     const fileInput = screen.getByLabelText(/Import JSON backup/i);
     const importFile = new File([JSON.stringify(bundleData)], "backup.json", {
       type: "application/json",
     });
     await user.upload(fileInput, importFile);
 
+    await user.click(screen.getByLabelText(/Replace existing matching records/i));
     const previewBtn = screen.getByRole("button", { name: /Preview import/i });
     await waitFor(() => expect(previewBtn).toBeEnabled());
     await user.click(previewBtn);
-    expect(previewImportSpy).toHaveBeenCalledWith(bundleData);
+    expect(previewImportSpy).toHaveBeenCalledWith(bundleData, { replaceExisting: true });
     expect(
       await screen.findByText(/Ready to import: 2 contacts, 1 tasks, 0 events/i),
     ).toBeInTheDocument();
     expect(screen.getByText(/Contacts: 1 matching existing record/i)).toBeInTheDocument();
 
-    await user.click(screen.getByLabelText(/Replace existing matching records/i));
     await user.click(screen.getByRole("button", { name: /Apply import/i }));
 
     const confirmImportDialog = await screen.findByRole("dialog", { name: /Apply import/i });

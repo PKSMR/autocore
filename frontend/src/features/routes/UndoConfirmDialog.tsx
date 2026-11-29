@@ -39,6 +39,9 @@ export function UndoConfirmDialog({ target, onClose, onResult }: UndoConfirmDial
     try {
       const res = await autoCoreApi.executeUndo({
         action_id: target.action_id,
+        ...(typeof target.target_revision === "number"
+          ? { expected_target_revision: target.target_revision }
+          : {}),
         expected_target_updated_at: target.target_updated_at ?? null,
         cancel_linked_reminders: isCalendarEvent ? cancelLinkedReminders : undefined,
       });

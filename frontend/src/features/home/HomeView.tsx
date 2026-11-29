@@ -7,6 +7,7 @@ import { useDueReminders } from "../../context/DueRemindersContext";
 import { usePlanWorkflowContext } from "../../context/PlanWorkflowContext";
 import { useSpeechFeedback } from "../../hooks/useSpeechFeedback";
 import { useVoiceRecorder, type RecordedAudioResult } from "../../hooks/useVoiceRecorder";
+import { formatDateTime } from "../../i18n";
 import { ActionPlan, buildPlanSpokenText } from "./ActionPlan";
 import { CapabilityNotice } from "./CapabilityNotice";
 import { DailyBriefingCard } from "./DailyBriefingCard";
@@ -71,6 +72,7 @@ export function HomeView() {
   const [onboardingDismissedSession, setOnboardingDismissedSession] = useState(false);
   const [onboardingReplayOpen, setOnboardingReplayOpen] = useState(false);
   const [undoCancelLinked, setUndoCancelLinked] = useState(false);
+  const [undoOptionNotice, setUndoOptionNotice] = useState<string | null>(null);
   const [guidedEditingInstruction, setGuidedEditingInstruction] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -577,9 +579,230 @@ export function HomeView() {
         onClose={workflow.clearRetrieval}
       />
 
-      {(workflow.undoPromptMessage || workflow.undoCandidatesPrompt.length > 0) && (
+      {(() => {
+        const undoProposal =
+          workflow.voiceAuthState?.pendingProposal?.operation_type === "undo"
+            ? workflow.voiceAuthState.pendingProposal
+            : null;
+        const undoRejection =
+          workflow.lastRouteResponse?.route_type === "undo" || undoProposal !== null
+            ? workflow.voiceAuthState?.rejectedReason ?? null
+            : null;
+        const showUndoAlert = Boolean(
+          workflow.undoPromptMessage ||
+            workflow.undoCandidatesPrompt.length > 0 ||
+            undoProposal ||
+            undoRejection,
+        );
+        if (!showUndoAlert) return null;
+
+        const hasCalendarCandidate = workflow.undoCandidatesPrompt.some(
+          (cand) => cand.target_type === "calendar_event",
+        );
+        const isConfirmingUndoProp = pendingMutation === "confirming_proposal";
+        const isRenewingUndoProp = pendingMutation === "renewing_proposal";
+        const isCancellingUndoProp = pendingMutation === "cancelling_proposal";
+
+        return (
+          <Alert
+            variant={
+              undoRejection || undoProposal?.status === "expired" ? "warning" : "info"
+            }
+            title={t("undo.title")}
+            actions={
+              <Button
+                variant="quiet"
+                onClick={() => {
+                  setUndoOptionNotice(null);
+                  workflow.clearUndoPrompt();
+                  if (undoProposal || undoRejection) {
+                    workflow.clearVoiceAuthState();
+                  }
+                }}
+              >
+                {t("common.dismiss")}
+              </Button>
+            }
+          >
+            <div>{workflow.undoPromptMessage || t("undo.subtitle")}</div>
+            {workflow.undoNeedsDisambiguation && workflow.undoCandidatesPrompt.length > 1 && (
+              <p style={{ margin: "6px 0 0" }}>{t("undo.disambiguateHint")}</p>
+            )}
+            {undoRejection && (
+              <p style={{ margin: "6px 0 0", fontWeight: 600 }}>{undoRejection}</p>
+            )}
+            {undoOptionNotice && (
+              <p style={{ margin: "6px 0 0" }}>{undoOptionNotice}</p>
+            )}
+
+            {workflow.undoCandidatesPrompt.length > 0 && (
+              <>
+                {(hasCalendarCandidate || workflow.undoCandidatesPrompt.length === 1) && (
+                  <label className={styles.undoCheckboxRow}>
+                    <input
+                      type="checkbox"
+                      checked={undoCancelLinked}
+                      disabled={isMutating}
+                      onChange={(e) => {
+                        const nextChecked = e.target.checked;
+                        setUndoCancelLinked(nextChecked);
+                        if (undoProposal && nextChecked !== undoProposal.cancel_linked_reminders) {
+                          setUndoOptionNotice(t("undo.optionsChangedNotice"));
+                          void workflow.cancelPendingProposal();
+                        }
+                      }}
+                    />
+                    <span>{t("undo.cancelLinkedReminders")}</span>
+                  </label>
+                )}
+
+                <ul className={styles.undoCandidateList}>
+                  {workflow.undoCandidatesPrompt.map((cand) => {
+                    const timestamp = cand.target_scheduled_at_utc || cand.target_created_at;
+                    const metaParts: string[] = [cand.target_type.replace("_", " ")];
+                    if (cand.target_status) metaParts.push(cand.target_status);
+                    if (typeof cand.target_revision === "number") {
+                      metaParts.push(t("undo.revisionBadge", { revision: cand.target_revision }));
+                    }
+                    if (timestamp) {
+                      metaParts.push(
+                        formatDateTime(
+                          timestamp,
+                          uiLanguage,
+                          cand.target_timezone || timezone,
+                        ),
+                      );
+                    }
+                    if (cand.linked_summary) metaParts.push(cand.linked_summary);
+
+                    const isSelectedInProposal =
+                      undoProposal?.target_record_id === cand.action_id;
+                    const requiresProposalStep =
+                      workflow.undoNeedsDisambiguation ||
+                      workflow.undoCandidatesPrompt.length > 1 ||
+                      typeof cand.target_revision === "number";
+
+                    return (
+                      <li key={cand.action_id} className={styles.undoCandidateItem}>
+                        <div className={styles.undoCandidateInfo}>
+                          <span className={styles.undoCandidateTitle}>
+                            {cand.target_title || cand.human_title}
+                          </span>
+                          <span className={styles.undoCandidateMeta}>
+                            {metaParts.join(" · ")}
+                            {cand.target_description ? ` — ${cand.target_description}` : ""}
+                          </span>
+                        </div>
+                        {isSelectedInProposal ? (
+                          <StatusLabel variant="accent">
+                            {t("undo.selectedTargetLabel")}
+                          </StatusLabel>
+                        ) : (
+                          !undoProposal && (
+                            <Button
+                              variant={requiresProposalStep ? "secondary" : "destructive"}
+                              loading={
+                                (pendingMutation === "proposing_undo" ||
+                                  pendingMutation === "undoing") &&
+                                workflow.mutationTargetId === cand.action_id
+                              }
+                              disabled={isMutating}
+                              leadingIcon={<RotateCcw size={16} />}
+                              onClick={() => {
+                                setUndoOptionNotice(null);
+                                if (requiresProposalStep) {
+                                  void workflow.proposeUndoTarget({
+                                    actionId: cand.action_id,
+                                    expectedTargetRevision: cand.target_revision,
+                                    expectedTargetUpdatedAt: cand.target_updated_at,
+                                    cancelLinkedReminders: undoCancelLinked,
+                                    sourceTranscript: workflow.undoPromptMessage,
+                                  });
+                                } else {
+                                  void workflow.performUndo({
+                                    actionId: cand.action_id,
+                                    expectedTargetUpdatedAt: cand.target_updated_at,
+                                    cancelLinkedReminders: undoCancelLinked,
+                                  });
+                                }
+                              }}
+                            >
+                              {requiresProposalStep ? t("undo.selectTargetBtn") : t("undo.button")}
+                            </Button>
+                          )
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </>
+            )}
+
+            {undoProposal && (
+              <div className={styles.undoProposalCard}>
+                <div className={styles.undoProposalMeta}>
+                  <StatusLabel
+                    variant={undoProposal.status === "expired" ? "warning" : "accent"}
+                  >
+                    {undoProposal.status === "expired"
+                      ? t("voiceConfirm.statusExpired")
+                      : t("voiceConfirm.statusPending")}
+                  </StatusLabel>
+                  <span>
+                    {t("voiceConfirm.expiresAt", {
+                      time: formatDateTime(undoProposal.expires_at_utc, uiLanguage, timezone),
+                    })}
+                  </span>
+                </div>
+                <div>
+                  {uiLanguage === "hi"
+                    ? undoProposal.summary_hi || undoProposal.summary_en
+                    : undoProposal.summary_en || undoProposal.summary_hi}
+                </div>
+                <p style={{ margin: 0, fontSize: "var(--text-supporting)" }}>
+                  {undoProposal.status === "expired"
+                    ? t("voiceConfirm.expiredNotice")
+                    : t("voiceConfirm.neverAutoExecutes")}
+                </p>
+                <div className={styles.undoProposalActions}>
+                  <Button
+                    variant="primary"
+                    loading={isConfirmingUndoProp}
+                    disabled={isMutating || undoProposal.status === "expired"}
+                    onClick={() =>
+                      void workflow.confirmPendingProposal({
+                        cancel_linked_reminders: undoProposal.cancel_linked_reminders,
+                      })
+                    }
+                  >
+                    {t("voiceConfirm.confirmProposalBtn")}
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    loading={isRenewingUndoProp}
+                    disabled={isMutating}
+                    onClick={() => void workflow.renewPendingProposal()}
+                  >
+                    {t("voiceConfirm.renewProposalBtn")}
+                  </Button>
+                  <Button
+                    variant="quiet"
+                    loading={isCancellingUndoProp}
+                    disabled={isMutating}
+                    onClick={() => void workflow.cancelPendingProposal()}
+                  >
+                    {t("voiceConfirm.cancelProposalBtn")}
+                  </Button>
+                </div>
+              </div>
+            )}
+          </Alert>
+        );
+      })()}
+
+      {workflow.undoResultNotice && !activePlan && (
         <Alert
-          variant="info"
+          variant={workflow.undoResultNotice.variant === "success" ? "success" : workflow.undoResultNotice.variant}
           title={t("undo.title")}
           actions={
             <Button variant="quiet" onClick={workflow.clearUndoPrompt}>
@@ -587,41 +810,7 @@ export function HomeView() {
             </Button>
           }
         >
-          <div>{workflow.undoPromptMessage || t("undo.subtitle")}</div>
-          {workflow.undoCandidatesPrompt.length > 0 && (
-            <>
-              <label className={styles.undoCheckboxRow}>
-                <input
-                  type="checkbox"
-                  checked={undoCancelLinked}
-                  onChange={(e) => setUndoCancelLinked(e.target.checked)}
-                />
-                <span>{t("undo.cancelLinkedReminders")}</span>
-              </label>
-              <ul className={styles.undoCandidateList}>
-                {workflow.undoCandidatesPrompt.map((cand) => (
-                  <li key={cand.action_id} className={styles.undoCandidateItem}>
-                    <span>{cand.target_title || cand.human_title}</span>
-                    <Button
-                      variant="destructive"
-                      loading={pendingMutation === "undoing" && workflow.mutationTargetId === cand.action_id}
-                      disabled={isMutating}
-                      leadingIcon={<RotateCcw size={16} />}
-                      onClick={() =>
-                        void workflow.performUndo({
-                          actionId: cand.action_id,
-                          expectedTargetUpdatedAt: cand.target_updated_at,
-                          cancelLinkedReminders: undoCancelLinked,
-                        })
-                      }
-                    >
-                      {t("undo.button")}
-                    </Button>
-                  </li>
-                ))}
-              </ul>
-            </>
-          )}
+          {workflow.undoResultNotice.message}
         </Alert>
       )}
 

@@ -919,12 +919,28 @@ export interface UndoEligibleTargetResponse {
   target_type: string;
   target_id: string;
   target_title?: string | null;
+  target_description?: string | null;
+  target_status?: string | null;
+  target_scheduled_at_utc?: string | null;
+  target_timezone?: string | null;
+  target_created_at?: string | null;
   target_updated_at?: string | null;
+  target_revision?: number | null;
+  compensation_operation?: string | null;
+  linked_summary?: string | null;
   completed_at: string;
 }
 
 export interface UndoExecuteRequest {
   action_id: string;
+  expected_target_revision?: number | null;
+  expected_target_updated_at?: string | null;
+  cancel_linked_reminders?: boolean;
+}
+
+export interface UndoProposeRequest {
+  action_id: string;
+  expected_target_revision?: number | null;
   expected_target_updated_at?: string | null;
   cancel_linked_reminders?: boolean;
 }
@@ -971,13 +987,17 @@ export interface CsvExportResult {
 export interface ImportPreviewResponse {
   schema_version: string;
   valid: boolean;
+  preview_id?: string | null;
   preview_hash?: string | null;
+  replace_existing?: boolean;
+  expires_at_utc?: string | null;
   counts: Record<string, unknown>;
   duplicates: Record<string, unknown>;
 }
 
 export interface ImportApplyResponse {
   schema_version: string;
+  preview_id?: string | null;
   preview_hash?: string | null;
   replace_existing: boolean;
   created: Record<string, number>;

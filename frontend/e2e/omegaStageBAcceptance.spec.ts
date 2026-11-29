@@ -300,6 +300,28 @@ test.describe("Operation Omega Stage B/C Browser Acceptance", () => {
       await page.getByRole("button", { name: /Start new command/i }).click();
       await page.getByRole("button", { name: /Discard and start new/i }).click();
 
+      // 5c. Operation Finality: ambiguous undo disambiguation + 2-step ConfirmationProposal
+      for (const cmd of [
+        "Add task Finality Milk tomorrow 9 AM",
+        "Add task Finality Milk tomorrow 5 PM",
+      ]) {
+        await page.getByLabel("Your instruction").fill(cmd);
+        await page.getByRole("button", { name: /Review my plan/i }).click();
+        await page.getByRole("button", { name: /Approve all pending \(1\)/i }).click();
+        await page.getByRole("button", { name: /Run approved actions \(1\)/i }).click();
+        await expect(page.getByText(/Task created:/i).first()).toBeVisible();
+        await page.getByRole("button", { name: /Start new command/i }).click();
+      }
+      await page.getByLabel("Your instruction").fill("Undo task Finality Milk");
+      await page.getByRole("button", { name: /Review my plan/i }).click();
+      await expect(page.getByText(/Found 2 matching eligible records/i).first()).toBeVisible();
+      await expect(page.getByRole("button", { name: /Confirm decision/i })).toHaveCount(0);
+      await page.getByRole("button", { name: /Review & undo this record/i }).nth(1).click();
+      await expect(page.getByRole("button", { name: /Confirm decision/i })).toBeVisible();
+      await page.getByRole("button", { name: /Confirm decision/i }).click();
+      await expect(page.getByText(/Undid task creation:/i).first()).toBeVisible();
+      await page.getByRole("button", { name: /Dismiss/i }).first().click();
+
       // 6. Templates CRUD + invoke into fresh reviewable plan with Calendar Conflict warning
       await page.getByRole("button", { name: "New template" }).click();
       const tplDialog = page.getByRole("dialog", { name: "New template" });
@@ -387,11 +409,16 @@ test.describe("Operation Omega Stage B/C Browser Acceptance", () => {
       expect(csvText).toContain("Dr. Sharma");
       expect(csvText).toContain("Doc-tor Shar-ma");
 
-      // Import preview + duplicate detection + confirmed apply
+      // Import preview + duplicate detection + option-lock invalidation + confirmed apply
       await page.getByLabel("Import JSON backup").setInputFiles(jsonExportPath);
       await page.getByRole("button", { name: "Preview import" }).click();
       await expect(page.getByText(/Ready to import:/i)).toBeVisible();
       await expect(page.getByText(/Contacts: 1 matching existing record/i)).toBeVisible();
+      await page.getByLabel(/Replace existing matching records/i).click();
+      await expect(page.getByText(/Import mode changed\. Preview the import again/i)).toBeVisible();
+      await page.getByRole("button", { name: "Apply import" }).waitFor({ state: "detached" });
+      await page.getByLabel(/Replace existing matching records/i).click();
+      await page.getByRole("button", { name: "Preview import" }).click();
       await page.getByRole("button", { name: "Apply import" }).click();
       const importConfirmDialog = page.getByRole("dialog", { name: "Apply import" });
       await expect(importConfirmDialog).toBeVisible();

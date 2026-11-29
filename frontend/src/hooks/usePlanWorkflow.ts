@@ -29,6 +29,7 @@ export type PendingMutationType =
   | "refreshing"
   | "invoking_template"
   | "undoing"
+  | "proposing_undo"
   | "voice_confirming"
   | "confirming_proposal"
   | "cancelling_proposal"
@@ -316,6 +317,21 @@ export function usePlanWorkflow() {
             setUndoCandidatesPrompt(routeRes.undo_candidates ?? []);
             setUndoPromptMessage(routeRes.message);
             setUndoResultNotice(null);
+            if (routeRes.confirmation_proposal || routeRes.rejection_reason) {
+              const nextVoiceState: VoiceAuthFeedbackState = {
+                transcript: params.text,
+                payload: null,
+                pendingProposal: routeRes.confirmation_proposal ?? null,
+                message: routeRes.message,
+                rejectedReason: routeRes.rejection_reason ?? null,
+                spokenFeedback: routeRes.spoken_feedback,
+              };
+              voiceAuthStateRef.current = nextVoiceState;
+              setVoiceAuthState(nextVoiceState);
+            } else {
+              voiceAuthStateRef.current = null;
+              setVoiceAuthState(null);
+            }
             return {
               outcome: "plan_created",
               message: routeRes.message,
@@ -553,13 +569,22 @@ export function usePlanWorkflow() {
           } else if (
             err instanceof ApiError &&
             (err.code === "CONFIRMATION_NOT_PENDING" ||
+              err.code === "CONFIRMATION_INVALIDATED" ||
               err.code === "CONFIRMATION_PARAMS_CHANGED" ||
+              err.code === "CONFIRMATION_OPTIONS_CHANGED" ||
+              err.code === "CONFIRMATION_TARGET_CHANGED" ||
               err.code === "CONFIRMATION_TARGET_MISSING" ||
               err.code === "CONFIRMATION_TARGET_MISMATCH")
           ) {
-            setVoiceAuthState((prev) =>
-              prev ? { ...prev, pendingProposal: null } : null,
-            );
+            const cleared = voiceAuthStateRef.current
+              ? {
+                  ...voiceAuthStateRef.current,
+                  pendingProposal: null,
+                  rejectedReason: err.message,
+                }
+              : null;
+            voiceAuthStateRef.current = cleared;
+            setVoiceAuthState(cleared);
           }
           setError(
             err instanceof ApiError
@@ -638,10 +663,23 @@ export function usePlanWorkflow() {
           await handleStalePlanConflict(activePlanRef.current.id, seq);
           return null;
         }
-        if (err instanceof ApiError && err.code === "CONFIRMATION_NOT_RENEWABLE") {
-          setVoiceAuthState((prev) =>
-            prev ? { ...prev, pendingProposal: null } : null,
-          );
+        if (
+          err instanceof ApiError &&
+          (err.code === "CONFIRMATION_NOT_RENEWABLE" ||
+            err.code === "CONFIRMATION_TARGET_CHANGED" ||
+            err.code === "CONFIRMATION_TARGET_MISSING" ||
+            err.code === "CONFIRMATION_OPTIONS_CHANGED" ||
+            err.code === "CONFIRMATION_INVALIDATED")
+        ) {
+          const cleared = voiceAuthStateRef.current
+            ? {
+                ...voiceAuthStateRef.current,
+                pendingProposal: null,
+                rejectedReason: err.message,
+              }
+            : null;
+          voiceAuthStateRef.current = cleared;
+          setVoiceAuthState(cleared);
         }
         setError(
           err instanceof ApiError
@@ -727,9 +765,60 @@ export function usePlanWorkflow() {
     [],
   );
 
+  const proposeUndoTarget = useCallback(
+    async (params: {
+      actionId: string;
+      expectedTargetRevision?: number | null;
+      expectedTargetUpdatedAt?: string | null;
+      cancelLinkedReminders?: boolean;
+      sourceTranscript?: string | null;
+    }): Promise<ConfirmationProposalResponse | null> => {
+      return runSerializedMutation("proposing_undo", params.actionId, async (seq) => {
+        try {
+          const proposal = await autoCoreApi.proposeUndo({
+            action_id: params.actionId,
+            ...(typeof params.expectedTargetRevision === "number"
+              ? { expected_target_revision: params.expectedTargetRevision }
+              : {}),
+            expected_target_updated_at: params.expectedTargetUpdatedAt ?? null,
+            cancel_linked_reminders: Boolean(params.cancelLinkedReminders),
+          });
+          if (seq !== seqRef.current) return null;
+          const nextVoiceState: VoiceAuthFeedbackState = {
+            transcript: params.sourceTranscript || proposal.summary_en,
+            payload: null,
+            pendingProposal: proposal,
+            message: proposal.summary_en,
+            rejectedReason: null,
+            spokenFeedback: proposal.summary_en,
+          };
+          voiceAuthStateRef.current = nextVoiceState;
+          setVoiceAuthState(nextVoiceState);
+          setError(null);
+          return proposal;
+        } catch (err) {
+          if (seq !== seqRef.current) return null;
+          const apiErr =
+            err instanceof ApiError
+              ? err
+              : new ApiError({
+                  status: 0,
+                  code: "PROPOSE_UNDO_FAILED",
+                  message: "Could not prepare undo confirmation proposal.",
+                  recoverable: true,
+                });
+          setError(apiErr);
+          return null;
+        }
+      });
+    },
+    [runSerializedMutation],
+  );
+
   const performUndo = useCallback(
     async (params: {
       actionId: string;
+      expectedTargetRevision?: number | null;
       expectedTargetUpdatedAt?: string | null;
       cancelLinkedReminders?: boolean;
     }): Promise<UndoExecuteResponse | null> => {
@@ -737,6 +826,9 @@ export function usePlanWorkflow() {
         try {
           const res = await autoCoreApi.executeUndo({
             action_id: params.actionId,
+            ...(typeof params.expectedTargetRevision === "number"
+              ? { expected_target_revision: params.expectedTargetRevision }
+              : {}),
             expected_target_updated_at: params.expectedTargetUpdatedAt ?? null,
             cancel_linked_reminders: Boolean(params.cancelLinkedReminders),
           });
@@ -1182,6 +1274,13 @@ export function usePlanWorkflow() {
     [previousPlanSnapshot, activePlan],
   );
 
+  const undoNeedsDisambiguation = Boolean(
+    lastRouteResponse?.route_type === "undo" &&
+      ((lastRouteResponse.undo as { needs_disambiguation?: unknown } | null | undefined)
+        ?.needs_disambiguation === true ||
+        undoCandidatesPrompt.length > 1),
+  );
+
   return {
     activePlan,
     previousPlanSnapshot,
@@ -1192,6 +1291,7 @@ export function usePlanWorkflow() {
     briefingLoading,
     briefingError,
     undoCandidatesPrompt,
+    undoNeedsDisambiguation,
     undoPromptMessage,
     undoResultNotice,
     revertedActionIds,
@@ -1220,6 +1320,7 @@ export function usePlanWorkflow() {
     confirmPendingProposal,
     cancelPendingProposal,
     renewPendingProposal,
+    proposeUndoTarget,
     invokeTemplate,
     fetchDailyBriefing,
     performUndo,

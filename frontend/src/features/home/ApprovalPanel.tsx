@@ -87,13 +87,16 @@ export function ApprovalPanel({
     .filter((a) => selectedActionIds.includes(a.id))
     .map((a) => a.id);
 
+  const planVoiceAuthState =
+    voiceAuthState?.pendingProposal?.operation_type === "undo" ? null : voiceAuthState;
+
   // If no pending actions and no ready actions remain (e.g. plan already finished or all cancelled), hide approval/execute bar unless voiceAuthState is visible
   if (
     awaitingApprovalActions.length === 0 &&
     readyActions.length === 0 &&
     !hasClarifications &&
     !isExecuting &&
-    !voiceAuthState
+    !planVoiceAuthState
   ) {
     return null;
   }
@@ -211,9 +214,9 @@ export function ApprovalPanel({
       )}
 
       {/* Voice-guided confirmation (explicit_confirmation_context: true) */}
-      {(onSubmitVoiceConfirm || Boolean(voiceAuthState)) &&
+      {(onSubmitVoiceConfirm || Boolean(planVoiceAuthState)) &&
         !hasClarifications &&
-        (voiceConfirmOpen || Boolean(voiceAuthState)) && (
+        (voiceConfirmOpen || Boolean(planVoiceAuthState)) && (
           <div className={styles.voiceConfirmBox}>
             <div className={styles.voiceConfirmHeader}>
               <h3 className={styles.voiceConfirmTitle}>{tx("extra.voiceConfirmTitle")}</h3>
@@ -292,18 +295,18 @@ export function ApprovalPanel({
               </form>
             )}
 
-            {voiceAuthState && (
+            {planVoiceAuthState && (
               <Alert
                 variant={
-                  voiceAuthState.rejectedReason ||
-                  voiceAuthState.pendingProposal?.status === "expired"
+                  planVoiceAuthState.rejectedReason ||
+                  planVoiceAuthState.pendingProposal?.status === "expired"
                     ? "warning"
                     : "info"
                 }
                 title={
-                  voiceAuthState.rejectedReason
+                  planVoiceAuthState.rejectedReason
                     ? t("route.voiceAuthRejected")
-                    : voiceAuthState.pendingProposal
+                    : planVoiceAuthState.pendingProposal
                       ? t("voiceConfirm.proposalTitle")
                       : tx("extra.voiceConfirmTitle")
                 }
@@ -311,46 +314,46 @@ export function ApprovalPanel({
                 <div className={styles.proposalBody}>
                   <div>
                     <strong>{t("voiceConfirm.transcriptLabel")}:</strong>{" "}
-                    <span>{voiceAuthState.transcript}</span>
+                    <span>{planVoiceAuthState.transcript}</span>
                   </div>
                   <div>
-                    {voiceAuthState.rejectedReason ||
-                      (voiceAuthState.pendingProposal
+                    {planVoiceAuthState.rejectedReason ||
+                      (planVoiceAuthState.pendingProposal
                         ? uiLanguage === "hi"
-                          ? voiceAuthState.pendingProposal.summary_hi ||
-                            voiceAuthState.pendingProposal.summary_en ||
-                            voiceAuthState.message
-                          : voiceAuthState.pendingProposal.summary_en ||
-                            voiceAuthState.pendingProposal.summary_hi ||
-                            voiceAuthState.message
-                        : voiceAuthState.message)}
+                          ? planVoiceAuthState.pendingProposal.summary_hi ||
+                            planVoiceAuthState.pendingProposal.summary_en ||
+                            planVoiceAuthState.message
+                          : planVoiceAuthState.pendingProposal.summary_en ||
+                            planVoiceAuthState.pendingProposal.summary_hi ||
+                            planVoiceAuthState.message
+                        : planVoiceAuthState.message)}
                   </div>
 
-                  {voiceAuthState.pendingProposal && (
+                  {planVoiceAuthState.pendingProposal && (
                     <div className={styles.proposalCard}>
                       <div className={styles.proposalMetaRow}>
                         <StatusLabel
                           variant={
-                            voiceAuthState.pendingProposal.status === "expired"
+                            planVoiceAuthState.pendingProposal.status === "expired"
                               ? "warning"
                               : "accent"
                           }
                         >
-                          {voiceAuthState.pendingProposal.status === "expired"
+                          {planVoiceAuthState.pendingProposal.status === "expired"
                             ? t("voiceConfirm.statusExpired")
                             : t("voiceConfirm.statusPending")}
                         </StatusLabel>
                         <span className={styles.proposalMetaText}>
                           {t("voiceConfirm.boundPlanMeta", {
-                            planId: voiceAuthState.pendingProposal.plan_id ?? plan.id,
+                            planId: planVoiceAuthState.pendingProposal.plan_id ?? plan.id,
                             version:
-                              voiceAuthState.pendingProposal.plan_version ?? plan.current_version,
+                              planVoiceAuthState.pendingProposal.plan_version ?? plan.current_version,
                           })}
                         </span>
                         <span className={styles.proposalMetaText}>
                           {t("voiceConfirm.expiresAt", {
                             time: formatDateTime(
-                              voiceAuthState.pendingProposal.expires_at_utc,
+                              planVoiceAuthState.pendingProposal.expires_at_utc,
                               uiLanguage,
                               plan.timezone,
                             ),
@@ -359,7 +362,7 @@ export function ApprovalPanel({
                       </div>
 
                       <p className={styles.explanation}>
-                        {voiceAuthState.pendingProposal.status === "expired"
+                        {planVoiceAuthState.pendingProposal.status === "expired"
                           ? t("voiceConfirm.expiredNotice")
                           : t("voiceConfirm.neverAutoExecutes")}
                       </p>
@@ -370,7 +373,7 @@ export function ApprovalPanel({
                             variant="primary"
                             loading={isConfirmingProposal}
                             disabled={
-                              isMutating || voiceAuthState.pendingProposal.status === "expired"
+                              isMutating || planVoiceAuthState.pendingProposal.status === "expired"
                             }
                             onClick={handleConfirmProposal}
                           >
@@ -401,19 +404,19 @@ export function ApprovalPanel({
                     </div>
                   )}
 
-                  {voiceAuthState.payload?.needs_disambiguation &&
-                    voiceAuthState.payload.candidates.length > 0 && (
+                  {planVoiceAuthState.payload?.needs_disambiguation &&
+                    planVoiceAuthState.payload.candidates.length > 0 && (
                       <div>
                         <p className={styles.explanation}>{tx("extra.voiceConfirmDisambiguate")}</p>
                         <div className={styles.candidatesRow}>
-                          {voiceAuthState.payload.candidates.map((cand) => (
+                          {planVoiceAuthState.payload.candidates.map((cand) => (
                             <Button
                               key={cand.action_id}
                               variant="secondary"
                               disabled={isMutating}
                               onClick={() =>
                                 onApprove(
-                                  voiceAuthState.payload?.decision === "reject_action"
+                                  planVoiceAuthState.payload?.decision === "reject_action"
                                     ? "rejected"
                                     : "approved",
                                   [cand.action_id],
