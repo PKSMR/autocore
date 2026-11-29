@@ -5,7 +5,7 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { AppShell } from "./components/layout/AppShell";
 import shellStyles from "./components/layout/AppShell.module.css";
 import { DueReminderBanner } from "./components/layout/DueReminderBanner";
-import { Alert, Button, StatusLabel } from "./components/ui";
+import { Alert, Button } from "./components/ui";
 import { AccessibilityProvider, useAccessibility } from "./context/AccessibilityContext";
 import { CapabilitiesProvider, useCapabilities } from "./context/CapabilitiesContext";
 import { DueRemindersProvider, useDueReminders } from "./context/DueRemindersContext";
@@ -19,28 +19,6 @@ import { TasksView } from "./features/routes/TasksView";
 import { SettingsView } from "./features/settings/SettingsView";
 import { getNavConfig, parseHashToRoute, type AppRoute } from "./router/routes";
 import { usePwaInstall } from "./swRegister";
-
-function HeaderAvailabilityStatus() {
-  const { backendStatus, canRecordAudio, canInterpretCommands, needsUnlock } = useCapabilities();
-  const { t } = useAccessibility();
-
-  if (needsUnlock) {
-    return <StatusLabel variant="warning">{t("status.demoLocked")}</StatusLabel>;
-  }
-  if (backendStatus === "checking") {
-    return <StatusLabel variant="neutral">{t("status.checkingBackend")}</StatusLabel>;
-  }
-  if (backendStatus === "unavailable") {
-    return <StatusLabel variant="error">{t("status.backendUnavailable")}</StatusLabel>;
-  }
-  if (canRecordAudio) {
-    return <StatusLabel variant="success">{t("status.voiceAndTypingReady")}</StatusLabel>;
-  }
-  if (canInterpretCommands) {
-    return <StatusLabel variant="accent">{t("status.typingAndDictationReady")}</StatusLabel>;
-  }
-  return <StatusLabel variant="warning">{t("status.interpreterUnavailable")}</StatusLabel>;
-}
 
 function HeaderAuthActions() {
   const { authRequired, authenticated, logoutDemoSession } = useCapabilities();
@@ -216,7 +194,6 @@ function AppContent() {
       <AppShell
         currentRoute={route}
         onNavigate={navigate}
-        statusSlot={<HeaderAvailabilityStatus />}
         pwaSlot={pwaSlot}
         authSlot={<HeaderAuthActions />}
         pwaBannerSlot={pwaBannerSlot}

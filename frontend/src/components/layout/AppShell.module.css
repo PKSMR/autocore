@@ -225,11 +225,6 @@
   letter-spacing: 0.01em;
 }
 
-.utilitySubtitle {
-  font-size: 0.9375rem;
-  color: var(--ink-soft);
-}
-
 .utilityStatus {
   display: flex;
   align-items: center;
@@ -372,6 +367,7 @@
   .rail {
     position: sticky;
     top: 0;
+    align-self: flex-start;
     height: 100vh;
     overflow-y: auto;
     width: var(--rail-width);

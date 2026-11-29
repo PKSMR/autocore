@@ -121,7 +121,9 @@ test.describe("AutoCore Release Verification (Production Dist + Live Isolated Ba
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto("/#/home");
     await expect(page.getByRole("heading", { level: 1, name: "YOUR VOICE. YOUR CONTROL." })).toBeVisible();
-    await expect(page.getByText(/Typing & dictation ready/i)).toBeVisible();
+    await expect(
+      page.getByText(/Ready for typing & Wispr Flow dictation|Voice & typing ready|Voice & text rules ready/i),
+    ).toBeVisible();
     await assertNoHorizontalOverflow(page, "home-initial-1440");
     await runAxeAudit(page, "Home Initial (1440x900)");
     await snap(page, "01-home-initial-1440.png");
