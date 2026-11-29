@@ -1,5 +1,6 @@
 import { Alert } from "../../components/ui";
 import { splitChangedSegment, type PlanDiffSummary } from "../../utils/planDiff";
+import { useHomeText } from "./homeLabels";
 import styles from "./PlanChangeSummary.module.css";
 
 export interface PlanChangeSummaryProps {
@@ -7,21 +8,23 @@ export interface PlanChangeSummaryProps {
 }
 
 export function PlanChangeSummary({ diff }: PlanChangeSummaryProps) {
+  const { tx } = useHomeText();
+
   return (
     <Alert
       variant={diff.anyApprovalInvalidated ? "warning" : "info"}
-      title={`Plan updated (version ${diff.fromVersion} → ${diff.toVersion})`}
+      title={tx("extra.planDiffTitle", { from: diff.fromVersion, to: diff.toVersion })}
     >
-      <div>Changes applied across linked actions:</div>
+      <div>{tx("extra.changesApplied")}</div>
       <ul className={styles.list}>
         {diff.actionChanges.map((item) => (
           <li key={`${item.actionId}-${item.kind}`} className={styles.changeLine}>
             <div className={styles.changeHeading}>
               <strong>{item.actionTitle}</strong>
-              {item.kind === "added" && " — added to plan"}
-              {item.kind === "removed" && " — removed from plan"}
+              {item.kind === "added" && tx("extra.addedToPlan")}
+              {item.kind === "removed" && tx("extra.removedFromPlan")}
               {item.approvalInvalidated && (
-                <span className={styles.reapproveBadge}>Approval cleared</span>
+                <span className={styles.reapproveBadge}>{tx("extra.approvalClearedBadge")}</span>
               )}
             </div>
             {item.fieldChanges.length > 0 && (
@@ -46,7 +49,7 @@ export function PlanChangeSummary({ diff }: PlanChangeSummaryProps) {
       </ul>
       {diff.anyApprovalInvalidated && (
         <div className={styles.invalidatedNote}>
-          Previously approved affected actions require your approval again before running.
+          {tx("extra.reapprovalDiffNote")}
         </div>
       )}
     </Alert>

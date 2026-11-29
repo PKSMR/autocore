@@ -237,7 +237,7 @@ describe("CalendarView", () => {
 
     renderWithPrefs(<CalendarView onBackHome={onBackHome} />);
 
-    expect(await screen.findByText("No calendar events yet")).toBeInTheDocument();
+    expect(await screen.findByText(/No calendar events yet/i)).toBeInTheDocument();
     const createButtons = screen.getAllByRole("button", { name: /Create event on Home/i });
     await user.click(createButtons[createButtons.length - 1]);
     expect(onBackHome).toHaveBeenCalledTimes(1);
@@ -409,7 +409,7 @@ describe("TasksView", () => {
 
     await user.clear(titleInput);
     await user.click(within(dialog).getByRole("button", { name: /Save changes/i }));
-    expect(within(dialog).getByText("Task title is required.")).toBeInTheDocument();
+    expect(within(dialog).getByText(/Task title cannot be empty\./i)).toBeInTheDocument();
     expect(updateSpy).not.toHaveBeenCalled();
 
     await user.type(titleInput, "Book fasting blood test");
@@ -521,7 +521,7 @@ describe("TasksView", () => {
     expect(screen.getByText("Unable to load saved tasks.")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /Try again/i }));
-    expect(await screen.findByText("No tasks yet")).toBeInTheDocument();
+    expect(await screen.findByText(/No tasks yet/i)).toBeInTheDocument();
     expect(listSpy).toHaveBeenCalledTimes(2);
 
     const createButtons = screen.getAllByRole("button", { name: /Create a task on Home/i });

@@ -15,6 +15,29 @@
   },
   "timezone": "Asia/Kolkata",
   "known_contacts": ["Aman Verma", "Rahul Sharma", "Dr. Meera Nair"],
+  "seeded_contacts": [
+    {
+      "name": "Aman Verma",
+      "phone": "+919800000101",
+      "email": "aman.verma@example.com",
+      "relationship_label": "son",
+      "aliases": ["aman", "beta"]
+    },
+    {
+      "name": "Rahul Sharma",
+      "phone": "+919800000102",
+      "email": "rahul.sharma@example.com",
+      "relationship_label": "friend",
+      "aliases": ["rahul"]
+    },
+    {
+      "name": "Dr. Meera Nair",
+      "phone": "+919800000103",
+      "email": "meera.nair@example.com",
+      "relationship_label": "doctor",
+      "aliases": ["doctor", "dr meera", "meera"]
+    }
+  ],
   "cases": [
     {
       "id": "qa_sample_01",
@@ -23,7 +46,8 @@
       "text": "Kal dopahar 2 baje eye checkup schedule karo aur Rahul ko WhatsApp message bana do",
       "is_correction": false,
       "expected_kind": "new_plan",
-      "expected_actions": ["calendar_create_event", "whatsapp_prepare"]
+      "expected_actions": ["calendar_create_event", "whatsapp_prepare"],
+      "expected_entities": {"date_rel": "tomorrow", "time_hm": "14:00", "recipient": "Rahul Sharma"}
     },
     {
       "id": "qa_sample_02",
@@ -32,7 +56,8 @@
       "text": "2 nahi 3 baje kar dena",
       "is_correction": true,
       "expected_kind": "correction",
-      "expected_actions": ["update_time"]
+      "expected_actions": ["update_time"],
+      "expected_entities": {"time_hm": "15:00", "recipient": "Rahul Sharma"}
     },
     {
       "id": "qa_sample_03",
@@ -41,7 +66,8 @@
       "text": "Aman ko WhatsApp par bata do ki aaj sham 6 baje meeting hai",
       "is_correction": false,
       "expected_kind": "new_plan",
-      "expected_actions": ["whatsapp_prepare"]
+      "expected_actions": ["whatsapp_prepare"],
+      "expected_entities": {"recipient": "Aman Verma"}
     },
     {
       "id": "qa_sample_04",

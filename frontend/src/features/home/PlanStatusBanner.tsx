@@ -2,6 +2,7 @@ import { RefreshCw, RotateCcw, Volume2, VolumeX } from "lucide-react";
 import { Alert, Button, StatusLabel, type StatusVariant } from "../../components/ui";
 import type { ApiError } from "../../api/client";
 import type { Plan } from "../../types/autocore";
+import { useHomeText } from "./homeLabels";
 import styles from "./PlanStatusBanner.module.css";
 
 const DEVANAGARI_RE = /[\u0900-\u097F]/;
@@ -19,19 +20,11 @@ export interface PlanStatusBannerProps {
   error: ApiError | null;
   onSpeakSummary: (text: string) => void;
   onStopSpeaking: () => void;
+  onReplaySummary?: () => void;
   onRefreshPlan: () => void;
   onStartNewCommand: () => void;
   onDismissNotices: () => void;
 }
-
-const WORKFLOW_STAGES = [
-  "1. Your instruction",
-  "2. Review your plan",
-  "3. Resolve questions",
-  "4. Approve actions",
-  "5. Run approved actions",
-  "6. Review results",
-] as const;
 
 function getActiveStageIndex(plan: Plan): number {
   if (plan.pending_clarifications.length > 0 || plan.status === "needs_clarification") {
@@ -86,17 +79,34 @@ export function PlanStatusBanner({
   error,
   onSpeakSummary,
   onStopSpeaking,
+  onReplaySummary,
   onRefreshPlan,
   onStartNewCommand,
   onDismissNotices,
 }: PlanStatusBannerProps) {
+  const { t, tx } = useHomeText();
   const activeStage = getActiveStageIndex(plan);
   const activeActionsCount = plan.actions.filter((a) => a.status !== "cancelled").length;
 
+  const workflowStages = [
+    tx("extra.stage1"),
+    tx("extra.stage2"),
+    tx("extra.stage3"),
+    tx("extra.stage4"),
+    tx("extra.stage5"),
+    tx("extra.stage6"),
+  ];
+
+  const localizedStatusLabel = t(`plan.status.${plan.status}`);
+  const statusDisplay =
+    localizedStatusLabel !== `plan.status.${plan.status}` && plan.status_label === plan.status
+      ? localizedStatusLabel
+      : plan.status_label;
+
   return (
     <div className={styles.banner}>
-      <ol className={styles.steps} aria-label="Workflow stages">
-        {WORKFLOW_STAGES.map((label, index) => {
+      <ol className={styles.steps} aria-label={tx("extra.workflowStagesAria")}>
+        {workflowStages.map((label, index) => {
           const isActive = index === activeStage;
           const isDone = index < activeStage;
           return (
@@ -119,7 +129,7 @@ export function PlanStatusBanner({
       <div className={styles.headerRow}>
         <div className={styles.titleGroup}>
           <h2 id="plan-review-heading" className={styles.heading}>
-            Review your plan
+            {tx("extra.reviewYourPlan")}
           </h2>
           <p
             className={styles.summary}
@@ -131,12 +141,19 @@ export function PlanStatusBanner({
 
         <div className={styles.metaRow}>
           <StatusLabel variant={getPlanStatusVariant(plan.status)}>
-            {plan.status_label}
+            {statusDisplay}
           </StatusLabel>
           <span className={styles.metaText}>
-            v{plan.current_version} · {activeActionsCount} active action
-            {activeActionsCount === 1 ? "" : "s"} · {plan.timezone} ·{" "}
-            {plan.interpretation_mode === "local_llm" ? "Local AI" : "Built-in rules"}
+            {tx("extra.activeActionsMeta", {
+              version: plan.current_version,
+              count: activeActionsCount,
+              plural: activeActionsCount === 1 ? "" : "s",
+              timezone: plan.timezone,
+              mode:
+                plan.interpretation_mode === "local_llm"
+                  ? tx("extra.modeLlmShort")
+                  : tx("extra.modeFallbackShort"),
+            })}
           </span>
         </div>
       </div>
@@ -149,7 +166,7 @@ export function PlanStatusBanner({
               onClick={onStopSpeaking}
               leadingIcon={<VolumeX size={18} />}
             >
-              Stop reading aloud
+              {tx("extra.stopReadingAloud")}
             </Button>
           ) : (
             <Button
@@ -158,9 +175,19 @@ export function PlanStatusBanner({
               onClick={() => onSpeakSummary(spokenText)}
               leadingIcon={<Volume2 size={18} />}
             >
-              Read summary aloud
+              {tx("extra.readSummaryAloud")}
             </Button>
           ))}
+
+        {spokenText && onReplaySummary && speechSupported && (
+          <Button
+            variant="quiet"
+            onClick={onReplaySummary}
+            leadingIcon={<Volume2 size={16} />}
+          >
+            {t("speech.replaySpeaking")}
+          </Button>
+        )}
 
         <Button
           variant="secondary"
@@ -169,7 +196,7 @@ export function PlanStatusBanner({
           onClick={onRefreshPlan}
           leadingIcon={<RefreshCw size={16} />}
         >
-          Refresh plan
+          {tx("extra.refreshPlan")}
         </Button>
 
         <Button
@@ -178,7 +205,7 @@ export function PlanStatusBanner({
           onClick={onStartNewCommand}
           leadingIcon={<RotateCcw size={16} />}
         >
-          Start new command
+          {tx("extra.startNewCommand")}
         </Button>
 
         {speechNotice && (
@@ -191,10 +218,10 @@ export function PlanStatusBanner({
       {staleConflictNotice && (
         <Alert
           variant="warning"
-          title="Plan updated — review required"
+          title={tx("extra.planUpdatedTitle")}
           actions={
             <Button variant="quiet" onClick={onDismissNotices}>
-              Dismiss
+              {t("common.dismiss")}
             </Button>
           }
         >
@@ -205,10 +232,10 @@ export function PlanStatusBanner({
       {executionUncertaintyNotice && (
         <Alert
           variant="warning"
-          title="Connection interrupted during execution"
+          title={tx("extra.connectionInterruptedTitle")}
           actions={
             <Button variant="secondary" onClick={onRefreshPlan}>
-              Check latest plan status
+              {tx("extra.checkLatestStatus")}
             </Button>
           }
         >
@@ -219,10 +246,14 @@ export function PlanStatusBanner({
       {error && (
         <Alert
           variant={error.isPolicyRejected ? "error" : "warning"}
-          title={error.isPolicyRejected ? "Action not permitted" : "Could not complete request"}
+          title={
+            error.isPolicyRejected
+              ? t("home.policyRejectedTitle")
+              : tx("extra.couldNotComplete")
+          }
           actions={
             <Button variant="quiet" onClick={onDismissNotices}>
-              Dismiss
+              {t("common.dismiss")}
             </Button>
           }
         >

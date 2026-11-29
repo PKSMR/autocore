@@ -1,0 +1,241 @@
+{
+  "dataset_name": "omega_enhancement_eval",
+  "version": "1.0",
+  "timezone": "Asia/Kolkata",
+  "description": "Stage B enhancement benchmark cases covering retrieval, voice navigation, voice confirmation routing, alias resolution, template invocation, record editing, undo, and calendar conflict detection.",
+  "cases": [
+    {
+      "id": "enh_nav_01",
+      "category": "voice_navigation",
+      "input": "Open calendar",
+      "expected_route": "navigate",
+      "expected_target": "calendar",
+      "is_read_only": true
+    },
+    {
+      "id": "enh_nav_02",
+      "category": "voice_navigation",
+      "input": "Mere tasks dikhao",
+      "expected_route": "navigate",
+      "expected_target": "tasks",
+      "is_read_only": true
+    },
+    {
+      "id": "enh_nav_03",
+      "category": "voice_navigation",
+      "input": "सेटिंग्स खोलो",
+      "expected_route": "navigate",
+      "expected_target": "settings",
+      "is_read_only": true
+    },
+    {
+      "id": "enh_nav_04",
+      "category": "voice_navigation_quoted_immunity",
+      "input": "Message Aman \"open calendar\"",
+      "expected_route": "plan_or_correction",
+      "expected_actions": ["whatsapp_prepare"],
+      "is_read_only": false
+    },
+    {
+      "id": "enh_ret_01",
+      "category": "retrieval_calendar",
+      "input": "Kal meri kaunsi meetings hain?",
+      "expected_route": "retrieve",
+      "expected_domain": "calendar",
+      "expected_date_scope": "tomorrow",
+      "is_read_only": true
+    },
+    {
+      "id": "enh_ret_02",
+      "category": "retrieval_tasks",
+      "input": "Mere pending tasks batao",
+      "expected_route": "retrieve",
+      "expected_domain": "tasks",
+      "expected_status_filter": "pending",
+      "is_read_only": true
+    },
+    {
+      "id": "enh_ret_03",
+      "category": "retrieval_reminders",
+      "input": "Aaj ke reminders dikhao",
+      "expected_route": "retrieve",
+      "expected_domain": "reminders",
+      "expected_date_scope": "today",
+      "is_read_only": true
+    },
+    {
+      "id": "enh_ret_04",
+      "category": "retrieval_drafts",
+      "input": "Aman ke liye WhatsApp draft kya banaya tha?",
+      "expected_route": "retrieve",
+      "expected_domain": "drafts",
+      "expected_channel_filter": "whatsapp",
+      "is_read_only": true
+    },
+    {
+      "id": "enh_ret_05",
+      "category": "retrieval_history",
+      "input": "Abhi kya kiya? Last plan ka result kya tha?",
+      "expected_route": "retrieve",
+      "expected_domain": "history",
+      "is_read_only": true
+    },
+    {
+      "id": "enh_brief_01",
+      "category": "daily_briefing",
+      "input": "Aaj ka briefing",
+      "expected_route": "briefing",
+      "is_read_only": true
+    },
+    {
+      "id": "enh_va_01",
+      "category": "voice_confirmation_routing",
+      "input": "Plan approve karo",
+      "requires_active_plan": true,
+      "expected_route": "voice_auth",
+      "expected_decision": "approve_all"
+    },
+    {
+      "id": "enh_va_02",
+      "category": "voice_confirmation_routing",
+      "input": "Execute approved actions",
+      "requires_active_plan": true,
+      "expected_route": "voice_auth",
+      "expected_decision": "execute_plan"
+    },
+    {
+      "id": "enh_va_03",
+      "category": "voice_confirmation_routing",
+      "input": "Is reminder ko reject karo",
+      "requires_active_plan": true,
+      "expected_route": "voice_auth",
+      "expected_decision": "reject_action"
+    },
+    {
+      "id": "enh_va_04",
+      "category": "voice_confirmation_routing",
+      "input": "Abhi execute mat karo",
+      "requires_active_plan": true,
+      "expected_route": "voice_auth",
+      "expected_decision": "defer_execute"
+    },
+    {
+      "id": "enh_va_05",
+      "category": "voice_confirmation_routing",
+      "input": "Plan phir se padho",
+      "requires_active_plan": true,
+      "expected_route": "voice_auth",
+      "expected_decision": "read_again"
+    },
+    {
+      "id": "enh_va_06",
+      "category": "voice_confirmation_routing",
+      "input": "Plan cancel karo",
+      "requires_active_plan": true,
+      "expected_route": "voice_auth",
+      "expected_decision": "cancel_plan"
+    },
+    {
+      "id": "enh_va_07",
+      "category": "voice_confirmation_guard",
+      "input": "yes",
+      "requires_active_plan": true,
+      "explicit_confirmation_context": false,
+      "expected_route": "voice_auth",
+      "expected_decision": "rejected",
+      "expect_rejection": true
+    },
+    {
+      "id": "enh_va_08",
+      "category": "voice_confirmation_guard",
+      "input": "Approve and execute the plan",
+      "requires_active_plan": true,
+      "expected_route": "voice_auth",
+      "expected_decision": "rejected",
+      "expect_rejection": true
+    },
+    {
+      "id": "enh_alias_01",
+      "category": "alias_resolution",
+      "input": "Maa ko WhatsApp par bata do ki main aa raha hoon",
+      "expected_route": "plan_or_correction",
+      "expected_actions": ["whatsapp_prepare"],
+      "expected_contact_name": "Sunita Verma"
+    },
+    {
+      "id": "enh_alias_02",
+      "category": "alias_resolution",
+      "input": "Doctor ko email draft bana do regarding blood test",
+      "expected_route": "plan_or_correction",
+      "expected_actions": ["email_draft"],
+      "expected_contact_name": "Dr. Meera Nair"
+    },
+    {
+      "id": "enh_tpl_01",
+      "category": "template_invocation",
+      "template_name": "Evening Medicine",
+      "template_command": "Remind me tomorrow at 8 PM to take medicine",
+      "expected_actions": ["reminder_create"],
+      "expected_status": "awaiting_approval"
+    },
+    {
+      "id": "enh_edit_01",
+      "category": "record_editing",
+      "input": "reopen task Buy Medicines",
+      "expected_route": "record_edit",
+      "expected_edit_type": "task_reopen"
+    },
+    {
+      "id": "enh_edit_02",
+      "category": "record_editing",
+      "input": "rename task Buy Medicines to Buy Prescription Medicines",
+      "expected_route": "record_edit",
+      "expected_edit_type": "task_rename"
+    },
+    {
+      "id": "enh_edit_03",
+      "category": "record_editing",
+      "input": "reschedule my eye checkup appointment to tomorrow 4 PM",
+      "expected_route": "record_edit",
+      "expected_edit_type": "calendar_reschedule"
+    },
+    {
+      "id": "enh_edit_04",
+      "category": "record_editing",
+      "input": "reschedule reminder Eye Checkup to tomorrow 3 PM",
+      "expected_route": "record_edit",
+      "expected_edit_type": "reminder_reschedule"
+    },
+    {
+      "id": "enh_edit_05",
+      "category": "record_editing",
+      "input": "cancel reminder Eye Checkup",
+      "expected_route": "record_edit",
+      "expected_edit_type": "reminder_cancel"
+    },
+    {
+      "id": "enh_conf_01",
+      "category": "conflict_detection",
+      "input": "Tomorrow 10:30 AM Vendor Sync meeting add karo",
+      "expected_route": "plan_or_correction",
+      "expected_actions": ["calendar_create_event"],
+      "expect_conflict": true
+    },
+    {
+      "id": "enh_undo_01",
+      "category": "undo_routing_and_execution",
+      "input": "undo last task",
+      "expected_route": "undo",
+      "expected_undo_target": "task",
+      "is_read_only": true
+    },
+    {
+      "id": "enh_undo_02",
+      "category": "undo_execution_calendar",
+      "input": "undo last calendar event",
+      "expected_route": "undo",
+      "expected_undo_target": "calendar_event",
+      "verify_bounded_undo": true
+    }
+  ]
+}

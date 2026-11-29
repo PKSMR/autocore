@@ -1,7 +1,51 @@
 import { RefreshCw } from "lucide-react";
 import { Alert, Button } from "../../components/ui";
 import { useCapabilities } from "../../context/CapabilitiesContext";
+import { useHomeText } from "./homeLabels";
 import styles from "./CapabilityNotice.module.css";
+
+function localizeCapabilityHeadline(
+  rawHeadline: string,
+  t: (k: string) => string,
+  uiLanguage: "en" | "hi",
+): string {
+  if (uiLanguage === "en") return rawHeadline;
+  switch (rawHeadline) {
+    case "Demo access required":
+      return t("status.demoRequiredTitle");
+    case "Checking AutoCore availability...":
+      return t("status.checkingTitle");
+    case "Backend unavailable":
+      return t("status.backendUnavailable");
+    case "Voice & typing ready":
+      return t("status.voiceAndTypingReady");
+    case "Voice & text rules ready":
+      return t("status.voiceAndTextRulesReady");
+    case "Voice recognition preparing — typing works now":
+      return t("status.voicePreparing");
+    case "Ready for typing & Wispr Flow dictation":
+      return t("status.typingOnlyHeadline");
+    case "Command understanding unavailable":
+      return t("status.interpreterUnavailable");
+    default:
+      return rawHeadline;
+  }
+}
+
+function localizeCapabilityDetail(
+  rawDetail: string,
+  t: (k: string) => string,
+  uiLanguage: "en" | "hi",
+): string {
+  if (uiLanguage === "en") return rawDetail;
+  if (rawDetail.startsWith("Protected demo mode is active")) return t("status.demoRequiredDetail");
+  if (rawDetail.startsWith("Connecting to the local AutoCore service")) return t("status.checkingDetail");
+  if (rawDetail.startsWith("The AutoCore backend is not reachable")) return t("status.backendUnavailableDetail");
+  if (rawDetail.startsWith("Local speech recognition and language understanding")) return t("status.voiceAndTypingDetail");
+  if (rawDetail.startsWith("Local speech recognition is ready. Built-in")) return t("status.voiceRulesDetail");
+  if (rawDetail.startsWith("Voice recording is unavailable on this device")) return t("status.typingOnlyDetail");
+  return rawDetail;
+}
 
 export function CapabilityNotice() {
   const {
@@ -14,6 +58,10 @@ export function CapabilityNotice() {
     statusDetail,
     refresh,
   } = useCapabilities();
+  const { t, tx, uiLanguage } = useHomeText();
+
+  const headline = localizeCapabilityHeadline(statusHeadline, t, uiLanguage);
+  const detail = localizeCapabilityDetail(statusDetail, t, uiLanguage);
 
   const needsProminentNotice =
     backendStatus !== "available" ||
@@ -23,27 +71,31 @@ export function CapabilityNotice() {
 
   if (!needsProminentNotice && capabilities) {
     return (
-      <section className={styles.compactStrip} aria-label="System details">
+      <section className={styles.compactStrip} aria-label={tx("extra.systemDetails")}>
         <details className={styles.details}>
           <summary className={styles.summary}>
             <span>
-              {statusHeadline} — Technical model details
+              {headline} — {tx("extra.technicalModelDetails")}
             </span>
           </summary>
           <div className={styles.compactBody}>
-            <p className={styles.compactLead}>{statusDetail}</p>
+            <p className={styles.compactLead}>{detail}</p>
             <ul className={styles.detailList}>
               <li>
-                Speech (STT): {capabilities.stt.name} — {capabilities.stt.state}
+                {tx("extra.speechSttLabel")}: {capabilities.stt.name} — {capabilities.stt.state}
               </li>
               <li>
-                Language model (LLM): {capabilities.llm.name} — {capabilities.llm.state}
+                {tx("extra.llmLabel")}: {capabilities.llm.name} — {capabilities.llm.state}
               </li>
               <li>
-                Built-in text rules:{" "}
-                {capabilities.deterministic_fallback_available ? "available" : "unavailable"}
+                {tx("extra.rulesLabel")}:{" "}
+                {capabilities.deterministic_fallback_available
+                  ? tx("extra.available")
+                  : tx("extra.unavailable")}
               </li>
-              <li>Default timezone: {capabilities.default_timezone}</li>
+              <li>
+                {tx("extra.defaultTimezoneLabel")}: {capabilities.default_timezone}
+              </li>
             </ul>
             <Button
               variant="secondary"
@@ -51,7 +103,7 @@ export function CapabilityNotice() {
               loading={loading}
               leadingIcon={<RefreshCw size={16} />}
             >
-              Refresh status
+              {tx("extra.refreshStatus")}
             </Button>
           </div>
         </details>
@@ -71,7 +123,7 @@ export function CapabilityNotice() {
   return (
     <Alert
       variant={variant}
-      title={statusHeadline}
+      title={headline}
       actions={
         <Button
           variant="secondary"
@@ -79,26 +131,30 @@ export function CapabilityNotice() {
           loading={loading}
           leadingIcon={<RefreshCw size={16} />}
         >
-          {backendStatus === "unavailable" ? "Retry connection" : "Refresh status"}
+          {backendStatus === "unavailable" ? t("status.retryConnection") : tx("extra.refreshStatus")}
         </Button>
       }
     >
-      <div>{statusDetail}</div>
+      <div>{detail}</div>
       {capabilities && (
         <details className={styles.details}>
-          <summary className={styles.summary}>Technical model details</summary>
+          <summary className={styles.summary}>{tx("extra.technicalModelDetails")}</summary>
           <ul className={styles.detailList}>
             <li>
-              Speech (STT): {capabilities.stt.name} — {capabilities.stt.state}
+              {tx("extra.speechSttLabel")}: {capabilities.stt.name} — {capabilities.stt.state}
             </li>
             <li>
-              Language model (LLM): {capabilities.llm.name} — {capabilities.llm.state}
+              {tx("extra.llmLabel")}: {capabilities.llm.name} — {capabilities.llm.state}
             </li>
             <li>
-              Built-in text rules:{" "}
-              {capabilities.deterministic_fallback_available ? "available" : "unavailable"}
+              {tx("extra.rulesLabel")}:{" "}
+              {capabilities.deterministic_fallback_available
+                ? tx("extra.available")
+                : tx("extra.unavailable")}
             </li>
-            <li>Default timezone: {capabilities.default_timezone}</li>
+            <li>
+              {tx("extra.defaultTimezoneLabel")}: {capabilities.default_timezone}
+            </li>
           </ul>
         </details>
       )}

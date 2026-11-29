@@ -59,11 +59,20 @@ class Settings(BaseSettings):
     # Resource & Security Bounds
     max_audio_bytes: int = 10 * 1024 * 1024  # 10 MB
     max_audio_seconds: int = 60
+    stt_max_concurrent_transcriptions: int = 1
+    stt_timeout_seconds: float = 30.0
+    stt_max_upload_parts: int = 5
+    llm_max_concurrent_interpretations: int = 8
     max_command_chars: int = 1000
     max_actions_per_plan: int = 10
     max_retry_attempts: int = 2
     rate_limit_per_minute: int = 120
+    demo_auth_rate_limit_per_minute: int = 10
+    demo_session_ttl_seconds: int = 8 * 3600
+    confirmation_ttl_seconds: int = Field(default=300, ge=1)
+    protected_demo_mode: bool = False
     trusted_proxy_headers: bool = False
+    trusted_proxy_ips: str = ""
     demo_access_token: str = Field(default="", repr=False)
     default_event_duration_minutes: int = 60
 
@@ -76,6 +85,10 @@ class Settings(BaseSettings):
         return [o.strip() for o in self.allowed_origins.split(",") if o.strip()]
 
     @property
+    def trusted_proxies(self) -> set[str]:
+        return {p.strip() for p in self.trusted_proxy_ips.split(",") if p.strip()}
+
+    @property
     def sqlite_path(self) -> Path | None:
         if self.database_url.startswith("sqlite:///"):
             raw = self.database_url.removeprefix("sqlite:///")
@@ -83,6 +96,21 @@ class Settings(BaseSettings):
                 return None
             return Path(raw)
         return None
+
+
+def validate_runtime_security(settings: Settings) -> None:
+    """Fail closed when protected demo or production settings are unsafe or incomplete."""
+    if settings.protected_demo_mode:
+        if not (settings.demo_access_token or "").strip():
+            raise ValueError(
+                "protected_demo_mode=True requires a non-empty AUTOCORE_DEMO_ACCESS_TOKEN."
+            )
+        if settings.expose_diagnostics:
+            raise ValueError(
+                "protected_demo_mode=True cannot run with expose_diagnostics=True."
+            )
+    if settings.env == "production" and settings.expose_diagnostics:
+        raise ValueError("Production mode cannot run with expose_diagnostics=True.")
 
 
 @lru_cache(maxsize=1)

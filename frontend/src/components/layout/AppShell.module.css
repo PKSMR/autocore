@@ -237,6 +237,79 @@
   flex-wrap: wrap;
 }
 
+.quickGroup {
+  display: inline-flex;
+  align-items: center;
+  border: var(--border-width) solid var(--control-border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  background-color: var(--canvas);
+}
+
+.quickButton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: max(44px, var(--target-min));
+  min-width: 44px;
+  padding: 0 var(--space-3);
+  border: none;
+  background-color: var(--canvas);
+  color: var(--ink);
+  font-size: var(--text-meta);
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.quickButton + .quickButton {
+  border-left: var(--border-width) solid var(--control-border);
+}
+
+.quickButton:hover {
+  background-color: var(--surface-quiet);
+}
+
+.quickButton:focus-visible {
+  outline: var(--focus-width) solid var(--focus-ring-light);
+  outline-offset: calc(-1 * var(--focus-width));
+}
+
+.guidedButton {
+  border: var(--border-width) solid var(--control-border);
+  border-radius: var(--radius-md);
+}
+
+.quickButtonActive {
+  background-color: var(--action);
+  color: var(--ink);
+}
+
+.quickButtonActive:hover {
+  background-color: var(--action-hover);
+}
+
+.pwaBannerRegion {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--workspace-padding-mobile) 0;
+}
+
+@media (min-width: 768px) {
+  .pwaBannerRegion {
+    padding: var(--space-3) var(--space-6) 0;
+  }
+}
+
+@media (min-width: 1024px) {
+  .pwaBannerRegion {
+    padding: var(--space-3) var(--workspace-padding-desktop) 0;
+  }
+}
+
 /* Main content canvas */
 .main {
   flex: 1;

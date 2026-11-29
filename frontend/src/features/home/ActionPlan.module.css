@@ -21,3 +21,76 @@
   justify-content: flex-end;
   gap: var(--space-3);
 }
+
+.guidedCard {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding: var(--card-padding);
+  background-color: var(--surface);
+  border: 2px solid var(--action-strong);
+  border-radius: var(--radius-card);
+}
+
+.guidedHeader {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.guidedTitle {
+  margin: 0;
+  font-size: var(--text-heading);
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.guidedSteps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.guidedStepChip {
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: var(--border-width) solid var(--border);
+  background-color: var(--canvas);
+  font-size: var(--text-meta);
+  font-weight: 500;
+  color: var(--ink-soft);
+}
+
+.guidedStepCurrent {
+  background-color: var(--action);
+  border-color: var(--border-strong);
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.guidedStepDone {
+  background-color: var(--chip);
+  border-color: var(--action-strong);
+  color: var(--ink);
+}
+
+.guidedSummaryBox {
+  padding: var(--space-3);
+  background-color: var(--canvas);
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-body);
+  color: var(--ink);
+}
+
+.guidedNavRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+}

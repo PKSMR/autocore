@@ -1,0 +1,95 @@
+{
+  "release_name": "Operation Omega",
+  "branch": "release/omega",
+  "base_commit": "cfbc54187936f23e23e0bff115b12d7520135e99",
+  "verified_code_head": "b4297ff",
+  "date": "2026-11-28",
+  "verdict": "CONDITIONAL_GO",
+  "mode": "keyless_local_first",
+  "backend_tests": {
+    "command": "pytest -q -W error::sqlalchemy.exc.SAWarning",
+    "passed": 165,
+    "failed": 0,
+    "duration_seconds": 21.56,
+    "portable_audit_suite_baseline": {
+      "passed": 26,
+      "duration_seconds": 6.54
+    }
+  },
+  "frontend_checks": {
+    "typecheck_errors": 0,
+    "vitest_files": 15,
+    "vitest_passed": 102,
+    "vitest_total": 102,
+    "vite_build_seconds": 3.41,
+    "npm_audit_vulnerabilities": 0,
+    "npm_audit_prod_vulnerabilities": 0
+  },
+  "dependency_and_model_audits": {
+    "pip_check_ok": true,
+    "pip_audit_vulnerabilities": 0,
+    "models_verified_sha256": "6/6",
+    "sqlite_backup_restore_status": "ok"
+  },
+  "playwright_e2e_and_axe": {
+    "chromium_open": {"passed": 3, "skipped": 1, "axe_violations": 0, "duration_seconds": 24.0},
+    "chromium_protected_demo": {"passed": 1, "skipped": 1, "axe_violations": 0, "duration_seconds": 1.8},
+    "edge": {"passed": 3, "skipped": 1, "axe_violations": 0, "duration_seconds": 20.4},
+    "webkit": {"passed": 3, "skipped": 1, "axe_violations": 0, "duration_seconds": 25.7},
+    "firefox_note": "firefox-1572 crashes on newPage() on Windows host; Linux CI runs functional E2E with PLAYWRIGHT_SKIP_AXE_ON_FIREFOX=1 due to upstream @axe-core/playwright runPartial/frame.evaluate tab crash."
+  },
+  "docker_compose": {
+    "config_ok": true,
+    "local_llm_config_ok": true,
+    "build_ok": true,
+    "health_200": true,
+    "ready_200": true,
+    "spa_200": true,
+    "manifest_200": true,
+    "restart_persistence_verified": true,
+    "down_v_cleanup_ok": true,
+    "arm64_runtime_tested": false
+  },
+  "ai_benchmarks": {
+    "eval110": {"cases": 110, "deterministic": 110, "raw_lfm3": 74, "guarded_hybrid": 110, "fast_hybrid": 110},
+    "frozen_116": {"cases": 116, "deterministic": 115, "raw_lfm3": 91, "guarded_hybrid": 115, "fast_hybrid": 115},
+    "regression_64": {"cases": 64, "deterministic": 64, "raw_lfm3": 46, "guarded_hybrid": 61, "fast_hybrid": 63},
+    "holdout_v2_48": {
+      "classification": "EXPOSED_REGRESSION_SET",
+      "cases": 48,
+      "deterministic": 48,
+      "raw_lfm3": 34,
+      "guarded_hybrid": 47,
+      "fast_hybrid": 47
+    },
+    "omega_enhancement_eval": {
+      "cases": 29,
+      "deterministic_at_9af0f0b": 27,
+      "note": "2 misses (date_scope='recent') fixed in 5c88ea9; full 29-case runner not re-executed after 5c88ea9."
+    },
+    "unseen_eval_starter": {"passed": 3, "total": 4}
+  },
+  "performance_ms": {
+    "cold_app_startup_p50": 1367.78,
+    "warm_app_startup_p50": 321.78,
+    "deterministic_route_plan_p50": 22.77,
+    "personal_data_retrieval_p50": 20.14,
+    "clarification_roundtrip_p50": 79.77,
+    "approval_p50": 35.43,
+    "execution_p50": 52.73,
+    "undo_p50": 24.37,
+    "lfm3_planning_p50": 4643.52,
+    "speech_decode_transcribe_p50": 2196.47,
+    "health_while_inference_and_speech_p50": 4.52,
+    "health_polls_all_200": true
+  },
+  "pending_physical_qa": [
+    "30_human_audio_recordings",
+    "aryan_50_case_blind_eval",
+    "physical_wispr_flow_dictation",
+    "physical_browser_mic_capture",
+    "physical_nvda_and_voiceover",
+    "physical_pwa_install",
+    "native_arm64_runtime"
+  ]
+}

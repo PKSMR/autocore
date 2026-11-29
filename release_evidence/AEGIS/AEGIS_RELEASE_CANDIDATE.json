@@ -1,0 +1,108 @@
+{
+  "release_name": "Operation Aegis",
+  "branch": "release/aegis",
+  "baseline_omega_commit": "bd897eabe495297197add0f98e0de1f76ce7c2dc",
+  "verified_code_head": "9e17201",
+  "date": "2026-11-29",
+  "verdict": "CONDITIONAL_GO",
+  "alembic_head": "0003_aegis_confirmations_and_sessions",
+  "backend_tests": {
+    "pytest_command": "pytest -q -W error::sqlalchemy.exc.SAWarning",
+    "passed": 198,
+    "failed": 0,
+    "skipped": 0,
+    "coverage_pct": 83,
+    "statements_total": 8660,
+    "aegis_new_tests": 33,
+    "ruff_ci_critical_errors": 0,
+    "ruff_app_and_aegis_efw_errors": 0
+  },
+  "frontend_checks": {
+    "typecheck_errors": 0,
+    "vitest_files": 16,
+    "vitest_passed": 108,
+    "vitest_total": 108,
+    "aegis_safety_tests": 5,
+    "vite_build_seconds": 7.78,
+    "npm_audit_prod_vulnerabilities": 0
+  },
+  "dependency_and_tool_checks": {
+    "pip_check_ok": true,
+    "pip_audit_local_venv_installed": false,
+    "models_verified_sha256": "6/6",
+    "sqlite_wal_backup_restore_status": "ok",
+    "sqlite_wal_restored_revision": "0003_aegis_confirmations_and_sessions"
+  },
+  "playwright_e2e_and_axe": {
+    "chromium_open": {"passed": 3, "skipped": 1, "axe_violations": 0, "specs": ["omegaStageBAcceptance", "releaseVerification", "zz_meridiemClarification"]},
+    "chromium_protected_demo": {"passed": 1, "skipped": 1, "axe_violations": 0, "duration_seconds": 1.8},
+    "edge_open": {"passed": 1, "skipped": 1, "axe_violations": 0, "duration_seconds": 12.9},
+    "edge_protected_demo": {"passed": 1, "skipped": 1, "axe_violations": 0, "duration_seconds": 2.5},
+    "webkit_open": {"passed": 1, "skipped": 1, "axe_violations": 0, "duration_seconds": 22.1},
+    "webkit_protected_demo": {"passed": 1, "skipped": 1, "axe_violations": 0, "duration_seconds": 3.2},
+    "firefox_note": "Playwright firefox-1572 on Windows crashes on browserContext.newPage() (Target crashed) even on minimal HTML."
+  },
+  "docker_compose": {
+    "protected_missing_token_rejected": true,
+    "protected_build_ok": true,
+    "protected_internal_network": true,
+    "protected_diagnostics_404": true,
+    "protected_pwa_200_vs_api_401": true,
+    "protected_trusted_proxy_secure_cookie": true,
+    "protected_untrusted_proxy_ignored": true,
+    "protected_restart_session_persistence": true,
+    "protected_logout_durable_revocation": true,
+    "ordinary_zero_secret_ok": true,
+    "arm64_runtime_tested": false
+  },
+  "ai_benchmarks_live_port_8089": {
+    "eval110": {
+      "cases": 110,
+      "deterministic": {"intent_pct": 100.0, "plan_pct": 100.0, "complete_pct": 90.91},
+      "raw_lfm3": {"intent_pct": 66.36, "plan_pct": 66.36, "complete_pct": 60.0, "rescued": 1, "degraded": 35},
+      "guarded_hybrid": {"intent_pct": 100.0, "plan_pct": 100.0, "complete_pct": 90.91, "degraded": 0},
+      "fast_hybrid": {"intent_pct": 100.0, "plan_pct": 100.0, "complete_pct": 90.91, "degraded": 0}
+    },
+    "frozen_116": {
+      "classification": "FROZEN_BENCHMARK",
+      "cases": 116,
+      "deterministic": {"intent_pct": 99.14, "plan_pct": 79.31, "complete_pct": 67.24},
+      "raw_lfm3": {"intent_pct": 78.45, "plan_pct": 54.31, "complete_pct": 45.69, "degraded": 25},
+      "guarded_hybrid": {"intent_pct": 99.14, "plan_pct": 79.31, "complete_pct": 67.24, "degraded": 0},
+      "fast_hybrid": {"intent_pct": 99.14, "plan_pct": 79.31, "complete_pct": 67.24, "degraded": 0}
+    },
+    "regression_64": {
+      "classification": "RETIRED_REGRESSION_SET",
+      "cases": 64,
+      "deterministic": {"intent_pct": 100.0, "plan_pct": 71.88, "complete_pct": 65.62},
+      "raw_lfm3": {"intent_pct": 71.88, "plan_pct": 46.88, "complete_pct": 42.19, "rescued": 4, "degraded": 19},
+      "guarded_hybrid": {"intent_pct": 100.0, "plan_pct": 70.31, "complete_pct": 64.06, "degraded": 1},
+      "fast_hybrid": {"intent_pct": 100.0, "plan_pct": 70.31, "complete_pct": 64.06, "degraded": 1}
+    },
+    "holdout_v2_48": {
+      "classification": "EXPOSED_REGRESSION_SET",
+      "cases": 48,
+      "deterministic": {"intent_pct": 97.92, "plan_pct": 75.0, "complete_pct": 64.58},
+      "raw_lfm3": {"intent_pct": 70.83, "plan_pct": 52.08, "complete_pct": 43.75, "degraded": 10},
+      "guarded_hybrid": {"intent_pct": 97.92, "plan_pct": 75.0, "complete_pct": 64.58, "degraded": 0},
+      "fast_hybrid": {"intent_pct": 97.92, "plan_pct": 75.0, "complete_pct": 64.58, "degraded": 0}
+    },
+    "omega_enhancement_eval": {"cases": 29, "deterministic_passed": 29, "median_ms": 43.61},
+    "unseen_eval_template_starter": {"cases": 4, "complete_passed": 4, "intent_pct": 100.0, "side_effect_pct": 100.0}
+  },
+  "adversarial_final_review": {
+    "reviewer": "aegis-reviewer",
+    "vectors_passed": 10,
+    "vectors_total": 10,
+    "defect_found_and_fixed": "27aee4c (eval_omega_suite.py + omega_enhancement_eval.json 2-step confirmation alignment)"
+  },
+  "pending_physical_qa": [
+    "30_human_audio_recordings",
+    "aryan_50_case_blind_eval",
+    "physical_wispr_flow_dictation",
+    "physical_browser_mic_capture",
+    "physical_nvda_voiceover_screen_readers",
+    "physical_pwa_install",
+    "native_arm64_vm_runtime"
+  ]
+}

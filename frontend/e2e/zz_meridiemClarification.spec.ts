@@ -5,7 +5,8 @@ test.describe("AM/PM Meridiem Clarification Regression (Browser E2E)", () => {
     page,
     request,
   }) => {
-    await request.post("/api/v1/contacts/seed-demo");
+    const seedRes = await request.post("/api/v1/contacts/seed-demo");
+    expect(seedRes.ok()).toBe(true);
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto("/#/home");
     await expect(page.getByRole("heading", { level: 1, name: "YOUR VOICE. YOUR CONTROL." })).toBeVisible();

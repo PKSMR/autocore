@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
 import type { ApiError } from "../../api/client";
 import { Alert, Button, Dialog, TextArea, TextField } from "../../components/ui";
-import type { ActionItem } from "../../types/autocore";
+import type { ActionItem, ExtendedActionItem } from "../../types/autocore";
 import { parseUtcDate } from "../../utils/planDiff";
 import { dateTimeLocalToUtcIso, toDateTimeLocalValue } from "../../utils/timezoneInput";
+import { useHomeText } from "./homeLabels";
 import styles from "./ActionEditDialog.module.css";
 
 export interface ActionEditDialogProps {
@@ -43,6 +44,8 @@ export function ActionEditDialog({
   onClose,
   onSave,
 }: ActionEditDialogProps) {
+  const { t, tx } = useHomeText();
+
   const [title, setTitle] = useState("");
   const [dateTimeLocal, setDateTimeLocal] = useState("");
   const [durationMinutes, setDurationMinutes] = useState("60");
@@ -61,56 +64,78 @@ export function ActionEditDialog({
     if (!action) return;
     setValidationError(null);
     setFieldErrors({});
+    const ext = action as ExtendedActionItem;
 
-    switch (action.action_type) {
+    switch (ext.action_type) {
       case "calendar_create_event":
-        setTitle(action.params.title);
+        setTitle(ext.params.title);
         setDateTimeLocal(
-          toDateTimeLocalValue(action.params.start_at_utc, action.params.timezone ?? timezone),
+          toDateTimeLocalValue(ext.params.start_at_utc, ext.params.timezone ?? timezone),
         );
-        setDurationMinutes(String(action.params.duration_minutes ?? 60));
-        setLocation(action.params.location ?? "");
-        setDescription(action.params.description ?? "");
+        setDurationMinutes(String(ext.params.duration_minutes ?? 60));
+        setLocation(ext.params.location ?? "");
+        setDescription(ext.params.description ?? "");
+        break;
+      case "calendar_reschedule":
+        setTitle(ext.params.event_title_query ?? "");
+        setDateTimeLocal(
+          toDateTimeLocalValue(ext.params.new_start_at_utc, ext.params.timezone ?? timezone),
+        );
+        setDurationMinutes(String(ext.params.duration_minutes ?? 60));
         break;
       case "calendar_export_ics":
-        setTitle(action.params.title ?? "");
+        setTitle(ext.params.title ?? "");
         break;
       case "task_create":
-        setTitle(action.params.title);
+        setTitle(ext.params.title);
         setDateTimeLocal(
-          toDateTimeLocalValue(action.params.due_at_utc, action.params.timezone ?? timezone),
+          toDateTimeLocalValue(ext.params.due_at_utc, ext.params.timezone ?? timezone),
         );
-        setDescription(action.params.description ?? "");
+        setDescription(ext.params.description ?? "");
         break;
       case "task_complete":
-        setTitle(action.params.task_title_query ?? "");
+      case "task_reopen":
+        setTitle(ext.params.task_title_query ?? "");
+        break;
+      case "task_rename":
+        setTitle(ext.params.new_title ?? "");
         break;
       case "reminder_create":
-        setTitle(action.params.title);
+        setTitle(ext.params.title);
         setDateTimeLocal(
-          toDateTimeLocalValue(action.params.remind_at_utc, action.params.timezone ?? timezone),
+          toDateTimeLocalValue(ext.params.remind_at_utc, ext.params.timezone ?? timezone),
         );
         setOffsetMinutes(
-          action.params.offset_minutes !== null && action.params.offset_minutes !== undefined
-            ? String(action.params.offset_minutes)
+          ext.params.offset_minutes !== null && ext.params.offset_minutes !== undefined
+            ? String(ext.params.offset_minutes)
             : "",
         );
         break;
+      case "reminder_reschedule":
+        setTitle(ext.params.reminder_title_query ?? "");
+        setDateTimeLocal(
+          toDateTimeLocalValue(ext.params.new_remind_at_utc, ext.params.timezone ?? timezone),
+        );
+        break;
+      case "reminder_cancel":
+        setTitle(ext.params.reminder_title_query ?? "");
+        break;
       case "whatsapp_prepare":
-        setRecipientName(action.params.recipient_name ?? action.params.recipient_query);
-        setPhone(action.params.phone_e164 ?? "");
-        setBodyText(action.params.message);
+        setRecipientName(ext.params.recipient_name ?? ext.params.recipient_query);
+        setPhone(ext.params.phone_e164 ?? "");
+        setBodyText(ext.params.message);
         break;
       case "email_draft":
-        setRecipientName(action.params.recipient_name ?? action.params.recipient_query);
-        setEmail(action.params.recipient_email ?? "");
-        setSubject(action.params.subject);
-        setBodyText(action.params.body);
+        setRecipientName(ext.params.recipient_name ?? ext.params.recipient_query);
+        setEmail(ext.params.recipient_email ?? "");
+        setSubject(ext.params.subject);
+        setBodyText(ext.params.body);
         break;
     }
   }, [action, timezone]);
 
   if (!action) return null;
+  const ext = action as ExtendedActionItem;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -124,26 +149,26 @@ export function ActionEditDialog({
 
     let patchParams: Record<string, unknown> = {};
 
-    switch (action.action_type) {
+    switch (ext.action_type) {
       case "calendar_create_event": {
         if (!title.trim()) {
-          failField("title", "Event title is required.");
+          failField("title", tx("extra.valEventTitle"));
           return;
         }
         const dur = Number(durationMinutes);
         if (!Number.isInteger(dur) || dur < 5 || dur > 1440) {
-          failField("durationMinutes", "Duration must be between 5 and 1440 minutes.");
+          failField("durationMinutes", tx("extra.valDuration"));
           return;
         }
-        let startIso: string | null = action.params.start_at_utc ?? null;
-        let endIso: string | null = action.params.end_at_utc ?? null;
+        let startIso: string | null = ext.params.start_at_utc ?? null;
+        let endIso: string | null = ext.params.end_at_utc ?? null;
         if (dateTimeLocal) {
           const converted = dateTimeLocalToUtcIso(
             dateTimeLocal,
-            action.params.timezone ?? timezone,
+            ext.params.timezone ?? timezone,
           );
           if (!converted) {
-            failField("dateTimeLocal", "Enter a valid date and time.");
+            failField("dateTimeLocal", tx("extra.valValidDateTime"));
             return;
           }
           startIso = converted;
@@ -151,7 +176,7 @@ export function ActionEditDialog({
         } else if (startIso) {
           const startMs = parseUtcDate(startIso).getTime();
           if (Number.isNaN(startMs)) {
-            failField("dateTimeLocal", "Enter a valid date and time.");
+            failField("dateTimeLocal", tx("extra.valValidDateTime"));
             return;
           }
           endIso = new Date(startMs + dur * 60_000).toISOString();
@@ -169,20 +194,49 @@ export function ActionEditDialog({
         break;
       }
 
+      case "calendar_reschedule": {
+        const dur = Number(durationMinutes);
+        if (!Number.isInteger(dur) || dur < 5 || dur > 1440) {
+          failField("durationMinutes", tx("extra.valDuration"));
+          return;
+        }
+        let startIso: string | null = ext.params.new_start_at_utc ?? null;
+        let endIso: string | null = ext.params.new_end_at_utc ?? null;
+        if (dateTimeLocal) {
+          const converted = dateTimeLocalToUtcIso(
+            dateTimeLocal,
+            ext.params.timezone ?? timezone,
+          );
+          if (!converted) {
+            failField("dateTimeLocal", tx("extra.valValidDateTime"));
+            return;
+          }
+          startIso = converted;
+          endIso = new Date(parseUtcDate(converted).getTime() + dur * 60_000).toISOString();
+        }
+        patchParams = {
+          event_title_query: title.trim() || null,
+          new_start_at_utc: startIso,
+          new_end_at_utc: endIso,
+          duration_minutes: dur,
+        };
+        break;
+      }
+
       case "calendar_export_ics":
         patchParams = { title: title.trim() || null };
         break;
 
       case "task_create": {
         if (!title.trim()) {
-          failField("title", "Task title is required.");
+          failField("title", tx("extra.valTaskTitle"));
           return;
         }
         let dueIso: string | null = null;
         if (dateTimeLocal) {
-          dueIso = dateTimeLocalToUtcIso(dateTimeLocal, action.params.timezone ?? timezone);
+          dueIso = dateTimeLocalToUtcIso(dateTimeLocal, ext.params.timezone ?? timezone);
           if (!dueIso) {
-            failField("dateTimeLocal", "Enter a valid due date and time.");
+            failField("dateTimeLocal", tx("extra.valValidDueDate"));
             return;
           }
         }
@@ -195,27 +249,36 @@ export function ActionEditDialog({
       }
 
       case "task_complete":
-        if (!title.trim() && !action.params.task_id) {
-          failField("title", "Task name is required.");
+      case "task_reopen":
+        if (!title.trim() && !ext.params.task_id) {
+          failField("title", tx("extra.valTaskName"));
           return;
         }
         patchParams = { task_title_query: title.trim() || null };
         break;
 
-      case "reminder_create": {
+      case "task_rename":
         if (!title.trim()) {
-          failField("title", "Reminder title is required.");
+          failField("title", tx("extra.valTaskTitle"));
           return;
         }
-        const isLinked = Boolean(action.params.source_action_ref);
+        patchParams = { new_title: title.trim() };
+        break;
+
+      case "reminder_create": {
+        if (!title.trim()) {
+          failField("title", tx("extra.valReminderTitle"));
+          return;
+        }
+        const isLinked = Boolean(ext.params.source_action_ref);
         if (isLinked) {
           if (offsetMinutes.trim() === "") {
-            failField("offsetMinutes", "Enter minutes before the linked event (0–10080).");
+            failField("offsetMinutes", tx("extra.valOffsetEmpty"));
             return;
           }
           const off = Number(offsetMinutes);
           if (!Number.isInteger(off) || off < 0 || off > 10080) {
-            failField("offsetMinutes", "Reminder offset must be between 0 and 10080 minutes.");
+            failField("offsetMinutes", tx("extra.valOffsetRange"));
             return;
           }
           patchParams = {
@@ -226,15 +289,15 @@ export function ActionEditDialog({
           };
         } else {
           if (!dateTimeLocal) {
-            failField("dateTimeLocal", "Please choose a reminder date and time.");
+            failField("dateTimeLocal", tx("extra.valChooseReminderTime"));
             return;
           }
           const remIso = dateTimeLocalToUtcIso(
             dateTimeLocal,
-            action.params.timezone ?? timezone,
+            ext.params.timezone ?? timezone,
           );
           if (!remIso) {
-            failField("dateTimeLocal", "Enter a valid reminder date and time.");
+            failField("dateTimeLocal", tx("extra.valValidReminderTime"));
             return;
           }
           patchParams = {
@@ -247,13 +310,37 @@ export function ActionEditDialog({
         break;
       }
 
+      case "reminder_reschedule": {
+        if (!dateTimeLocal) {
+          failField("dateTimeLocal", tx("extra.valChooseReminderTime"));
+          return;
+        }
+        const remIso = dateTimeLocalToUtcIso(
+          dateTimeLocal,
+          ext.params.timezone ?? timezone,
+        );
+        if (!remIso) {
+          failField("dateTimeLocal", tx("extra.valValidReminderTime"));
+          return;
+        }
+        patchParams = {
+          reminder_title_query: title.trim() || null,
+          new_remind_at_utc: remIso,
+        };
+        break;
+      }
+
+      case "reminder_cancel":
+        patchParams = { reminder_title_query: title.trim() || null };
+        break;
+
       case "whatsapp_prepare": {
         if (!bodyText.trim()) {
-          failField("bodyText", "WhatsApp message text cannot be empty.");
+          failField("bodyText", tx("extra.valWaEmpty"));
           return;
         }
         if (phone.trim() && !isValidEditablePhone(phone.trim())) {
-          failField("phone", "Enter a valid international number (e.g. +919800000101) or 10-digit Indian mobile.");
+          failField("phone", tx("extra.valPhoneInvalid"));
           return;
         }
         patchParams = {
@@ -267,15 +354,15 @@ export function ActionEditDialog({
 
       case "email_draft": {
         if (!subject.trim()) {
-          failField("subject", "Email subject cannot be empty.");
+          failField("subject", tx("extra.valEmailSubject"));
           return;
         }
         if (!bodyText.trim()) {
-          failField("bodyText", "Email body cannot be empty.");
+          failField("bodyText", tx("extra.valEmailBody"));
           return;
         }
         if (email.trim() && !EMAIL_LIKE_RE.test(email.trim())) {
-          failField("email", "Enter a valid email address.");
+          failField("email", tx("extra.valEmailAddress"));
           return;
         }
         patchParams = {
@@ -297,25 +384,24 @@ export function ActionEditDialog({
       open={Boolean(action)}
       onClose={onClose}
       dismissible={!isSaving}
-      title={`Edit: ${action.human_title}`}
+      title={tx("extra.editDialogTitle", { title: action.human_title })}
     >
       <form className={styles.form} onSubmit={(e) => void handleSubmit(e)} noValidate>
         <Alert variant="info">
-          Saving edits updates the plan version and clears previous approval for this action (and
-          any linked actions).
+          {tx("extra.editDialogWarning")}
         </Alert>
 
         {serverError && (
-          <Alert variant="error" title="Could not save changes">
+          <Alert variant="error" title={tx("extra.couldNotSaveChanges")}>
             <div>{serverError.message}</div>
             {serverError.recoveryHint && <div>{serverError.recoveryHint}</div>}
           </Alert>
         )}
 
-        {action.action_type === "calendar_create_event" && (
+        {ext.action_type === "calendar_create_event" && (
           <>
             <TextField
-              label="Event title"
+              label={tx("extra.eventTitleLabel")}
               value={title}
               maxLength={200}
               required
@@ -324,14 +410,16 @@ export function ActionEditDialog({
             />
             <div className={styles.row}>
               <TextField
-                label={`Start date & time (${action.params.timezone ?? timezone})`}
+                label={tx("extra.startDateTimeLabel", {
+                  timezone: ext.params.timezone ?? timezone,
+                })}
                 type="datetime-local"
                 value={dateTimeLocal}
                 error={fieldErrors.dateTimeLocal}
                 onChange={(e) => setDateTimeLocal(e.target.value)}
               />
               <TextField
-                label="Duration (minutes)"
+                label={tx("extra.durationMinutesLabel")}
                 type="number"
                 min={5}
                 max={1440}
@@ -341,13 +429,13 @@ export function ActionEditDialog({
               />
             </div>
             <TextField
-              label="Location (optional)"
+              label={tx("extra.locationOptionalLabel")}
               value={location}
               maxLength={200}
               onChange={(e) => setLocation(e.target.value)}
             />
             <TextArea
-              label="Notes (optional)"
+              label={tx("extra.notesOptionalLabel")}
               rows={3}
               value={description}
               maxLength={2000}
@@ -356,19 +444,50 @@ export function ActionEditDialog({
           </>
         )}
 
-        {action.action_type === "calendar_export_ics" && (
+        {ext.action_type === "calendar_reschedule" && (
+          <>
+            <TextField
+              label={tx("extra.eventTitleLabel")}
+              value={title}
+              maxLength={200}
+              onChange={(e) => setTitle(e.target.value)}
+            />
+            <div className={styles.row}>
+              <TextField
+                label={tx("extra.startDateTimeLabel", {
+                  timezone: ext.params.timezone ?? timezone,
+                })}
+                type="datetime-local"
+                value={dateTimeLocal}
+                error={fieldErrors.dateTimeLocal}
+                onChange={(e) => setDateTimeLocal(e.target.value)}
+              />
+              <TextField
+                label={tx("extra.durationMinutesLabel")}
+                type="number"
+                min={5}
+                max={1440}
+                value={durationMinutes}
+                error={fieldErrors.durationMinutes}
+                onChange={(e) => setDurationMinutes(e.target.value)}
+              />
+            </div>
+          </>
+        )}
+
+        {ext.action_type === "calendar_export_ics" && (
           <TextField
-            label="Calendar export title"
+            label={tx("extra.calendarExportTitleLabel")}
             value={title}
             maxLength={200}
             onChange={(e) => setTitle(e.target.value)}
           />
         )}
 
-        {action.action_type === "task_create" && (
+        {ext.action_type === "task_create" && (
           <>
             <TextField
-              label="Task title"
+              label={tx("extra.taskTitleLabel")}
               value={title}
               maxLength={200}
               required
@@ -376,14 +495,16 @@ export function ActionEditDialog({
               onChange={(e) => setTitle(e.target.value)}
             />
             <TextField
-              label={`Due date & time (optional, ${action.params.timezone ?? timezone})`}
+              label={tx("extra.dueDateTimeLabel", {
+                timezone: ext.params.timezone ?? timezone,
+              })}
               type="datetime-local"
               value={dateTimeLocal}
               error={fieldErrors.dateTimeLocal}
               onChange={(e) => setDateTimeLocal(e.target.value)}
             />
             <TextArea
-              label="Description (optional)"
+              label={tx("extra.descriptionOptionalLabel")}
               rows={3}
               value={description}
               maxLength={2000}
@@ -392,9 +513,15 @@ export function ActionEditDialog({
           </>
         )}
 
-        {action.action_type === "task_complete" && (
+        {(ext.action_type === "task_complete" ||
+          ext.action_type === "task_reopen" ||
+          ext.action_type === "task_rename") && (
           <TextField
-            label="Task name to complete"
+            label={
+              ext.action_type === "task_rename"
+                ? tx("extra.taskTitleLabel")
+                : tx("extra.taskNameCompleteLabel")
+            }
             value={title}
             maxLength={200}
             error={fieldErrors.title}
@@ -402,30 +529,32 @@ export function ActionEditDialog({
           />
         )}
 
-        {action.action_type === "reminder_create" && (
+        {ext.action_type === "reminder_create" && (
           <>
             <TextField
-              label="Reminder title"
+              label={tx("extra.reminderTitleLabel")}
               value={title}
               maxLength={200}
               required
               error={fieldErrors.title}
               onChange={(e) => setTitle(e.target.value)}
             />
-            {action.params.source_action_ref ? (
+            {ext.params.source_action_ref ? (
               <TextField
-                label="Minutes before linked event (0–10080)"
+                label={tx("extra.minutesBeforeLinkedLabel")}
                 type="number"
                 min={0}
                 max={10080}
                 value={offsetMinutes}
                 error={fieldErrors.offsetMinutes}
-                helpText="Leave set to keep this reminder linked to the appointment time."
+                helpText={tx("extra.minutesBeforeHelp")}
                 onChange={(e) => setOffsetMinutes(e.target.value)}
               />
             ) : (
               <TextField
-                label={`Reminder date & time (${action.params.timezone ?? timezone})`}
+                label={tx("extra.reminderDateTimeLabel", {
+                  timezone: ext.params.timezone ?? timezone,
+                })}
                 type="datetime-local"
                 value={dateTimeLocal}
                 error={fieldErrors.dateTimeLocal}
@@ -435,17 +564,40 @@ export function ActionEditDialog({
           </>
         )}
 
-        {action.action_type === "whatsapp_prepare" && (
+        {(ext.action_type === "reminder_reschedule" ||
+          ext.action_type === "reminder_cancel") && (
+          <>
+            <TextField
+              label={tx("extra.reminderTitleLabel")}
+              value={title}
+              maxLength={200}
+              onChange={(e) => setTitle(e.target.value)}
+            />
+            {ext.action_type === "reminder_reschedule" && (
+              <TextField
+                label={tx("extra.reminderDateTimeLabel", {
+                  timezone: ext.params.timezone ?? timezone,
+                })}
+                type="datetime-local"
+                value={dateTimeLocal}
+                error={fieldErrors.dateTimeLocal}
+                onChange={(e) => setDateTimeLocal(e.target.value)}
+              />
+            )}
+          </>
+        )}
+
+        {ext.action_type === "whatsapp_prepare" && (
           <>
             <div className={styles.row}>
               <TextField
-                label="Recipient name"
+                label={tx("extra.recipientNameLabel")}
                 value={recipientName}
                 maxLength={120}
                 onChange={(e) => setRecipientName(e.target.value)}
               />
               <TextField
-                label="Phone number"
+                label={tx("extra.phoneNumberLabel")}
                 value={phone}
                 maxLength={32}
                 error={fieldErrors.phone}
@@ -454,7 +606,7 @@ export function ActionEditDialog({
               />
             </div>
             <TextArea
-              label="WhatsApp message"
+              label={tx("extra.whatsappMessageLabel")}
               rows={4}
               value={bodyText}
               maxLength={2000}
@@ -465,17 +617,17 @@ export function ActionEditDialog({
           </>
         )}
 
-        {action.action_type === "email_draft" && (
+        {ext.action_type === "email_draft" && (
           <>
             <div className={styles.row}>
               <TextField
-                label="Recipient name"
+                label={tx("extra.recipientNameLabel")}
                 value={recipientName}
                 maxLength={120}
                 onChange={(e) => setRecipientName(e.target.value)}
               />
               <TextField
-                label="Email address"
+                label={tx("extra.emailAddressLabel")}
                 type="email"
                 value={email}
                 maxLength={254}
@@ -485,7 +637,7 @@ export function ActionEditDialog({
               />
             </div>
             <TextField
-              label="Subject"
+              label={tx("extra.subjectLabel")}
               value={subject}
               maxLength={300}
               required
@@ -493,7 +645,7 @@ export function ActionEditDialog({
               onChange={(e) => setSubject(e.target.value)}
             />
             <TextArea
-              label="Email body"
+              label={tx("extra.emailBodyLabel")}
               rows={5}
               value={bodyText}
               maxLength={4000}
@@ -512,10 +664,10 @@ export function ActionEditDialog({
 
         <div className={styles.actions}>
           <Button variant="secondary" disabled={isSaving} onClick={onClose}>
-            Cancel
+            {t("common.cancel")}
           </Button>
           <Button type="submit" variant="primary" loading={isSaving}>
-            Save changes
+            {tx("extra.saveChangesBtn")}
           </Button>
         </div>
       </form>

@@ -8,6 +8,8 @@
 ```bash
 python scripts/setup_models.py --verify-only
 docker compose --profile local-llm up --build -d --wait
+# Or protected single-user demo mode:
+# AUTOCORE_DEMO_ACCESS_TOKEN=<strong-random-token> docker compose -f docker-compose.yml -f docker-compose.protected.yml --profile local-llm up --build -d --wait
 curl http://127.0.0.1:8000/api/v1/capabilities
 ```
 **Expected outcome:** All 6 model/license SHA-256 checks report `[OK]`, containers report `Healthy`, and `/api/v1/capabilities` shows `"llm": {"state": "ready"}` and `"deterministic_fallback_available": true`.
@@ -73,3 +75,7 @@ curl http://127.0.0.1:8000/api/v1/capabilities
 ## 11. Final Live Hackathon Demonstration Rehearsal
 - **Action:** Timed 3-minute end-to-end run: seed/verify synthetic demo contacts -> voice/Wispr command -> AM/PM clarification -> live contextual time shift correction + `v2` re-approval -> execution -> inspect Calendar + `.ics` download + WhatsApp handoff (`Prepared only`, never sent) -> simulate `docker compose stop llm` fallback continuity.
 - **Expected outcome:** Rehearsed in `<= 3` minutes cleanly with zero manual DB edits, zero real personal contacts/secrets visible on screen, and zero overclaimed automation.
+
+## 12. Physical Mobile / Desktop PWA Install Verification
+- **Action:** Open `http://127.0.0.1:8000/` (or HTTPS tunnel) on desktop Chrome/Edge or Android Chrome, verify `beforeinstallprompt` / **Install app** button availability, install AutoCore as a standalone PWA, launch it, and verify `/api/*` and `.ics` downloads bypass the service worker cache cleanly.
+- **Expected outcome:** Standalone window opens with AutoCore icon and offline shell notice when backend is stopped, without caching stale API responses.

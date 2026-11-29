@@ -4,8 +4,8 @@ import json
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import select, update
-from sqlalchemy.orm import Session
+from sqlalchemy import select, text, update
+from sqlalchemy.orm import Session, SessionTransactionOrigin
 
 from app.connectors.base import ConnectorExecutionResult
 from app.connectors.registry import get_connector_registry
@@ -14,7 +14,38 @@ from app.core.errors import NotFoundError, StalePlanVersionError, ValidationDoma
 from app.persistence.models import ActionRecord, ApprovalRecord, ExecutionAttempt, Plan
 from app.planning.engine import recompute_plan_states
 from app.policy.engine import evaluate_action_policy, has_valid_approval
-from app.schemas.actions import ActionStatus, ErrorClassification
+from app.schemas.actions import ActionStatus, ActionType, ErrorClassification
+
+_NON_APPROVABLE_ACTION_STATUSES = {
+    ActionStatus.COMPLETED.value,
+    ActionStatus.AWAITING_USER_ACTION.value,
+    ActionStatus.CANCELLED.value,
+    ActionStatus.EXECUTING.value,
+    ActionStatus.UNKNOWN_OUTCOME.value,
+    ActionStatus.FAILED.value,
+    ActionStatus.BLOCKED.value,
+}
+
+
+def _prepare_sqlite_write_tx(db: Session) -> bool:
+    """Acquire BEGIN IMMEDIATE on SQLite when safe, returning True if a stale read snapshot was closed."""
+    if db.get_bind().dialect.name != "sqlite":
+        return False
+    if not db.in_transaction():
+        db.execute(text("BEGIN IMMEDIATE"))
+        return False
+    trans = db.get_transaction()
+    has_pending_changes = bool(db.new or db.dirty or db.deleted)
+    if (
+        trans is not None
+        and trans.origin == SessionTransactionOrigin.AUTOBEGIN
+        and not has_pending_changes
+        and not db.in_nested_transaction()
+    ):
+        db.commit()
+        db.execute(text("BEGIN IMMEDIATE"))
+        return True
+    return False
 
 
 def record_plan_approvals(
@@ -36,13 +67,7 @@ def record_plan_approvals(
     for action in sorted(plan.actions, key=lambda x: x.execution_order):
         if target_set is not None and action.id not in target_set:
             continue
-        if action.status in {
-            ActionStatus.COMPLETED.value,
-            ActionStatus.AWAITING_USER_ACTION.value,
-            ActionStatus.CANCELLED.value,
-            ActionStatus.EXECUTING.value,
-            ActionStatus.UNKNOWN_OUTCOME.value,
-        }:
+        if action.status in _NON_APPROVABLE_ACTION_STATUSES:
             continue
 
         ev = evaluate_action_policy(db, action, actions_by_id)
@@ -50,6 +75,11 @@ def record_plan_approvals(
             raise ValidationDomainError(
                 f"Cannot approve '{action.human_title}' until clarification is resolved.",
                 details={"action_id": action.id, "missing_fields": ev.missing_fields},
+            )
+        if decision == "approved" and ev.status in {ActionStatus.BLOCKED, ActionStatus.FAILED}:
+            raise ValidationDomainError(
+                ev.blocked_reason or f"Cannot approve '{action.human_title}' while its status is '{ev.status.value}'.",
+                details={"action_id": action.id, "status": ev.status.value},
             )
 
         # Invalidate prior approvals for this action before recording new decision
@@ -116,13 +146,18 @@ def execute_plan(
     expected_plan_version: int,
     action_ids: list[str] | None = None,
 ) -> Plan:
-    """Execute approved actions in topological dependency order with atomic claim & idempotency."""
+    """Execute approved actions in topological dependency order with 2-phase crash-safe commits."""
     if plan.current_version != expected_plan_version:
         raise StalePlanVersionError(expected_plan_version, plan.current_version)
 
     target_set = set(action_ids) if action_ids is not None else None
     registry = get_connector_registry()
     settings = get_settings()
+
+    if _prepare_sqlite_write_tx(db):
+        db.refresh(plan)
+        for a in plan.actions:
+            db.refresh(a)
 
     actions_ordered = sorted(plan.actions, key=lambda x: x.execution_order)
     actions_by_id = {a.id: a for a in actions_ordered}
@@ -136,6 +171,10 @@ def execute_plan(
     for action in actions_ordered:
         if target_set is not None and action.id not in target_set:
             continue
+
+        if not db.in_transaction():
+            _prepare_sqlite_write_tx(db)
+            db.refresh(action)
 
         # Invariant 8: Never repeat already succeeded actions
         if action.status in {ActionStatus.COMPLETED.value, ActionStatus.AWAITING_USER_ACTION.value}:
@@ -205,7 +244,8 @@ def execute_plan(
             action.error_code = "UNSUPPORTED_ACTION"
             action.error_message = f"No registered connector for '{action.action_type}'."
             action.execution_claimed = False
-            db.flush()
+            recompute_plan_states(db, plan)
+            db.commit()
             continue
 
         params = json.loads(action.params_json)
@@ -215,6 +255,10 @@ def execute_plan(
         final_result: ConnectorExecutionResult | None = None
 
         for _ in range(max_attempts):
+            if not db.in_transaction():
+                _prepare_sqlite_write_tx(db)
+                db.refresh(action)
+
             action.execution_attempts += 1
             attempt = ExecutionAttempt(
                 action_id=action.id,
@@ -225,9 +269,18 @@ def execute_plan(
             )
             db.add(attempt)
             db.flush()
+            attempt_id = attempt.id
 
+            # Phase 1: Durable commit of EXECUTING claim & ExecutionAttempt(status='executing')
+            # BEFORE invoking connector.execute() so mid-execution crashes remain visible on restart.
+            db.commit()
+            db.refresh(action)
+
+            # Phase 2a: Execute connector inside SAVEPOINT so partial connector writes roll back on error.
+            _prepare_sqlite_write_tx(db)
             try:
-                res = connector.execute(db, action.id, plan.id, params, dep_payloads)
+                with db.begin_nested():
+                    res = connector.execute(db, action.id, plan.id, params, dep_payloads)
             except TimeoutError:
                 res = ConnectorExecutionResult(
                     final_status=ActionStatus.UNKNOWN_OUTCOME,
@@ -247,19 +300,23 @@ def execute_plan(
                     retryable=False,
                 )
 
-            attempt.status = res.final_status.value
-            attempt.error_classification = res.error_classification.value if res.error_classification else None
-            attempt.external_ref = res.external_ref
-            attempt.outcome_payload_json = json.dumps(res.payload) if res.payload else None
-            attempt.error_message = res.error_message
-            attempt.finished_at = datetime.now(timezone.utc)
-            db.flush()
+            # Phase 2b: Finalize attempt outcome
+            attempt_row = db.get(ExecutionAttempt, attempt_id)
+            assert attempt_row is not None
+            attempt_row.status = res.final_status.value
+            attempt_row.error_classification = res.error_classification.value if res.error_classification else None
+            attempt_row.external_ref = res.external_ref
+            attempt_row.outcome_payload_json = json.dumps(res.payload) if res.payload else None
+            attempt_row.error_message = res.error_message
+            attempt_row.finished_at = datetime.now(timezone.utc)
 
             final_result = res
             if res.final_status in {ActionStatus.COMPLETED, ActionStatus.AWAITING_USER_ACTION, ActionStatus.UNKNOWN_OUTCOME}:
                 break
             if not res.retryable or res.error_classification != ErrorClassification.TRANSIENT:
                 break
+            db.commit()
+            db.refresh(action)
 
         assert final_result is not None
         action.status = final_result.final_status.value
@@ -272,11 +329,28 @@ def execute_plan(
 
         if final_result.final_status in {ActionStatus.COMPLETED, ActionStatus.AWAITING_USER_ACTION} and final_result.payload:
             resolved_payloads[action.id] = final_result.payload
+        if (
+            final_result.final_status == ActionStatus.COMPLETED
+            and final_result.external_ref
+            and action.action_type in {
+                ActionType.TASK_COMPLETE.value,
+                ActionType.TASK_REOPEN.value,
+                ActionType.TASK_RENAME.value,
+                ActionType.CALENDAR_RESCHEDULE.value,
+                ActionType.REMINDER_RESCHEDULE.value,
+                ActionType.REMINDER_CANCEL.value,
+            }
+        ):
+            from app.services.confirmations import invalidate_undo_proposals_for_target
 
-        db.flush()
+            invalidate_undo_proposals_for_target(db, final_result.external_ref)
+
+        recompute_plan_states(db, plan)
+        db.commit()
 
     recompute_plan_states(db, plan)
-    db.flush()
+    if db.in_transaction():
+        db.commit()
     return plan
 
 

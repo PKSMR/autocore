@@ -14,7 +14,7 @@ from app.core.config import Settings
 from app.core.security import is_safe_local_or_https_url
 from app.intelligence.llm_adapter import get_intelligence_service
 from app.main import create_app, run_alembic_migrations
-from app.persistence.database import get_engine, init_engine
+from app.persistence.database import dispose_engine, get_engine, init_engine
 from app.schemas.intelligence import IntelligenceOutput, ProposedCorrection
 from app.speech.engine import detect_audio_format
 
@@ -360,4 +360,4 @@ def test_sqlite_wal_backup_and_restore_roundtrip(tmp_path: Path):
         assert len(client.get("/api/v1/tasks").json()) == 1
         got_plan = client.get(f"/api/v1/plans/{p['id']}").json()
         assert got_plan["status"] == "completed"
-    get_engine().dispose()
+    dispose_engine()

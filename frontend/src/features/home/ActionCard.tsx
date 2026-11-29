@@ -14,8 +14,10 @@ import {
   X,
 } from "lucide-react";
 import { Alert, Button, Card, StatusLabel, type StatusVariant } from "../../components/ui";
-import type { ActionItem, ActionStatus } from "../../types/autocore";
-import { formatLocalDateTime, splitChangedSegment, type ActionChangeItem } from "../../utils/planDiff";
+import { formatDateTime } from "../../i18n";
+import type { ActionExplanation, ActionItem, ActionStatus, ExtendedActionItem } from "../../types/autocore";
+import { splitChangedSegment, type ActionChangeItem } from "../../utils/planDiff";
+import { useHomeText } from "./homeLabels";
 import styles from "./ActionCard.module.css";
 
 const DEVANAGARI_RE = /[\u0900-\u097F]/;
@@ -38,21 +40,28 @@ export interface ActionCardProps {
   onRetry: (actionId: string) => void;
 }
 
-function getActionIcon(actionType: ActionItem["action_type"]): ReactNode {
+function getActionIcon(actionType: string): ReactNode {
   switch (actionType) {
     case "calendar_create_event":
+    case "calendar_reschedule":
       return <Calendar size={18} strokeWidth={2} />;
     case "calendar_export_ics":
       return <Download size={18} strokeWidth={2} />;
     case "task_create":
     case "task_complete":
+    case "task_reopen":
+    case "task_rename":
       return <CheckSquare size={18} strokeWidth={2} />;
     case "reminder_create":
+    case "reminder_reschedule":
+    case "reminder_cancel":
       return <Bell size={18} strokeWidth={2} />;
     case "whatsapp_prepare":
       return <MessageSquare size={18} strokeWidth={2} />;
     case "email_draft":
       return <Mail size={18} strokeWidth={2} />;
+    default:
+      return <CheckSquare size={18} strokeWidth={2} />;
   }
 }
 
@@ -84,6 +93,39 @@ const NON_EDITABLE_STATUSES = new Set<string>([
   "unknown_outcome",
 ]);
 
+export function pickLocalizedExplanation(
+  explanation: ActionExplanation | null | undefined,
+  uiLanguage: "en" | "hi",
+) {
+  if (!explanation) return null;
+  const pick = (base?: string, enVal?: string, hiVal?: string) =>
+    uiLanguage === "hi" ? hiVal || base || enVal || "" : enVal || base || hiVal || "";
+
+  return {
+    understood: pick(
+      explanation.understood_summary,
+      explanation.understood_summary_en,
+      explanation.understood_summary_hi,
+    ),
+    dependencies: pick(
+      explanation.dependencies_summary,
+      explanation.dependencies_summary_en,
+      explanation.dependencies_summary_hi,
+    ),
+    handoff: pick(
+      explanation.handoff_notice,
+      explanation.handoff_notice_en,
+      explanation.handoff_notice_hi,
+    ),
+    nextStep: pick(
+      explanation.next_step,
+      explanation.next_step_en,
+      explanation.next_step_hi,
+    ),
+    reversible: Boolean(explanation.reversible),
+  };
+}
+
 export function ActionCard({
   action,
   index,
@@ -101,89 +143,178 @@ export function ActionCard({
   onRemove,
   onRetry,
 }: ActionCardProps) {
+  const { t, tx, uiLanguage } = useHomeText();
+
   const details: { label: string; value: string }[] = [];
   let subjectPreview: string | null = null;
   let messagePreview: string | null = null;
 
-  switch (action.action_type) {
+  const datetimePlaceholder = tx("extra.pendingDatetimeToken");
+  const timePlaceholder = tx("extra.pendingTimeToken");
+
+  const extAction = action as ExtendedActionItem;
+
+  switch (extAction.action_type) {
     case "calendar_create_event": {
-      details.push({ label: "Event", value: action.params.title });
-      if (action.params.start_at_utc) {
+      details.push({ label: tx("extra.fieldEvent"), value: extAction.params.title });
+      if (extAction.params.start_at_utc) {
+        const tz = extAction.params.timezone ?? timezone;
         details.push({
-          label: "When",
-          value: `${formatLocalDateTime(action.params.start_at_utc, action.params.timezone ?? timezone)} (${action.params.timezone ?? timezone})`,
+          label: tx("extra.fieldWhen"),
+          value: `${formatDateTime(extAction.params.start_at_utc, uiLanguage, tz)} (${tz})`,
         });
       }
-      if (action.params.duration_minutes) {
-        details.push({ label: "Duration", value: `${action.params.duration_minutes} minutes` });
+      if (extAction.params.duration_minutes) {
+        details.push({
+          label: tx("extra.fieldDuration"),
+          value: tx("extra.minutesUnit", { minutes: extAction.params.duration_minutes }),
+        });
       }
-      if (action.params.location) {
-        details.push({ label: "Location", value: action.params.location });
+      if (extAction.params.location) {
+        details.push({ label: tx("extra.fieldLocation"), value: extAction.params.location });
+      }
+      break;
+    }
+    case "calendar_reschedule": {
+      details.push({
+        label: tx("extra.fieldEvent"),
+        value: extAction.params.event_title_query || extAction.params.event_id || extAction.human_title,
+      });
+      if (extAction.params.new_start_at_utc) {
+        const tz = extAction.params.timezone ?? timezone;
+        details.push({
+          label: tx("extra.fieldWhen"),
+          value: `${formatDateTime(extAction.params.new_start_at_utc, uiLanguage, tz)} (${tz})`,
+        });
       }
       break;
     }
     case "calendar_export_ics": {
-      if (action.params.title) {
-        details.push({ label: "Calendar export", value: action.params.title });
+      if (extAction.params.title) {
+        details.push({ label: tx("extra.fieldCalendarExport"), value: extAction.params.title });
       }
       break;
     }
     case "task_create": {
-      details.push({ label: "Task", value: action.params.title });
-      if (action.params.due_at_utc) {
+      details.push({ label: tx("extra.fieldTask"), value: extAction.params.title });
+      if (extAction.params.due_at_utc) {
         details.push({
-          label: "Due",
-          value: formatLocalDateTime(action.params.due_at_utc, action.params.timezone ?? timezone),
+          label: tx("extra.fieldDue"),
+          value: formatDateTime(
+            extAction.params.due_at_utc,
+            uiLanguage,
+            extAction.params.timezone ?? timezone,
+          ),
         });
       }
-      if (action.params.description) {
-        messagePreview = action.params.description;
+      if (extAction.params.description) {
+        messagePreview = extAction.params.description;
       }
       break;
     }
     case "task_complete": {
       details.push({
-        label: "Task to complete",
-        value: action.params.task_title_query || action.params.task_id || "Pending task",
+        label: tx("extra.fieldTaskToComplete"),
+        value:
+          extAction.params.task_title_query ||
+          extAction.params.task_id ||
+          tx("extra.pendingTaskFallback"),
+      });
+      break;
+    }
+    case "task_reopen": {
+      details.push({
+        label: tx("extra.fieldTaskToUpdate"),
+        value:
+          extAction.params.task_title_query ||
+          extAction.params.task_id ||
+          tx("extra.pendingTaskFallback"),
+      });
+      break;
+    }
+    case "task_rename": {
+      details.push({
+        label: tx("extra.fieldTaskToUpdate"),
+        value:
+          extAction.params.task_title_query ||
+          extAction.params.task_id ||
+          tx("extra.pendingTaskFallback"),
+      });
+      details.push({
+        label: tx("extra.fieldNewTitle"),
+        value: extAction.params.new_title,
       });
       break;
     }
     case "reminder_create": {
-      details.push({ label: "Reminder", value: action.params.title });
-      if (action.params.remind_at_utc) {
+      details.push({ label: tx("extra.fieldReminder"), value: extAction.params.title });
+      if (extAction.params.remind_at_utc) {
+        const tz = extAction.params.timezone ?? timezone;
         details.push({
-          label: "Remind at",
-          value: `${formatLocalDateTime(action.params.remind_at_utc, action.params.timezone ?? timezone)} (${action.params.timezone ?? timezone})`,
+          label: tx("extra.fieldRemindAt"),
+          value: `${formatDateTime(extAction.params.remind_at_utc, uiLanguage, tz)} (${tz})`,
         });
       }
-      if (action.params.offset_minutes !== null && action.params.offset_minutes !== undefined) {
-        details.push({ label: "Timing", value: `${action.params.offset_minutes} minutes before` });
+      if (extAction.params.offset_minutes !== null && extAction.params.offset_minutes !== undefined) {
+        details.push({
+          label: tx("extra.fieldTiming"),
+          value: tx("extra.minutesBeforeUnit", { minutes: extAction.params.offset_minutes }),
+        });
       }
+      break;
+    }
+    case "reminder_reschedule": {
+      details.push({
+        label: tx("extra.fieldReminder"),
+        value:
+          extAction.params.reminder_title_query ||
+          extAction.params.reminder_id ||
+          extAction.human_title,
+      });
+      if (extAction.params.new_remind_at_utc) {
+        const tz = extAction.params.timezone ?? timezone;
+        details.push({
+          label: tx("extra.fieldRemindAt"),
+          value: `${formatDateTime(extAction.params.new_remind_at_utc, uiLanguage, tz)} (${tz})`,
+        });
+      }
+      break;
+    }
+    case "reminder_cancel": {
+      details.push({
+        label: tx("extra.fieldReminder"),
+        value:
+          extAction.params.reminder_title_query ||
+          extAction.params.reminder_id ||
+          extAction.human_title,
+      });
       break;
     }
     case "whatsapp_prepare": {
-      const recipient = action.params.recipient_name || action.params.recipient_query;
+      const recipient = extAction.params.recipient_name || extAction.params.recipient_query;
       details.push({
-        label: "Recipient",
-        value: action.params.phone_e164 ? `${recipient} (${action.params.phone_e164})` : recipient,
+        label: tx("extra.fieldRecipient"),
+        value: extAction.params.phone_e164
+          ? `${recipient} (${extAction.params.phone_e164})`
+          : recipient,
       });
-      messagePreview = action.params.message
-        .replace(/\{datetime\}/g, "[date & time — pending clarification]")
-        .replace(/\{time\}/g, "[time — pending clarification]");
+      messagePreview = extAction.params.message
+        .replace(/\{datetime\}/g, datetimePlaceholder)
+        .replace(/\{time\}/g, timePlaceholder);
       break;
     }
     case "email_draft": {
-      const recipient = action.params.recipient_name || action.params.recipient_query;
+      const recipient = extAction.params.recipient_name || extAction.params.recipient_query;
       details.push({
-        label: "Recipient",
-        value: action.params.recipient_email
-          ? `${recipient} (${action.params.recipient_email})`
+        label: tx("extra.fieldRecipient"),
+        value: extAction.params.recipient_email
+          ? `${recipient} (${extAction.params.recipient_email})`
           : recipient,
       });
-      subjectPreview = action.params.subject;
-      messagePreview = action.params.body
-        .replace(/\{datetime\}/g, "[date & time — pending clarification]")
-        .replace(/\{time\}/g, "[time — pending clarification]");
+      subjectPreview = extAction.params.subject;
+      messagePreview = extAction.params.body
+        .replace(/\{datetime\}/g, datetimePlaceholder)
+        .replace(/\{time\}/g, timePlaceholder);
       break;
     }
   }
@@ -201,6 +332,10 @@ export function ActionCard({
   const canRetry = action.status === "failed";
   const isLengthyMessage = Boolean(messagePreview && messagePreview.length > 220);
 
+  const conflictEvents = Array.isArray(action.conflicts) ? action.conflicts : [];
+  const hasConflict = Boolean(action.conflict_warning || conflictEvents.length > 0);
+  const explanation = pickLocalizedExplanation(action.explanation, uiLanguage);
+
   return (
     <Card
       variant={action.status === "cancelled" ? "quiet" : "strong"}
@@ -217,7 +352,7 @@ export function ActionCard({
                 className={styles.checkbox}
                 checked={isSelected}
                 disabled={isMutating}
-                aria-label={`Select ${action.human_title}`}
+                aria-label={tx("extra.selectActionAria", { title: action.human_title })}
                 onChange={() => onToggleSelect(action.id)}
               />
             </label>
@@ -238,8 +373,8 @@ export function ActionCard({
               lang={DEVANAGARI_RE.test(action.human_description) ? "hi" : undefined}
             >
               {action.human_description
-                .replace(/\{datetime\}/g, "[date & time — pending clarification]")
-                .replace(/\{time\}/g, "[time — pending clarification]")}
+                .replace(/\{datetime\}/g, datetimePlaceholder)
+                .replace(/\{time\}/g, timePlaceholder)}
             </p>
           </div>
         </div>
@@ -248,6 +383,27 @@ export function ActionCard({
           {action.status_label}
         </StatusLabel>
       </div>
+
+      {hasConflict && (
+        <Alert variant="warning" title={t("plan.conflictTitle")}>
+          <div>{action.conflict_warning || t("plan.conflictDetail")}</div>
+          {conflictEvents.length > 0 && (
+            <ul className={styles.conflictList}>
+              {conflictEvents.map((ev, idx) => {
+                const evTitle = typeof ev.title === "string" ? ev.title : "Event";
+                const evStart = typeof ev.start_at_utc === "string" ? ev.start_at_utc : null;
+                const evTz = typeof ev.timezone === "string" ? ev.timezone : timezone;
+                return (
+                  <li key={typeof ev.event_id === "string" ? ev.event_id : String(idx)}>
+                    {evTitle}
+                    {evStart ? ` — ${formatDateTime(evStart, uiLanguage, evTz)}` : ""}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </Alert>
+      )}
 
       {changeInfo && (changeInfo.fieldChanges.length > 0 || changeInfo.approvalInvalidated) && (
         <div
@@ -258,7 +414,7 @@ export function ActionCard({
             .filter(Boolean)
             .join(" ")}
         >
-          <strong>Updated:</strong>{" "}
+          <strong>{tx("extra.updatedPrefix")}</strong>{" "}
           {changeInfo.fieldChanges.map((fc, i) => {
             const seg = splitChangedSegment(fc.before, fc.after);
             return (
@@ -274,7 +430,7 @@ export function ActionCard({
           })}
           {changeInfo.approvalInvalidated && (
             <div className={styles.diffReapproveLine}>
-              Previous approval cleared — please review and approve again.
+              {tx("extra.previousApprovalCleared")}
             </div>
           )}
         </div>
@@ -305,14 +461,14 @@ export function ActionCard({
         >
           {subjectPreview && (
             <div>
-              <strong>Subject:</strong> {subjectPreview}
+              <strong>{tx("extra.subjectLabel")}:</strong> {subjectPreview}
             </div>
           )}
           {isLengthyMessage ? (
             <>
               <div>{messagePreview!.slice(0, 220)}…</div>
               <details>
-                <summary className={styles.expandSummary}>Read full message</summary>
+                <summary className={styles.expandSummary}>{tx("extra.readFullMessage")}</summary>
                 <div>{messagePreview}</div>
               </details>
             </>
@@ -325,7 +481,46 @@ export function ActionCard({
       {depNames.length > 0 && (
         <div className={styles.dependencyNote}>
           <Link2 size={14} aria-hidden="true" />
-          <span>Linked to: {depNames.join(", ")}</span>
+          <span>{tx("extra.linkedTo", { names: depNames.join(", ") })}</span>
+        </div>
+      )}
+
+      {explanation && (
+        <div className={styles.explanationBox}>
+          <div className={styles.explanationTitle}>{t("plan.explanationTitle")}</div>
+          <dl className={styles.explanationList}>
+            {explanation.understood && (
+              <div className={styles.explanationRow}>
+                <dt className={styles.explanationTerm}>{t("plan.explanationUnderstood")}:</dt>
+                <dd className={styles.explanationDesc}>{explanation.understood}</dd>
+              </div>
+            )}
+            {explanation.dependencies && (
+              <div className={styles.explanationRow}>
+                <dt className={styles.explanationTerm}>{t("plan.explanationDependencies")}:</dt>
+                <dd className={styles.explanationDesc}>{explanation.dependencies}</dd>
+              </div>
+            )}
+            {explanation.handoff && (
+              <div className={styles.explanationRow}>
+                <dt className={styles.explanationTerm}>{t("plan.explanationHandoff")}:</dt>
+                <dd className={styles.explanationDesc}>{explanation.handoff}</dd>
+              </div>
+            )}
+            {explanation.nextStep && (
+              <div className={styles.explanationRow}>
+                <dt className={styles.explanationTerm}>{t("plan.explanationNextStep")}:</dt>
+                <dd className={styles.explanationDesc}>{explanation.nextStep}</dd>
+              </div>
+            )}
+          </dl>
+          <div>
+            <StatusLabel variant={explanation.reversible ? "success" : "neutral"}>
+              {explanation.reversible
+                ? t("plan.explanationReversible")
+                : t("plan.explanationNonReversible")}
+            </StatusLabel>
+          </div>
         </div>
       )}
 
@@ -349,7 +544,7 @@ export function ActionCard({
                 onClick={() => onApproveSingle(action.id)}
                 leadingIcon={<Check size={16} />}
               >
-                Approve
+                {tx("extra.approveBtn")}
               </Button>
               <Button
                 variant="secondary"
@@ -357,7 +552,7 @@ export function ActionCard({
                 onClick={() => onRejectSingle(action.id)}
                 leadingIcon={<X size={16} />}
               >
-                Reject
+                {t("plan.rejectAction")}
               </Button>
             </>
           )}
@@ -370,7 +565,7 @@ export function ActionCard({
                 onClick={() => onEdit(action)}
                 leadingIcon={<Pencil size={16} />}
               >
-                Edit
+                {t("common.edit")}
               </Button>
               <Button
                 variant="quiet"
@@ -378,7 +573,7 @@ export function ActionCard({
                 onClick={() => onRemove(action)}
                 leadingIcon={<Trash2 size={16} />}
               >
-                Remove
+                {tx("extra.removeBtn")}
               </Button>
             </>
           )}
@@ -391,7 +586,7 @@ export function ActionCard({
               onClick={() => onRetry(action.id)}
               leadingIcon={<RotateCw size={16} />}
             >
-              Retry failed action
+              {t("plan.retryAction")}
             </Button>
           )}
         </div>

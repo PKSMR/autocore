@@ -7,8 +7,22 @@ python -m pytest -v
 ```
 Markers in `backend/pyproject.toml`:
 - `unit`: Deterministic schemas, date/time boundaries (IST, leap years, year rollover, `kal` ambiguity), DAG cycle detection, audio magic-bytes, SSRF/sanitization.
-- `integration`: FastAPI + SQLite + Alembic migrations covering Scenarios A–K (compound Hinglish workflow, contextual correction, ambiguous contact clarification, negative instructions, partial failure, duplicate/concurrent execution, restart persistence, missing models, email/task lifecycles).
-- `security`: Policy rejection of shell/financial/prompt-injection instructions, disallowed cross-origin requests, and LLM output rejection fallback.
+- `integration`: FastAPI + SQLite + Alembic migrations covering Scenarios A–T (compound Hinglish workflow, contextual correction, ambiguous contact clarification, negative instructions, partial failure, duplicate/concurrent execution, restart persistence, missing models, email/task lifecycles, Stage B routing/retrieval/briefing/templates/undo/portability, and Stage C acceptance).
+- `security`: Policy rejection of shell/financial/prompt-injection instructions, disallowed cross-origin requests, protected demo cookie auth, streaming speech bounds, and LLM output rejection fallback.
+
+## Frontend & Cross-Browser E2E Verification
+Run from `frontend/`:
+```bash
+npm run typecheck
+npx vitest run
+npm run build
+```
+Automated verification totals on `release/finality`:
+- **Backend (`backend/tests/`):** `pytest -q -W error::sqlalchemy.exc.SAWarning --cov=backend/app --cov-branch` -> **`207 passed, 0 skipped`** (`79%` branch coverage), including all PyAV audio resource-protection tests (`test_security_speech_and_auth.py`), Operation Finality stale/ambiguous undo, stateful import preview, concurrent CAS, migration `0004`, and evaluator self-tests (`test_finality_undo_and_safety.py`).
+- **Frontend (`frontend/`):** `npm run typecheck` (`0` errors), `npx vitest run` (`17` files, **`111/111` passed**, including `finalityUndoAndImport.test.tsx`), `npm run build` clean, `npm audit` & `npm audit --omit=dev` (`0` vulnerabilities).
+- **Security & Tooling:** `ruff check --select E9,F63,F7,F82 backend/app backend/tests scripts` (`0` errors), `pip check` clean, `pip-audit` (`0` known vulnerabilities), `setup_models.py --verify-only` (`6/6 [OK]`), WAL `backup_db.py` roundtrip clean (`0004_finality_revisions_and_bindings`).
+- Playwright E2E + `@axe-core/playwright` WCAG 2.2 AA specs (`releaseVerification.spec.ts`, `zz_meridiemClarification.spec.ts`, `omegaStageBAcceptance.spec.ts`) run cleanly on **Chromium** (open & protected), **Microsoft Edge** (`PLAYWRIGHT_CHANNEL=msedge`, open & protected), and **WebKit** (`PLAYWRIGHT_BROWSER=webkit`, open & protected).
+- **Firefox (`firefox-1572`) Note:** Windows hosts crash on `browserContext.newPage()` even on minimal static HTML (`Target crashed`); Linux CI (`.github/workflows/ci.yml`) runs functional Firefox E2E with `PLAYWRIGHT_SKIP_AXE_ON_FIREFOX=1` due to an upstream `@axe-core/playwright` `runPartial`/`frame.evaluate` tab crash.
 
 ## Manual Verification Checklist for Aryan
 1. **Clean Start Without Secrets:** Start server without `.env` or API keys -> open `http://127.0.0.1:8000/`.
