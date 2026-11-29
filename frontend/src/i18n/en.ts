@@ -40,6 +40,7 @@ export const en = {
   "status.voiceAndTypingReady": "Voice & typing ready",
   "status.voiceAndTextRulesReady": "Voice & text rules ready",
   "status.voiceAndTypingDetail": "Local speech recognition and language understanding are ready.",
+  "status.voiceWarmingDetail": "Local speech recognition is warming up and ready on demand.",
   "status.voiceRulesDetail": "Local speech recognition is ready. Built-in text rules are active for command understanding.",
   "status.voicePreparing": "Voice recognition preparing — typing works now",
   "status.typingAndDictationReady": "Typing & dictation ready",

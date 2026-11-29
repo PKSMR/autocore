@@ -50,6 +50,11 @@ async def lifespan(app_instance: FastAPI):
     with session_factory() as db:
         with transactional_session(db):
             reconcile_interrupted_executions(db)
+    if settings.stt_enabled and settings.env != "test":
+        try:
+            get_speech_service().warmup_async()
+        except Exception:
+            logger.warning("Background speech warmup could not be started.", exc_info=True)
     try:
         yield
     finally:

@@ -42,6 +42,7 @@ export const hi: TranslationCatalog = {
   "status.voiceAndTypingReady": "आवाज़ और टाइपिंग तैयार हैं",
   "status.voiceAndTextRulesReady": "आवाज़ और नियम प्रणाली तैयार हैं",
   "status.voiceAndTypingDetail": "स्थानीय वाक् पहचान और भाषा समझ तैयार हैं।",
+  "status.voiceWarmingDetail": "स्थानीय वाक् पहचान तैयार है और बोलते ही सक्रिय हो जाएगी।",
   "status.voiceRulesDetail": "स्थानीय वाक् पहचान तैयार है। निर्देश समझने के लिए अंतर्निहित नियम सक्रिय हैं।",
   "status.voicePreparing": "आवाज़ पहचान तैयार हो रही है — टाइपिंग अभी काम कर रही है",
   "status.typingAndDictationReady": "टाइपिंग और डिक्टेशन तैयार हैं",

@@ -432,8 +432,7 @@ export function HomeView() {
   const needsProminentCapabilityAlert =
     backendStatus !== "available" ||
     !canInterpretCommands ||
-    capabilities?.stt.state === "downloading" ||
-    capabilities?.stt.state === "initializing";
+    capabilities?.stt.state === "downloading";
 
   const showOnboardingCard =
     onboardingReplayOpen ||

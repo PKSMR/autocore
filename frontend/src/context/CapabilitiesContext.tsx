@@ -74,20 +74,22 @@ function deriveStatusCopy(
   const llm = capabilities.llm.state;
   const fallbackOk = capabilities.deterministic_fallback_available;
 
-  if (stt === "ready") {
+  if (stt === "ready" || stt === "initializing") {
     return {
       headline: llm === "ready" ? "Voice & typing ready" : "Voice & text rules ready",
       detail:
-        llm === "ready"
-          ? "Local speech recognition and language understanding are ready."
-          : "Local speech recognition is ready. Built-in text rules are active for command understanding.",
+        stt === "initializing"
+          ? "Local speech recognition is warming up and ready on demand."
+          : llm === "ready"
+            ? "Local speech recognition and language understanding are ready."
+            : "Local speech recognition is ready. Built-in text rules are active for command understanding.",
     };
   }
 
-  if (stt === "downloading" || stt === "initializing") {
+  if (stt === "downloading") {
     return {
       headline: "Voice recognition preparing — typing works now",
-      detail: capabilities.stt.detail || "Speech recognition is starting up. You can type or dictate with Wispr Flow while it finishes.",
+      detail: capabilities.stt.detail || "Speech recognition is downloading. You can type or dictate with Wispr Flow while it finishes.",
     };
   }
 
@@ -273,9 +275,50 @@ export function CapabilitiesProvider({ children }: { children: ReactNode }) {
   }, [authRequired, enterLockedState, refresh]);
 
   const needsUnlock = authRequired && !authenticated;
+  const warmupPollCountRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (needsUnlock || backendStatus !== "available" || !capabilities) {
+      warmupPollCountRef.current = 0;
+      return;
+    }
+    const sttWarming =
+      capabilities.stt.state === "initializing" || capabilities.stt.state === "downloading";
+    const llmWarming = capabilities.llm.state === "initializing";
+    if (!sttWarming && !llmWarming) {
+      warmupPollCountRef.current = 0;
+      return;
+    }
+    if (warmupPollCountRef.current >= 12) {
+      return;
+    }
+
+    let cancelled = false;
+    const timerId = window.setTimeout(() => {
+      if (cancelled) return;
+      warmupPollCountRef.current += 1;
+      void autoCoreApi
+        .getCapabilities()
+        .then((nextCaps) => {
+          if (!cancelled) {
+            setCapabilities(nextCaps);
+          }
+        })
+        .catch(() => {
+          // Keep current state cleanly if background warmup poll fails transiently
+        });
+    }, 2500);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timerId);
+    };
+  }, [backendStatus, capabilities, needsUnlock]);
 
   const canRecordAudio =
-    !needsUnlock && backendStatus === "available" && capabilities?.stt.state === "ready";
+    !needsUnlock &&
+    backendStatus === "available" &&
+    (capabilities?.stt.state === "ready" || capabilities?.stt.state === "initializing");
 
   const canInterpretCommands =
     !needsUnlock &&

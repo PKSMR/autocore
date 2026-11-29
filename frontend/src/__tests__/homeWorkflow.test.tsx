@@ -161,6 +161,32 @@ describe("Command Interpretation, Capability States, & Plan Preview", () => {
     vi.unstubAllGlobals();
   });
 
+  it("enables voice recording immediately when local STT weights are cached (initializing / on-demand)", async () => {
+    const originalMediaDevices = navigator.mediaDevices;
+    vi.stubGlobal("MediaRecorder", class { static isTypeSupported = () => true; });
+    Object.defineProperty(navigator, "mediaDevices", {
+      value: { getUserMedia: vi.fn() },
+      configurable: true,
+    });
+    vi.spyOn(autoCoreApi, "getCapabilities").mockResolvedValue({
+      ...READY_CAPS,
+      stt: {
+        name: "faster-whisper-small",
+        state: "initializing",
+        provider: "faster-whisper",
+        detail: "Cached local Whisper model found; ready to load on demand.",
+      },
+    });
+    render(<App />);
+
+    expect(await screen.findByRole("button", { name: /Start speaking/i })).toBeEnabled();
+    Object.defineProperty(navigator, "mediaDevices", {
+      value: originalMediaDevices,
+      configurable: true,
+    });
+    vi.unstubAllGlobals();
+  });
+
   it("validates empty submission inline without calling interpretCommand", async () => {
     const interpretSpy = vi.spyOn(autoCoreApi, "interpretCommand");
     const user = userEvent.setup();

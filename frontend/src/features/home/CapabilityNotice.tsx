@@ -42,6 +42,7 @@ function localizeCapabilityDetail(
   if (rawDetail.startsWith("Connecting to the local AutoCore service")) return t("status.checkingDetail");
   if (rawDetail.startsWith("The AutoCore backend is not reachable")) return t("status.backendUnavailableDetail");
   if (rawDetail.startsWith("Local speech recognition and language understanding")) return t("status.voiceAndTypingDetail");
+  if (rawDetail.startsWith("Local speech recognition is warming up")) return t("status.voiceWarmingDetail");
   if (rawDetail.startsWith("Local speech recognition is ready. Built-in")) return t("status.voiceRulesDetail");
   if (rawDetail.startsWith("Voice recording is unavailable on this device")) return t("status.typingOnlyDetail");
   return rawDetail;
@@ -66,8 +67,7 @@ export function CapabilityNotice() {
   const needsProminentNotice =
     backendStatus !== "available" ||
     !canInterpretCommands ||
-    capabilities?.stt.state === "downloading" ||
-    capabilities?.stt.state === "initializing";
+    capabilities?.stt.state === "downloading";
 
   if (!needsProminentNotice && capabilities) {
     return (

@@ -823,3 +823,28 @@ def test_concurrent_undo_race_exactly_one_compensation_and_retrieval_domains(tmp
             assert t_row is not None
             assert t_row.status == "cancelled"
             assert t_row.revision == 2
+
+
+def test_speech_service_warmup_async_idempotent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Cached local Whisper weights warm asynchronously once without blocking HTTP startup."""
+    from app.speech.engine import SpeechService
+
+    svc = SpeechService(Settings(stt_enabled=True, stt_cache_dir=str(tmp_path)))
+    svc._state = "initializing"
+    called = threading.Event()
+    call_count = 0
+
+    def fake_ensure_loaded(allow_download: bool = False) -> bool:
+        nonlocal call_count
+        assert allow_download is False
+        call_count += 1
+        svc._state = "ready"
+        called.set()
+        return True
+
+    monkeypatch.setattr(svc, "ensure_loaded", fake_ensure_loaded)
+    assert svc.warmup_async() is True
+    assert called.wait(timeout=3.0)
+    assert svc.warmup_async() is False
+    assert call_count == 1
+

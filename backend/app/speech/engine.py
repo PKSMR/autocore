@@ -164,7 +164,26 @@ class SpeechService:
         self._concurrency_sem = threading.BoundedSemaphore(max_workers)
         self._executor_lock = threading.Lock()
         self._executor: ThreadPoolExecutor | None = None
+        self._warmup_lock = threading.Lock()
+        self._warmup_started = False
         self._detect_initial_state()
+
+    def warmup_async(self) -> bool:
+        """Start non-blocking background Whisper warmup when local weights are already cached."""
+        if not self.settings.stt_enabled or self._model is not None or self._state != "initializing":
+            return False
+        with self._warmup_lock:
+            if self._warmup_started or self._model is not None or self._state != "initializing":
+                return False
+            self._warmup_started = True
+            t = threading.Thread(
+                target=self.ensure_loaded,
+                kwargs={"allow_download": False},
+                name="autocore-stt-warmup",
+                daemon=True,
+            )
+            t.start()
+            return True
 
     def _get_executor(self) -> ThreadPoolExecutor:
         with self._executor_lock:
