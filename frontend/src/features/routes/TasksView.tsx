@@ -3,7 +3,6 @@ import {
   CalendarClock,
   CheckCircle2,
   CheckSquare,
-  Globe,
   Pencil,
   RefreshCw,
   RotateCcw,
@@ -506,14 +505,6 @@ export function TasksView({ onBackHome }: { onBackHome: () => void }) {
             );
           })}
         </div>
-
-        <span className={styles.timezoneLabel}>
-          <Globe size={16} aria-hidden="true" />
-          <span>
-            {pickLocale(uiLanguage, "Times shown in", "समय प्रदर्शित क्षेत्र")}{" "}
-            <strong>{displayTimezone}</strong>
-          </span>
-        </span>
       </div>
 
       {undoNotice && (

@@ -218,10 +218,9 @@ test.describe("UI Shell Fixes: Sticky Sidebar, Utility Header Cleanup & Accessib
     await page.goto("/#/home");
     await expect(page.getByRole("heading", { level: 1, name: "YOUR VOICE. YOUR CONTROL." })).toBeVisible();
 
-    // Verify in-page capability strip/notice is preserved
-    await expect(
-      page.getByText(/Ready for typing & Wispr Flow dictation|Voice & typing ready|Voice & text rules ready/i),
-    ).toBeVisible();
+    // Verify redundant technical model details strip is omitted when healthy
+    await expect(page.getByRole("button", { name: /Review my plan/i })).toBeEnabled();
+    await expect(page.getByText(/Technical model details/i)).toHaveCount(0);
 
     // Verify language selector & Guided mode controls are present in utility header
     await expect(page.getByRole("button", { name: "EN (English)" })).toBeVisible();

@@ -222,7 +222,7 @@ function HistoryActionDetailItem({
         const startAt = action.result_payload?.start_at_utc ?? action.params.start_at_utc;
         return (
           <>
-            {startAt && (
+            {startAt && !action.result_summary && (
               <p className={styles.truthNote}>
                 {pickLocale(uiLanguage, "Scheduled time:", "निर्धारित समय:")}{" "}
                 {formatDateTime(parseUtcDate(startAt), uiLanguage, effectiveTimezone)}
@@ -231,8 +231,8 @@ function HistoryActionDetailItem({
             <p className={styles.truthNote}>
               {pickLocale(
                 uiLanguage,
-                "Saved in AutoCore's local calendar (not automatically synced to external calendars).",
-                "AutoCore के स्थानीय कैलेंडर में सहेजा गया (बाहरी कैलेंडर में स्वतः सिंक नहीं किया गया)।",
+                "Saved in AutoCore's local calendar.",
+                "AutoCore के स्थानीय कैलेंडर में सहेजा गया।",
               )}
             </p>
             {isSafeExternalActionUrl(icsUrl) && (
@@ -319,7 +319,7 @@ function HistoryActionDetailItem({
         const remindAt = action.params.remind_at_utc;
         return (
           <>
-            {remindAt && (
+            {remindAt && !action.result_summary && (
               <p className={styles.truthNote}>
                 {pickLocale(uiLanguage, "Reminder time:", "रिमाइंडर समय:")}{" "}
                 {formatDateTime(parseUtcDate(remindAt), uiLanguage, effectiveTimezone)}
@@ -328,8 +328,8 @@ function HistoryActionDetailItem({
             <p className={styles.truthNote}>
               {pickLocale(
                 uiLanguage,
-                "Reminder saved locally. Alerts appear while AutoCore is open.",
-                "रिमाइंडर स्थानीय रूप से सहेजा गया। अलर्ट AutoCore खुले रहने पर दिखते हैं।",
+                "Saved locally. Alerts show while AutoCore is open.",
+                "स्थानीय रूप से सहेजा गया। अलर्ट AutoCore खुले रहने पर दिखते हैं।",
               )}
             </p>
           </>
@@ -493,11 +493,12 @@ function HistoryActionDetailItem({
             {isReverted ? t("calendar.cancelledBadge") : action.status_label}
           </StatusLabel>
         </div>
-        {action.human_description && (
-          <p className={styles.actionDescription}>{action.human_description}</p>
-        )}
-        {action.result_summary && (
+        {action.result_summary ? (
           <p className={styles.actionResultSummary}>{action.result_summary}</p>
+        ) : (
+          action.human_description && (
+            <p className={styles.actionDescription}>{action.human_description}</p>
+          )
         )}
         {renderOutcomeDetails()}
         {undoCandidate && !isReverted && action.status === "completed" && (
@@ -517,8 +518,8 @@ function HistoryActionDetailItem({
             <p className={styles.truthNote}>
               {pickLocale(
                 uiLanguage,
-                "Cannot be undone — prepared external drafts and exported .ics files cannot be recalled or unsent by AutoCore.",
-                "पूर्ववत नहीं किया जा सकता — तैयार किए गए बाहरी ड्राफ्ट और निर्यात की गई .ics फ़ाइलें AutoCore द्वारा वापस नहीं ली जा सकतीं।",
+                "Prepared drafts and .ics files cannot be undone here.",
+                "तैयार ड्राफ्ट और .ics फ़ाइलें यहां पूर्ववत नहीं की जा सकतीं।",
               )}
             </p>
           )}
@@ -568,12 +569,6 @@ function HistoryPlanCard({
             </dd>
           </div>
           <div className={styles.metaItem}>
-            <dt className={styles.metaTerm}>{pickLocale(uiLanguage, "Updated:", "अपडेट:")}</dt>
-            <dd className={styles.metaValue}>
-              {formatDateTime(parseUtcDate(plan.updated_at), uiLanguage, displayTz)}
-            </dd>
-          </div>
-          <div className={styles.metaItem}>
             <dt className={styles.metaTerm}>{pickLocale(uiLanguage, "Actions:", "कार्य:")}</dt>
             <dd className={styles.metaValue}>
               {pluralize(uiLanguage, activeCount, {
@@ -585,12 +580,6 @@ function HistoryPlanCard({
         </dl>
 
         <div className={styles.cardFooter}>
-          <span className="text-meta">
-            v{plan.current_version} ·{" "}
-            {plan.interpretation_mode === "local_llm"
-              ? pickLocale(uiLanguage, "Local AI", "स्थानीय AI")
-              : pickLocale(uiLanguage, "Built-in rules", "अंतर्निहित नियम")}
-          </span>
           <Button variant="secondary" onClick={() => onInspect(plan)}>
             {pickLocale(uiLanguage, "Inspect details", "विवरण देखें")}
           </Button>
@@ -1175,8 +1164,8 @@ export function HistoryView({
             <p className={styles.sectionSubtitle}>
               {pickLocale(
                 uiLanguage,
-                "Chronological record of recent plans. Inspecting a plan here does not change your active Home workflow.",
-                "हाल की योजनाओं का कालानुक्रमिक रिकॉर्ड। यहां योजना देखने से आपका सक्रिय होम कार्यप्रवाह नहीं बदलता।",
+                "Recent plans and their results.",
+                "हाल की योजनाएं और उनके परिणाम।",
               )}
             </p>
           </div>
@@ -1295,8 +1284,8 @@ export function HistoryView({
             <p className={styles.sectionSubtitle}>
               {pickLocale(
                 uiLanguage,
-                "WhatsApp messages and email drafts prepared by your plans. AutoCore never sends messages automatically.",
-                "आपकी योजनाओं द्वारा तैयार किए गए WhatsApp संदेश और ईमेल ड्राफ्ट। AutoCore कभी भी स्वतः संदेश नहीं भेजता।",
+                "Saved WhatsApp and email drafts ready for you to open and send.",
+                "सहेजे गए WhatsApp और ईमेल ड्राफ्ट जो आपके खोलने और भेजने के लिए तैयार हैं।",
               )}
             </p>
           </div>
@@ -1402,12 +1391,6 @@ export function HistoryView({
                 <StatusLabel variant={getPlanStatusVariant(inspectedPlan.status)}>
                   {inspectedPlan.status_label}
                 </StatusLabel>
-                <span className="text-meta">
-                  v{inspectedPlan.current_version} · {inspectedPlan.timezone} ·{" "}
-                  {inspectedPlan.interpretation_mode === "local_llm"
-                    ? pickLocale(uiLanguage, "Local AI", "स्थानीय AI")
-                    : pickLocale(uiLanguage, "Built-in rules", "अंतर्निहित नियम")}
-                </span>
               </div>
 
               <div className={styles.transcriptBox}>

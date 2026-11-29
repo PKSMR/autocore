@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowUpRight, BookOpen, CalendarDays, Eraser, RotateCcw, Sparkles, Volume2 } from "lucide-react";
 import { ApiError, autoCoreApi } from "../../api/client";
 import { Alert, Button, Card, LoadingState, StatusLabel, TextArea } from "../../components/ui";
@@ -53,7 +53,6 @@ export function HomeView() {
     instructionDraft,
     setInstructionDraft,
     setTextOrigin,
-    usingWisprFlow,
     setUsingWisprFlow,
   } = workflow;
 
@@ -80,7 +79,6 @@ export function HomeView() {
   instructionDraftRef.current = instructionDraft;
   const transcribeControllerRef = useRef<AbortController | null>(null);
   const recordTargetRef = useRef<"composer" | "voice_confirm">("composer");
-  const wisprCheckboxId = useId();
 
   useEffect(() => {
     if (needsUnlock) {
@@ -889,17 +887,6 @@ export function HomeView() {
             }
           />
 
-          <label className={styles.sourceOption} htmlFor={wisprCheckboxId}>
-            <input
-              id={wisprCheckboxId}
-              type="checkbox"
-              className={styles.sourceCheckbox}
-              checked={usingWisprFlow}
-              onChange={(e) => setUsingWisprFlow(e.target.checked)}
-            />
-            <span>{t("home.wisprLabel")}</span>
-          </label>
-
           <div className={styles.composerFooter}>
             <div className={styles.composerActions}>
               <Button
@@ -987,7 +974,6 @@ export function HomeView() {
             <h2 id="examples-heading" className={styles.examplesHeading}>
               {t("home.examplesHeading")}
             </h2>
-            <p className={styles.examplesSubtext}>{t("home.examplesSubtext")}</p>
             <div className={styles.examplesGrid}>
               {exampleInstructions.map((example) => (
                 <button
@@ -1027,8 +1013,6 @@ export function HomeView() {
               }
             }}
           />
-
-          {!needsProminentCapabilityAlert && <CapabilityNotice />}
         </>
       )}
 
@@ -1060,7 +1044,7 @@ export function HomeView() {
           void workflow.submitVoiceConfirmation({
             text,
             timezone,
-            inputSource: usingWisprFlow ? "wispr_flow" : "voice_stt",
+            inputSource: "voice_stt",
           });
         }}
         onGuidedBackToComposer={() => {

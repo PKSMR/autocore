@@ -323,6 +323,7 @@ test.describe("Operation Omega Stage B/C Browser Acceptance", () => {
       await page.getByRole("button", { name: /Dismiss/i }).first().click();
 
       // 6. Templates CRUD + invoke into fresh reviewable plan with Calendar Conflict warning
+      await expect(page.getByRole("heading", { name: "Templates" })).toBeVisible();
       await page.getByRole("button", { name: "New template" }).click();
       const tplDialog = page.getByRole("dialog", { name: "New template" });
       await expect(tplDialog).toBeVisible();

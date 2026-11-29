@@ -298,7 +298,6 @@ describe("Command Interpretation, Capability States, & Plan Preview", () => {
       expect(screen.getByRole("button", { name: /Review my plan/i })).toBeEnabled(),
     );
 
-    await user.click(screen.getByLabelText(/I am dictating with Wispr Flow/i));
     const textarea = screen.getByLabelText(/Your instruction/i);
     await user.type(textarea, "Aman ko WhatsApp karo");
     await user.click(screen.getByRole("button", { name: /Review my plan/i }));
@@ -311,7 +310,7 @@ describe("Command Interpretation, Capability States, & Plan Preview", () => {
       "Aman ko WhatsApp karo",
       null,
       false,
-      expect.objectContaining({ inputSource: "wispr_flow" }),
+      expect.objectContaining({ inputSource: "manual_text" }),
     );
 
     // Follow-up correction reuses session_id

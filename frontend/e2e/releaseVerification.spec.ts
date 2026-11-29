@@ -121,9 +121,8 @@ test.describe("AutoCore Release Verification (Production Dist + Live Isolated Ba
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto("/#/home");
     await expect(page.getByRole("heading", { level: 1, name: "YOUR VOICE. YOUR CONTROL." })).toBeVisible();
-    await expect(
-      page.getByText(/Ready for typing & Wispr Flow dictation|Voice & typing ready|Voice & text rules ready/i),
-    ).toBeVisible();
+    await expect(page.getByRole("button", { name: /Review my plan/i })).toBeEnabled();
+    await expect(page.getByText(/Technical model details/i)).toHaveCount(0);
     await assertNoHorizontalOverflow(page, "home-initial-1440");
     await runAxeAudit(page, "Home Initial (1440x900)");
     await snap(page, "01-home-initial-1440.png");
@@ -157,10 +156,8 @@ test.describe("AutoCore Release Verification (Production Dist + Live Isolated Ba
     const focusedMainId = await page.evaluate(() => document.activeElement?.id);
     expect(focusedMainId).toBe("main-content");
 
-    // 3. Return Home, test Wispr Flow multiline Enter behavior, and submit compound Hinglish prompt
+    // 3. Return Home, test multiline Enter behavior, and submit compound Hinglish prompt
     await page.getByRole("link", { name: "Home" }).click();
-    const wisprCheckbox = page.getByRole("checkbox", { name: /I am dictating with Wispr Flow/i });
-    await wisprCheckbox.check();
 
     const instructionBox = page.getByLabel("Your instruction");
     await instructionBox.fill("Line one draft");
@@ -173,7 +170,7 @@ test.describe("AutoCore Release Verification (Production Dist + Live Isolated Ba
 
     // 4. Review generated 3-action v1 plan (no execution yet)
     await expect(page.getByRole("heading", { name: /Review your plan/i })).toBeVisible();
-    await expect(page.getByText(/v1 · 3 active actions · Asia\/Kolkata/i)).toBeVisible();
+    await expect(page.getByText(/v1 · 3 active actions/i)).toBeVisible();
     await expect(
       page.getByRole("heading", { name: /Add calendar event: Doctor Appointment/i }),
     ).toBeVisible();

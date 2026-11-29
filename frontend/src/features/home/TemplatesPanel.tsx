@@ -171,7 +171,6 @@ export function TemplatesPanel({
           <h2 id="home-templates-heading" className={styles.heading}>
             {t("templates.title")}
           </h2>
-          <p className={styles.subtitle}>{t("templates.subtitle")}</p>
         </div>
         <Button
           variant="secondary"

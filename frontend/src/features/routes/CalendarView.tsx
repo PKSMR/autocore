@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
-import { Calendar, Clock, Download, Globe, MapPin, RefreshCw, RotateCcw } from "lucide-react";
+import { Calendar, Clock, Download, MapPin, RefreshCw, RotateCcw } from "lucide-react";
 import {
   ApiError,
   autoCoreApi,
@@ -17,7 +17,7 @@ import {
   StatusLabel,
 } from "../../components/ui";
 import { useAccessibility } from "../../context/AccessibilityContext";
-import { formatDateTime, pluralize, type UiLocale } from "../../i18n";
+import { formatDateTime, type UiLocale } from "../../i18n";
 import type {
   CalendarEvent,
   UndoEligibleTargetResponse,
@@ -576,16 +576,9 @@ export function CalendarView({ onBackHome }: { onBackHome: () => void }) {
         </Alert>
       )}
 
-      <div className={styles.metaRow}>
-        <span className={styles.timezoneLabel}>
-          <Globe size={16} aria-hidden="true" />
-          <span>
-            {pickLocale(uiLanguage, "Times shown in", "समय प्रदर्शित क्षेत्र")}{" "}
-            <strong>{displayTimezone}</strong>
-          </span>
-        </span>
-        <div style={{ display: "flex", alignItems: "center", gap: "12px", flexWrap: "wrap" }}>
-          {cancelledCount > 0 && (
+      {cancelledCount > 0 && (
+        <div className={styles.metaRow}>
+          <div style={{ display: "flex", alignItems: "center", gap: "12px", flexWrap: "wrap" }}>
             <label
               style={{
                 display: "inline-flex",
@@ -602,17 +595,9 @@ export function CalendarView({ onBackHome }: { onBackHome: () => void }) {
               />
               <span>{t("calendar.showCancelled")}</span>
             </label>
-          )}
-          {!loading && !error && (
-            <span className={styles.sectionCount}>
-              {pluralize(uiLanguage, events.length, {
-                one: uiLanguage === "hi" ? "{count} कार्यक्रम" : "{count} event",
-                other: uiLanguage === "hi" ? "{count} कार्यक्रम" : "{count} events",
-              })}
-            </span>
-          )}
+          </div>
         </div>
-      </div>
+      )}
 
       {loading && events.length === 0 ? (
         <LoadingState

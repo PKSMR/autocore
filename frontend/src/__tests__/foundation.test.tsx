@@ -68,10 +68,10 @@ describe("AutoCore Frontend Foundation & Shell", () => {
     expect(screen.getByRole("link", { name: /Skip to main content/i })).toBeInTheDocument();
     expect(screen.getByLabelText(/Your instruction/i)).toBeInTheDocument();
 
-    expect(await screen.findByText(/Ready for typing & Wispr Flow dictation/i)).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: /Review my plan/i })).toBeEnabled());
+    expect(screen.queryByText(/Technical model details/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/Typing & dictation ready/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/Voice-first command workspace/i)).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Review my plan/i })).toBeEnabled();
     expect(
       screen.getByRole("button", { name: /Voice recording unavailable|Microphone recording unsupported/i }),
     ).toBeDisabled();
@@ -212,7 +212,8 @@ describe("AutoCore Frontend Foundation & Shell", () => {
     const user = userEvent.setup();
     render(<App />);
 
-    expect(await screen.findByText(/Ready for typing & Wispr Flow dictation/i)).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: /Review my plan/i })).toBeEnabled());
+    expect(screen.queryByText(/Technical model details/i)).not.toBeInTheDocument();
 
     // Language selector and Guided mode controls remain in the utility header
     const enBtn = screen.getByRole("button", { name: "EN (English)" });

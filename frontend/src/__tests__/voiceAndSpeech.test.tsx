@@ -181,10 +181,10 @@ describe("Voice Recorder, Speech Transcription & Spoken Feedback", () => {
     await user.click(stopBtns[0]);
 
     // Must not overwrite "Note:" silently
-    expect(await screen.findByText(/New voice transcript ready/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Add to or replace your text\?/i)).toBeInTheDocument();
     expect(textarea.value).toBe("Note:");
 
-    await user.click(screen.getByRole("button", { name: /Append to current text/i }));
+    await user.click(screen.getByRole("button", { name: /Add to existing text/i }));
     expect(textarea.value).toBe("Note: Kal 10 baje meeting");
 
     // Second recording returns no_speech_detected -> preserves existing text

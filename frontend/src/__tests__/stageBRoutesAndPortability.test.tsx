@@ -745,9 +745,7 @@ describe("Stage B Routes, Localization, Undo, Aliases & Data Portability", () =>
 
     const histDialog = await screen.findByRole("dialog", { name: /Task and WhatsApp plan/i });
     expect(
-      within(histDialog).getByText(
-        /Cannot be undone — prepared external drafts and exported \.ics files cannot be recalled/i,
-      ),
+      within(histDialog).getByText(/Prepared drafts and \.ics files cannot be undone here/i),
     ).toBeInTheDocument();
 
     await user.click(within(histDialog).getByRole("button", { name: /Undo action/i }));

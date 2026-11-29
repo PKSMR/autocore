@@ -3,6 +3,9 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import { autoCoreApi } from "../api/client";
+import { AccessibilityProvider } from "../context/AccessibilityContext";
+import { CapabilitiesProvider } from "../context/CapabilitiesContext";
+import { TemplatesPanel } from "../features/home/TemplatesPanel";
 import type {
   CalendarCreateActionItem,
   Capabilities,
@@ -699,7 +702,52 @@ describe("Stage B Home Features: Routing, Guided Mode, Voice Auth, Briefing, Con
     expect(screen.getByRole("heading", { name: /^Results$/i })).toBeInTheDocument();
   });
 
-  it("supports Templates CRUD + invoke into reviewable plan, Daily Briefing on-demand & startup, OnboardingGuide EN/HI, and full Hindi Home UI", async () => {
+  it("supports Daily Briefing on-demand & startup, OnboardingGuide EN/HI, and full Hindi Home UI", async () => {
+    let currentPrefs = makePrefs({
+      ui_language: "hi",
+      onboarding_completed: false,
+      briefing_on_startup: true,
+    });
+    vi.spyOn(autoCoreApi, "getPreferences").mockImplementation(async () => currentPrefs);
+    vi.spyOn(autoCoreApi, "updatePreferences").mockImplementation(async (patch) => {
+      currentPrefs = {
+        ...currentPrefs,
+        ...(patch as Partial<Preferences>),
+      };
+      return currentPrefs;
+    });
+    const briefingSpy = vi
+      .spyOn(autoCoreApi, "getDailyBriefing")
+      .mockResolvedValue(SAMPLE_BRIEFING);
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    // Hindi UI + OnboardingGuide + Startup DailyBriefingCard
+    expect(
+      await screen.findByRole("heading", { level: 1, name: /आपकी आवाज़। आपका नियंत्रण।/i }),
+    ).toBeInTheDocument();
+    expect(await screen.findByText(/दैनिक ब्रीफिंग: आज 1 कार्यक्रम/i)).toBeInTheDocument();
+    expect(screen.getByText(/AutoCore में आपका स्वागत है/i)).toBeInTheDocument();
+
+    // Startup briefing only triggered once even if navigating away and back
+    await user.click(screen.getByRole("link", { name: /Contacts|संपर्क/i }));
+    await user.click(screen.getByRole("link", { name: /Home|होम/i }));
+    expect(briefingSpy).toHaveBeenCalledTimes(1);
+
+    // Dismiss onboarding persists onboarding_completed: true
+    await user.click(screen.getByRole("button", { name: /AutoCore का उपयोग शुरू करें/i }));
+    expect(autoCoreApi.updatePreferences).toHaveBeenCalledWith({ onboarding_completed: true });
+
+    // Replay onboarding via Welcome guide button and dismiss with Escape
+    await user.click(screen.getByRole("button", { name: /स्वागत मार्गदर्शिका/i }));
+    expect(await screen.findByText(/AutoCore में आपका स्वागत है/i)).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByText(/AutoCore में आपका स्वागत है/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/सहेजे गए निर्देश टेम्पलेट/i)).not.toBeInTheDocument();
+  });
+
+  it("supports TemplatesPanel CRUD + invoke into reviewable plan without auto-execution", async () => {
     const tpl: TemplateResponse = {
       id: "tpl_1",
       name: "Evening Medicine",
@@ -726,58 +774,28 @@ describe("Stage B Home Features: Routing, Guided Mode, Voice Auth, Briefing, Con
       updated_at: "2026-11-28T00:00:00Z",
     };
 
-    let currentPrefs = makePrefs({
-      ui_language: "hi",
-      onboarding_completed: false,
-      briefing_on_startup: true,
-    });
-    vi.spyOn(autoCoreApi, "getPreferences").mockImplementation(async () => currentPrefs);
-    vi.spyOn(autoCoreApi, "updatePreferences").mockImplementation(async (patch) => {
-      currentPrefs = {
-        ...currentPrefs,
-        ...(patch as Partial<Preferences>),
-      };
-      return currentPrefs;
-    });
-    const briefingSpy = vi
-      .spyOn(autoCoreApi, "getDailyBriefing")
-      .mockResolvedValue(SAMPLE_BRIEFING);
+    vi.spyOn(autoCoreApi, "getPreferences").mockResolvedValue(makePrefs({ ui_language: "hi" }));
+    vi.spyOn(autoCoreApi, "getCapabilities").mockResolvedValue(READY_CAPS);
     vi.spyOn(autoCoreApi, "getTemplates").mockResolvedValue([tpl]);
     const createTplSpy = vi.spyOn(autoCoreApi, "createTemplate").mockResolvedValueOnce(tplCreated);
     const deleteTplSpy = vi.spyOn(autoCoreApi, "deleteTemplate").mockResolvedValueOnce(undefined);
-    const invokeSpy = vi.spyOn(autoCoreApi, "invokeTemplate").mockResolvedValueOnce({
-      template_id: "tpl_1",
-      outcome: "plan_created",
-      message: "Plan created from template",
-      spoken_feedback: "Plan created",
-      plan: makePlanWithConflictAndExplanation({ conflicts: [] }),
-    });
-    const execSpy = vi.spyOn(autoCoreApi, "executePlan");
+    const onInvokeTemplate = vi.fn();
 
     const user = userEvent.setup();
-    render(<App />);
+    render(
+      <AccessibilityProvider>
+        <CapabilitiesProvider>
+          <TemplatesPanel
+            canInvoke={true}
+            isMutating={false}
+            invokingTemplateId={null}
+            onInvokeTemplate={onInvokeTemplate}
+          />
+        </CapabilitiesProvider>
+      </AccessibilityProvider>,
+    );
 
-    // Hindi UI + OnboardingGuide + Startup DailyBriefingCard
-    expect(
-      await screen.findByRole("heading", { level: 1, name: /आपकी आवाज़। आपका नियंत्रण।/i }),
-    ).toBeInTheDocument();
-    expect(await screen.findByText(/दैनिक ब्रीफिंग: आज 1 कार्यक्रम/i)).toBeInTheDocument();
-    expect(screen.getByText(/AutoCore में आपका स्वागत है/i)).toBeInTheDocument();
-
-    // Startup briefing only triggered once even if navigating away and back
-    await user.click(screen.getByRole("link", { name: /Contacts|संपर्क/i }));
-    await user.click(screen.getByRole("link", { name: /Home|होम/i }));
-    expect(briefingSpy).toHaveBeenCalledTimes(1);
-
-    // Dismiss onboarding persists onboarding_completed: true
-    await user.click(screen.getByRole("button", { name: /AutoCore का उपयोग शुरू करें/i }));
-    expect(autoCoreApi.updatePreferences).toHaveBeenCalledWith({ onboarding_completed: true });
-
-    // Replay onboarding via Welcome guide button and dismiss with Escape
-    await user.click(screen.getByRole("button", { name: /स्वागत मार्गदर्शिका/i }));
-    expect(await screen.findByText(/AutoCore में आपका स्वागत है/i)).toBeInTheDocument();
-    await user.keyboard("{Escape}");
-    expect(screen.queryByText(/AutoCore में आपका स्वागत है/i)).not.toBeInTheDocument();
+    expect(await screen.findByText("Evening Medicine")).toBeInTheDocument();
 
     // Create & delete a template
     await user.click(screen.getByRole("button", { name: /नया टेम्पलेट/i }));
@@ -793,12 +811,9 @@ describe("Stage B Home Features: Routing, Guided Mode, Voice Auth, Briefing, Con
     await user.click(within(delDialog).getByRole("button", { name: /^हटाएं$/i }));
     expect(deleteTplSpy).toHaveBeenCalledWith("tpl_2");
 
-    // Invoke template into reviewable plan without auto-execution
-    expect(await screen.findByText("Evening Medicine")).toBeInTheDocument();
+    // Invoke template triggers callback without auto-executing
     await user.click(screen.getByRole("button", { name: /समीक्षा करें और चलाएं/i }));
-    expect(invokeSpy).toHaveBeenCalledWith("tpl_1", expect.objectContaining({ timezone: "Asia/Kolkata" }));
-    expect(await screen.findByText("Add calendar event: Dentist")).toBeInTheDocument();
-    expect(execSpy).not.toHaveBeenCalled();
+    expect(onInvokeTemplate).toHaveBeenCalledWith("tpl_1");
   });
 
   it("displays 2-step ConfirmationProposal controls for affirmative Voice Confirm without auto-approving or auto-executing", async () => {

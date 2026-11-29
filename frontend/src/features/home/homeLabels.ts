@@ -20,7 +20,7 @@ const EXTRA_HOME_COPY = {
     "extra.sttUnavailableHint":
       "Local speech recognition is not ready right now. Typing and Wispr Flow dictation work normally below.",
     "extra.micReadyHintPrefix": "Tap to record an instruction in English,",
-    "extra.micReadyHintSuffix": "or Hinglish. Nothing runs until you review and approve.",
+    "extra.micReadyHintSuffix": "or Hinglish.",
     "extra.micIssue": "Microphone issue",
     "extra.elapsedTime": "Elapsed time {seconds} seconds of {max}",
     "extra.recordingStoppedAnnounce": "Recording stopped. Transcribing your audio.",
@@ -39,8 +39,7 @@ const EXTRA_HOME_COPY = {
     "extra.understandingAnnounce": "Understanding your instruction.",
     "extra.freshCommandAnnounce": "Started a fresh command.",
     "extra.supportsLanguagesLead": "Supports English,",
-    "extra.supportsLanguagesTail":
-      "(Hindi), and Hinglish. You can type directly or dictate into this box with Wispr Flow. Press Enter for a new line.",
+    "extra.supportsLanguagesTail": "(Hindi), and Hinglish.",
 
     // CapabilityNotice
     "extra.systemDetails": "System details",
@@ -73,7 +72,7 @@ const EXTRA_HOME_COPY = {
     "extra.stage4": "4. Approve actions",
     "extra.stage5": "5. Run approved actions",
     "extra.stage6": "6. Review results",
-    "extra.activeActionsMeta": "v{version} · {count} active action{plural} · {timezone} · {mode}",
+    "extra.activeActionsMeta": "v{version} · {count} active action{plural}",
     "extra.modeLlmShort": "Local AI",
     "extra.modeFallbackShort": "Built-in rules",
     "extra.readSummaryAloud": "Read summary aloud",
@@ -238,15 +237,14 @@ const EXTRA_HOME_COPY = {
     "extra.blockedByDepTitle": "Blocked by dependency",
     "extra.blockedByDepDefault": "An earlier step did not complete.",
     "extra.cancelledTruthNote": "Cancelled — no changes were made for this step.",
-    "extra.calendarSavedLocal":
-      "Saved in AutoCore's local calendar (not synced automatically to Google Calendar or an external clinic).",
+    "extra.calendarSavedLocal": "Saved in AutoCore's local calendar.",
     "extra.downloadingIcs": "Downloading .ics…",
     "extra.downloadIcsCalendar": "Download .ics calendar file",
     "extra.downloadIcsFile": "Download .ics file",
     "extra.couldNotDownloadIcs": "Could not download .ics file",
     "extra.icsDownloadFailedDefault": "Unable to download the .ics calendar file right now.",
     "extra.reminderSavedLocal":
-      "Reminder saved locally. Reminders alert you while AutoCore is open; background OS notifications when closed are not guaranteed.",
+      "Reminder saved locally. Alerts appear while AutoCore is open.",
     "extra.waPreparedPrefix": "Prepared only — AutoCore has",
     "extra.waPreparedNot": "not",
     "extra.waPreparedSuffix":
@@ -301,9 +299,9 @@ const EXTRA_HOME_COPY = {
     "extra.openReminders": "Open Reminders",
     "extra.openHistory": "Open History",
     "extra.templateIntervalUnit": "day(s) / week(s)",
-    "extra.onboardingMicTitle": "Voice microphone vs Wispr Flow",
+    "extra.onboardingMicTitle": "Typing vs Voice (with Wispr Flow)",
     "extra.onboardingMicDesc":
-      "Tap Start speaking for built-in voice transcription, or dictate directly into the text box with Wispr Flow.",
+      "Type directly in the box, dictate with Wispr Flow, or tap Start speaking to use your microphone.",
     "extra.onboardingClarifyTitle": "Clarifications & corrections",
     "extra.onboardingClarifyDesc":
       "If a time or contact is unclear, AutoCore asks you first. You can also type corrections like “10 nahi, 11 baje” before approving.",
@@ -335,8 +333,7 @@ const EXTRA_HOME_COPY = {
     "extra.sttUnavailableHint":
       "स्थानीय वाक् पहचान अभी तैयार नहीं है। नीचे टाइपिंग और Wispr Flow डिक्टेशन सामान्य रूप से काम करते हैं।",
     "extra.micReadyHintPrefix": "अंग्रेज़ी,",
-    "extra.micReadyHintSuffix":
-      "या हिंग्लिश में निर्देश रिकॉर्ड करने के लिए टैप करें। आपकी समीक्षा और स्वीकृति तक कुछ भी नहीं चलेगा।",
+    "extra.micReadyHintSuffix": "या हिंग्लिश में निर्देश रिकॉर्ड करें।",
     "extra.micIssue": "माइक्रोफ़ोन समस्या",
     "extra.elapsedTime": "बीता समय {seconds} सेकंड (अधिकतम {max})",
     "extra.recordingStoppedAnnounce": "रिकॉर्डिंग रुक गई। आपका ऑडियो लिखा जा रहा है।",
@@ -355,8 +352,7 @@ const EXTRA_HOME_COPY = {
     "extra.understandingAnnounce": "आपके निर्देश को समझा जा रहा है।",
     "extra.freshCommandAnnounce": "नया निर्देश शुरू किया गया।",
     "extra.supportsLanguagesLead": "अंग्रेज़ी,",
-    "extra.supportsLanguagesTail":
-      "(हिंदी) और हिंग्लिश समर्थित हैं। आप सीधे लिख सकते हैं या Wispr Flow से डिक्टेट कर सकते हैं। नई पंक्ति के लिए Enter दबाएं।",
+    "extra.supportsLanguagesTail": "(हिंदी) और हिंग्लिश समर्थित हैं।",
 
     // CapabilityNotice
     "extra.systemDetails": "सिस्टम विवरण",
@@ -389,7 +385,7 @@ const EXTRA_HOME_COPY = {
     "extra.stage4": "4. कार्य स्वीकृत करें",
     "extra.stage5": "5. स्वीकृत कार्य चलाएं",
     "extra.stage6": "6. परिणाम देखें",
-    "extra.activeActionsMeta": "v{version} · {count} सक्रिय कार्य · {timezone} · {mode}",
+    "extra.activeActionsMeta": "v{version} · {count} सक्रिय कार्य",
     "extra.modeLlmShort": "स्थानीय AI",
     "extra.modeFallbackShort": "अंतर्निहित नियम",
     "extra.readSummaryAloud": "सारांश बोलकर सुनाएं",
@@ -554,15 +550,14 @@ const EXTRA_HOME_COPY = {
     "extra.blockedByDepTitle": "निर्भरता के कारण अवरुद्ध",
     "extra.blockedByDepDefault": "पिछला चरण पूरा नहीं हुआ।",
     "extra.cancelledTruthNote": "रद्द किया गया — इस चरण के लिए कोई बदलाव नहीं किया गया।",
-    "extra.calendarSavedLocal":
-      "AutoCore के स्थानीय कैलेंडर में सहेजा गया (Google Calendar या किसी बाहरी क्लिनिक से स्वतः सिंक नहीं होता)।",
+    "extra.calendarSavedLocal": "AutoCore के स्थानीय कैलेंडर में सहेजा गया।",
     "extra.downloadingIcs": ".ics डाउनलोड हो रहा है…",
     "extra.downloadIcsCalendar": ".ics कैलेंडर फ़ाइल डाउनलोड करें",
     "extra.downloadIcsFile": ".ics फ़ाइल डाउनलोड करें",
     "extra.couldNotDownloadIcs": ".ics फ़ाइल डाउनलोड नहीं हो सकी",
     "extra.icsDownloadFailedDefault": "अभी .ics कैलेंडर फ़ाइल डाउनलोड नहीं हो सकी।",
     "extra.reminderSavedLocal":
-      "रिमाइंडर स्थानीय रूप से सहेजा गया। AutoCore खुला होने पर रिमाइंडर अलर्ट करते हैं; ऐप बंद होने पर बैकग्राउंड OS सूचना सुनिश्चित नहीं है।",
+      "रिमाइंडर स्थानीय रूप से सहेजा गया। AutoCore खुला होने पर अलर्ट दिखते हैं।",
     "extra.waPreparedPrefix": "केवल तैयार किया गया — AutoCore ने यह WhatsApp संदेश",
     "extra.waPreparedNot": "नहीं",
     "extra.waPreparedSuffix":
@@ -617,9 +612,9 @@ const EXTRA_HOME_COPY = {
     "extra.openReminders": "रिमाइंडर खोलें",
     "extra.openHistory": "इतिहास खोलें",
     "extra.templateIntervalUnit": "दिन / सप्ताह",
-    "extra.onboardingMicTitle": "वॉइस माइक्रोफ़ोन बनाम Wispr Flow",
+    "extra.onboardingMicTitle": "टाइपिंग बनाम आवाज़ (Wispr Flow के साथ)",
     "extra.onboardingMicDesc":
-      "अंतर्निहित वाक् पहचान के लिए बोलना शुरू करें दबाएं, या Wispr Flow से सीधे टेक्स्ट बॉक्स में डिक्टेट करें।",
+      "सीधे बॉक्स में लिखें, Wispr Flow से बोलकर दर्ज करें, या माइक्रोफ़ोन के लिए बोलना शुरू करें दबाएं।",
     "extra.onboardingClarifyTitle": "स्पष्टीकरण और सुधार",
     "extra.onboardingClarifyDesc":
       "यदि समय या संपर्क अस्पष्ट हो, तो AutoCore पहले आपसे पूछता है। आप स्वीकृति से पहले “10 नहीं, 11 बजे” जैसे सुधार भी लिख सकते हैं।",

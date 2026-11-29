@@ -132,11 +132,7 @@ export function ActionPlan({
   }, [activePlan?.id, activePlan?.current_version, activePlan?.status]);
 
   if (!activePlan && !lastInterpretResponse) {
-    return (
-      <section className={styles.container} aria-label={tx("extra.actionPlanPreviewAria")}>
-        <p>{tx("extra.emptyPlanHint")}</p>
-      </section>
-    );
+    return null;
   }
 
   if (!activePlan && lastInterpretResponse) {
