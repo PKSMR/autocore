@@ -90,15 +90,18 @@ from app.schemas.api import (
     UndoEligibleTargetResponse,
     UndoExecuteRequest,
     UndoExecuteResponse,
+    UndoProposeRequest,
 )
 from app.schemas.intelligence import IntelligenceOutput, ProposedCorrection
 from app.services.briefing import build_daily_briefing
 from app.services.confirmations import (
+    ConfirmationProposalError,
     _load_target_action_ids,
     cancel_confirmation_proposal,
     consume_confirmation_proposal_atomic,
     create_confirmation_proposal,
     invalidate_proposals_for_plan,
+    invalidate_undo_proposals_for_target,
     renew_confirmation_proposal,
 )
 from app.services.contacts import (
@@ -132,7 +135,11 @@ from app.services.templates import (
     list_templates,
     update_template,
 )
-from app.services.undo import execute_compensating_undo, list_eligible_undo_targets
+from app.services.undo import (
+    build_undo_proposal_binding,
+    execute_compensating_undo,
+    list_eligible_undo_targets,
+)
 from app.speech.engine import SpeechBusyError, SpeechTimeoutError, get_speech_service
 
 router = APIRouter(prefix="/api/v1")
@@ -707,50 +714,93 @@ def route_assistant_command(
             target_type=route_res.undo.target_type,
             entity_query=route_res.undo.entity_query,
         )
+        undo_payload = route_res.undo.model_dump()
+        is_hi = route_res.language_detected == "hi"
+        is_generic_last = (
+            route_res.undo.target_type == "last_action"
+            and not (route_res.undo.entity_query or "").strip()
+        )
         proposal_resp: ConfirmationProposalResponse | None = None
-        if eligible:
+
+        if len(eligible) == 1 or (len(eligible) > 1 and is_generic_last):
             top = eligible[0]
-            top_action = db.get(ActionRecord, top["action_id"])
-            expected_rev = (
-                (
-                    top_action.updated_at.replace(tzinfo=timezone.utc)
-                    if top_action.updated_at.tzinfo is None
-                    else top_action.updated_at.astimezone(timezone.utc)
-                ).isoformat()
-                if top_action is not None
-                else None
+            undo_payload["needs_disambiguation"] = False
+            undo_payload["selection_required"] = False
+            undo_payload["selection_policy"] = (
+                "chronological_last_action" if len(eligible) > 1 else "unambiguous_match"
             )
             session_scope = resolve_session_scope(request, settings, _demo_auth(request))
             db.rollback()
             with transactional_session(db):
+                binding, ev = build_undo_proposal_binding(db, top["action_id"])
+                if not ev.eligible:
+                    raise ConfirmationProposalError(
+                        ev.explanation or "Selected undo target is no longer eligible.",
+                        code="CONFIRMATION_TARGET_CHANGED",
+                    )
+                title_lbl = top.get("target_title") or top.get("human_title") or top["target_type"]
+                rev_lbl = binding.get("target_revision")
                 prop = create_confirmation_proposal(
                     db,
                     session_scope=session_scope,
                     operation_type="undo",
                     decision="undo",
                     target_record_id=top["action_id"],
-                    expected_record_revision=expected_rev,
-                    summary_en=f"Undo {top.get('human_title') or top['target_type']}.",
-                    summary_hi=f"{top.get('human_title') or top['target_type']} को वापस लें।",
+                    expected_record_revision=binding["state_fingerprint"],
+                    target_binding=binding,
+                    summary_en=(
+                        f"Undo '{title_lbl}' ({top['target_type']} revision {rev_lbl}: "
+                        f"{binding.get('operation', 'revert')})."
+                    ),
+                    summary_hi=(
+                        f"'{title_lbl}' ({top['target_type']} संशोधन {rev_lbl}) को वापस लें।"
+                    ),
                     ttl_seconds=settings.confirmation_ttl_seconds,
                     now_utc=now_utc,
                 )
                 proposal_resp = _serialize_confirmation_proposal(prop)
+            msg = (
+                f"एक योग्य रिकॉर्ड मिला ('{top.get('target_title') or top['target_type']}'). आगे बढ़ने के लिए पुष्टि प्रस्ताव को स्वीकार करें।"
+                if is_hi
+                else (
+                    f"Prepared undo proposal for '{top.get('target_title') or top['target_type']}' "
+                    "(latest completed action by chronological policy). Confirm the proposal to apply."
+                    if is_generic_last and len(eligible) > 1
+                    else f"Prepared undo proposal for '{top.get('target_title') or top['target_type']}'. Confirm the proposal to execute undo."
+                )
+            )
+        elif len(eligible) > 1:
+            db.rollback()
+            undo_payload["needs_disambiguation"] = True
+            undo_payload["selection_required"] = True
+            undo_payload["selection_policy"] = "explicit_target_selection_required"
+            msg = (
+                f"'{route_res.undo.entity_query or route_res.undo.target_type}' से मेल खाने वाले {len(eligible)} योग्य रिकॉर्ड मिले हैं। पहले सही रिकॉर्ड चुनें और फिर पुष्टि करें।"
+                if is_hi
+                else (
+                    f"Found {len(eligible)} matching eligible records for your undo request. "
+                    "Select the exact target record before generating a confirmation proposal."
+                )
+            )
         else:
             db.rollback()
-        msg = (
-            f"Found {len(eligible)} eligible action(s) to undo. Confirm the proposal to execute undo."
-            if eligible
-            else "No matching recent completed actions are currently eligible for bounded undo."
-        )
+            undo_payload["needs_disambiguation"] = False
+            undo_payload["selection_required"] = False
+            undo_payload["selection_policy"] = "none"
+            msg = (
+                "वापस लेने के लिए कोई मेल खाने वाली योग्य कार्रवाई नहीं मिली।"
+                if is_hi
+                else "No matching recent completed actions are currently eligible for bounded undo."
+            )
+
         return AssistantRouteResponse(
             route_type="undo",
             language_detected=route_res.language_detected,
             is_read_only=True,
-            requires_confirmation=bool(eligible),
+            requires_confirmation=bool(proposal_resp is not None),
             message=msg,
             spoken_feedback=msg,
-            undo=route_res.undo.model_dump(),
+            undo=undo_payload,
             undo_candidates=eligible,
             confirmation_proposal=proposal_resp,
         )
@@ -929,26 +979,36 @@ def confirm_proposal_endpoint(
             session_scope,
             now_utc=now_utc,
             expected_action_ids=req.action_ids,
+            expected_cancel_linked_reminders=req.cancel_linked_reminders,
         )
         op = consumed.operation_type
         bound_action_ids = _load_target_action_ids(consumed)
         plan_id = consumed.plan_id
         plan_version = consumed.plan_version
         target_record_id = consumed.target_record_id
-        cancel_linked = (
-            req.cancel_linked_reminders
-            if req.cancel_linked_reminders is not None
-            else consumed.cancel_linked_reminders
-        )
+        cancel_linked = bool(consumed.cancel_linked_reminders)
 
         if op == "undo":
             if not target_record_id:
                 raise ValidationDomainError("Undo confirmation proposal is missing target_record_id.")
+            binding: dict[str, Any] = {}
+            if consumed.target_binding_json:
+                try:
+                    parsed_b = json.loads(consumed.target_binding_json)
+                    if isinstance(parsed_b, dict):
+                        binding = parsed_b
+                except json.JSONDecodeError:
+                    binding = {}
             undo_res = execute_compensating_undo(
                 db,
                 action_id=target_record_id,
+                expected_target_updated_at=binding.get("target_updated_at"),
+                expected_target_revision=binding.get("target_revision"),
+                expected_state_fingerprint=binding.get("state_fingerprint") or consumed.expected_record_revision,
                 cancel_linked_reminders=cancel_linked,
             )
+            if undo_res.get("status") == "completed" and undo_res.get("target_id"):
+                invalidate_undo_proposals_for_target(db, undo_res["target_id"])
             prop_resp = _serialize_confirmation_proposal(consumed)
             return ConfirmationActionResponse(
                 proposal=prop_resp,
@@ -1416,6 +1476,7 @@ def update_task(task_id: str, req: TaskUpdateRequest, db: Session = Depends(get_
             t.status = req.status
             t.completed_at = datetime.now(timezone.utc) if req.status == "completed" else None
         db.flush()
+        invalidate_undo_proposals_for_target(db, t.id)
         return TaskResponse(
             id=t.id,
             action_id=t.action_id,
@@ -1498,6 +1559,7 @@ def acknowledge_reminder(reminder_id: str, db: Session = Depends(get_db)) -> Rem
             r.status = "delivered"
             r.delivered_at = datetime.now(timezone.utc)
             db.flush()
+            invalidate_undo_proposals_for_target(db, r.id)
         return ReminderResponse(
             id=r.id,
             action_id=r.action_id,
@@ -1797,6 +1859,64 @@ def list_undo_eligible_endpoint(
     return [UndoEligibleTargetResponse(**item) for item in list_eligible_undo_targets(db, limit=limit)]
 
 
+@router.post("/undo/propose", response_model=ConfirmationProposalResponse)
+def propose_undo_endpoint(
+    req: UndoProposeRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> ConfirmationProposalResponse:
+    settings = _app_settings(request)
+    session_scope = resolve_session_scope(request, settings, _demo_auth(request))
+    now_utc = datetime.now(timezone.utc)
+    with transactional_session(db):
+        binding, ev = build_undo_proposal_binding(
+            db,
+            req.action_id,
+            expected_target_revision=req.expected_target_revision,
+            expected_target_updated_at=req.expected_target_updated_at,
+            cancel_linked_reminders=req.cancel_linked_reminders,
+        )
+        if not ev.eligible:
+            err_code = (
+                "CONFIRMATION_TARGET_MISSING"
+                if ev.reason_code == "TARGET_NOT_FOUND"
+                else (
+                    "ALREADY_REVERTED"
+                    if ev.already_reverted
+                    else (ev.reason_code or "CONFIRMATION_TARGET_CHANGED")
+                )
+            )
+            raise ConfirmationProposalError(
+                ev.explanation or "Selected record is no longer eligible for undo.",
+                code=err_code,
+                details={"action_id": req.action_id, "reason_code": ev.reason_code},
+                recovery_hint="Refresh eligible undo targets or select a valid cancellation option.",
+            )
+
+        title_lbl = binding.get("target_title") or binding.get("target_type") or "record"
+        rev_lbl = binding.get("target_revision")
+        prop = create_confirmation_proposal(
+            db,
+            session_scope=session_scope,
+            operation_type="undo",
+            decision="undo",
+            target_record_id=req.action_id,
+            expected_record_revision=binding["state_fingerprint"],
+            target_binding=binding,
+            cancel_linked_reminders=req.cancel_linked_reminders,
+            summary_en=(
+                f"Undo '{title_lbl}' ({binding['target_type']} revision {rev_lbl}: "
+                f"{binding.get('operation', 'revert')})."
+            ),
+            summary_hi=(
+                f"'{title_lbl}' ({binding['target_type']} संशोधन {rev_lbl}) को वापस लें।"
+            ),
+            ttl_seconds=settings.confirmation_ttl_seconds,
+            now_utc=now_utc,
+        )
+        return _serialize_confirmation_proposal(prop)
+
+
 @router.post("/undo", response_model=UndoExecuteResponse)
 def execute_undo_endpoint(req: UndoExecuteRequest, db: Session = Depends(get_db)) -> UndoExecuteResponse:
     with transactional_session(db):
@@ -1804,8 +1924,11 @@ def execute_undo_endpoint(req: UndoExecuteRequest, db: Session = Depends(get_db)
             db,
             action_id=req.action_id,
             expected_target_updated_at=req.expected_target_updated_at,
+            expected_target_revision=req.expected_target_revision,
             cancel_linked_reminders=req.cancel_linked_reminders,
         )
+        if res.get("status") == "completed" and res.get("target_id"):
+            invalidate_undo_proposals_for_target(db, res["target_id"])
         return UndoExecuteResponse(**res)
 
 
@@ -1841,7 +1964,7 @@ def _payload_too_large_error() -> AutoCoreError:
     )
 
 
-async def _read_import_body(request: Request) -> tuple[Any, bool | None, str | None]:
+async def _read_import_body(request: Request) -> tuple[Any, bool | None, str | None, str | None]:
     cl_raw = request.headers.get("content-length")
     if cl_raw is not None:
         cl_clean = cl_raw.strip()
@@ -1870,7 +1993,12 @@ async def _read_import_body(request: Request) -> tuple[Any, bool | None, str | N
         del buf
 
     if isinstance(parsed, dict) and "bundle" in parsed and "schema_version" not in parsed:
-        unknown_keys = set(parsed.keys()) - {"bundle", "replace_existing", "expected_preview_hash"}
+        unknown_keys = set(parsed.keys()) - {
+            "bundle",
+            "replace_existing",
+            "expected_preview_hash",
+            "preview_id",
+        }
         if unknown_keys:
             raise ValidationDomainError(
                 f"Unexpected import wrapper field(s): {', '.join(sorted(unknown_keys))}."
@@ -1886,17 +2014,44 @@ async def _read_import_body(request: Request) -> tuple[Any, bool | None, str | N
             if not isinstance(raw_hash, str) or not raw_hash.strip():
                 raise ValidationDomainError("Field 'expected_preview_hash' must be a non-empty string.")
             hash_opt = raw_hash.strip()
-        return parsed["bundle"], replace_opt, hash_opt
-    return parsed, None, None
+        pid_opt: str | None = None
+        if "preview_id" in parsed and parsed["preview_id"] is not None:
+            raw_pid = parsed["preview_id"]
+            if not isinstance(raw_pid, str) or not raw_pid.strip():
+                raise ValidationDomainError("Field 'preview_id' must be a non-empty string.")
+            pid_opt = raw_pid.strip()
+        return parsed["bundle"], replace_opt, hash_opt, pid_opt
+    return parsed, None, None, None
 
 
 @router.post("/import/preview", response_model=ImportPreviewResponse)
 async def preview_import_endpoint(
     request: Request,
+    replace_existing: str | None = Query(default=None),
     db: Session = Depends(get_db),
 ) -> ImportPreviewResponse:
-    payload, _, _ = await _read_import_body(request)
-    res = preview_import_json(db, payload)
+    query_replace: bool | None = None
+    if replace_existing is not None:
+        if replace_existing == "true":
+            query_replace = True
+        elif replace_existing == "false":
+            query_replace = False
+        else:
+            parse_strict_bool(replace_existing, "replace_existing")
+
+    payload, body_replace, _, _ = await _read_import_body(request)
+    eff_replace = body_replace if body_replace is not None else query_replace
+    settings = _app_settings(request)
+    session_scope = resolve_session_scope(request, settings, _demo_auth(request))
+    if db.in_transaction():
+        db.rollback()
+    res = preview_import_json(
+        db,
+        payload,
+        session_scope=session_scope,
+        replace_existing=eff_replace,
+        ttl_seconds=settings.confirmation_ttl_seconds,
+    )
     return ImportPreviewResponse(**res)
 
 
@@ -1905,6 +2060,7 @@ async def apply_import_endpoint(
     request: Request,
     replace_existing: str | None = Query(default=None),
     expected_preview_hash: str | None = Query(default=None, max_length=128),
+    preview_id: str | None = Query(default=None, max_length=64),
     db: Session = Depends(get_db),
 ) -> ImportApplyResponse:
     query_replace: bool | None = None
@@ -1916,9 +2072,12 @@ async def apply_import_endpoint(
         else:
             parse_strict_bool(replace_existing, "replace_existing")
 
-    payload, body_replace, body_hash = await _read_import_body(request)
+    payload, body_replace, body_hash, body_preview_id = await _read_import_body(request)
     replace_flag = body_replace if body_replace is not None else (query_replace if query_replace is not None else False)
     eff_hash = body_hash if body_hash is not None else (expected_preview_hash.strip() if expected_preview_hash else None)
+    eff_preview_id = body_preview_id if body_preview_id is not None else (preview_id.strip() if preview_id else None)
+    settings = _app_settings(request)
+    session_scope = resolve_session_scope(request, settings, _demo_auth(request))
     if db.in_transaction():
         db.rollback()
     res = apply_import_json(
@@ -1926,5 +2085,7 @@ async def apply_import_endpoint(
         payload,
         replace_existing=replace_flag,
         expected_preview_hash=eff_hash,
+        preview_id=eff_preview_id,
+        session_scope=session_scope,
     )
     return ImportApplyResponse(**res)

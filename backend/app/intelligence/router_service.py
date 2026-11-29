@@ -635,7 +635,7 @@ def _try_route_undo(unquoted: str, lang: str, has_active_plan: bool) -> RouterRe
         return None
 
     m_named = re.search(
-        r"\b(?:undo|revert)\s+(?:the\s+|that\s+|last\s+)?(?:created\s+)?(?:task|reminder|calendar\s+event|event|meeting|appointment)\s+(?:for\s+|named\s+|called\s+)?([A-Za-z0-9\s-]{2,60})$",
+        r"\b(?:undo|revert)\s+(?:the\s+|that\s+|last\s+)?(?:created\s+)?(?:task|reminder|calendar\s+event|event|meeting|appointment)\s+(?:for\s+|named\s+|called\s+)?([A-Za-z0-9\u0900-\u097F\s._-]{2,60})$",
         unquoted,
         re.IGNORECASE,
     )

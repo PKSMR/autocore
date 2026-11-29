@@ -679,9 +679,8 @@ def resolve_datetime(
     )
 
 
-def extract_reminder_offset_minutes(text: str) -> int | None:
-    """Extract relative reminder offset in minutes (e.g., 'ek ghante pehle' -> 60)."""
-    norm_text = _normalize_text(text)
+def _extract_single_offset_minutes(norm_text: str) -> int | None:
+    """Extract offset minutes from a single normalized clause without replacement markers."""
     lower = norm_text.lower()
 
     if re.search(r"\b(half\s+an?\s+hour|aa?dha\s+gh?ant[ae]|30\s*(?:min|minute|minutes|m))\b", lower) or "आधा घंटा" in norm_text or "आधे घंटे" in norm_text:
@@ -693,12 +692,51 @@ def extract_reminder_offset_minutes(text: str) -> int | None:
     if re.search(r"\b(2\s*hours?|do\s+gh?ant[ae])\b", lower):
         return 120
 
-    m_min = re.search(r"\b(\d{1,3})\s*(?:min|mins|minute|minutes)\s*(?:before|prior|pehle|pahle)?\b", lower)
+    m_min = re.search(r"\b(\d{1,3})\s*(?:min|mins|minute|minutes|मिनट)\s*(?:before|prior|pehle|pahle|पहले)?\b", lower)
     if m_min:
         return int(m_min.group(1))
 
-    m_hr = re.search(r"\b(\d{1,2})\s*(?:hour|hours|hr|hrs|gh?ant[ae])\s*(?:before|prior|pehle|pahle)?\b", lower)
+    m_hr = re.search(r"\b(\d{1,2})\s*(?:hour|hours|hr|hrs|gh?ant[ae]|घंटा|घंटे)\s*(?:before|prior|pehle|pahle|पहले)?\b", lower)
     if m_hr:
         return int(m_hr.group(1)) * 60
 
     return None
+
+
+def extract_reminder_offset_minutes(text: str) -> int | None:
+    """Extract relative reminder offset in minutes, honoring replacement phrases over old values."""
+    norm_text = _normalize_text(text)
+
+    # Replacement order 1: "<old> ki jagah / ke bajay / nahi <new>" -> take <new>
+    m_after = re.search(
+        r"(?:ki\s+jagah|ke\s+bajay|की\s+जगह|के\s+बजाय)\s+(.+)$",
+        norm_text,
+        re.IGNORECASE,
+    )
+    if m_after:
+        cand = _extract_single_offset_minutes(m_after.group(1))
+        if cand is not None:
+            return cand
+
+    m_not = re.search(
+        r"(?:nahi|नहीं|not)\s*,?\s*((?:\d{1,3}|half|aadha|ek|quarter|an?).+)$",
+        norm_text,
+        re.IGNORECASE,
+    )
+    if m_not:
+        cand = _extract_single_offset_minutes(m_not.group(1))
+        if cand is not None:
+            return cand
+
+    # Replacement order 2: "<new> instead of / rather than <old>" -> take <new>
+    m_instead = re.search(
+        r"^(.+?)\s+(?:instead\s+of|rather\s+than)\b",
+        norm_text,
+        re.IGNORECASE,
+    )
+    if m_instead:
+        cand = _extract_single_offset_minutes(m_instead.group(1))
+        if cand is not None:
+            return cand
+
+    return _extract_single_offset_minutes(norm_text)

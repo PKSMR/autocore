@@ -248,8 +248,11 @@ class CalendarEvent(Base):
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     ics_uid: Mapped[str] = mapped_column(String(128), nullable=False)
     status: Mapped[str] = mapped_column(String(24), default="confirmed", nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+
+    __mapper_args__ = {"version_id_col": revision}
 
 
 class TaskItem(Base):
@@ -268,9 +271,12 @@ class TaskItem(Base):
     due_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     timezone: Mapped[str] = mapped_column(String(64), default="Asia/Kolkata", nullable=False)
     status: Mapped[str] = mapped_column(String(24), default="pending", nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+
+    __mapper_args__ = {"version_id_col": revision}
 
 
 class ReminderItem(Base):
@@ -295,9 +301,12 @@ class ReminderItem(Base):
     timezone: Mapped[str] = mapped_column(String(64), default="Asia/Kolkata", nullable=False)
     offset_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
     status: Mapped[str] = mapped_column(String(24), default="scheduled", nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False)
     delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+
+    __mapper_args__ = {"version_id_col": revision}
 
 
 class CommunicationDraft(Base):
@@ -394,9 +403,28 @@ class ConfirmationProposalRecord(Base):
     action_params_hashes_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
     target_record_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     expected_record_revision: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    target_binding_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     cancel_linked_reminders: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     summary_en: Mapped[str] = mapped_column(Text, default="", nullable=False)
     summary_hi: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="pending", nullable=False, index=True)
+    created_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    expires_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ImportPreviewRecord(Base):
+    """Server-side single-use preview state binding bundle hash, replace option, and DB revision fingerprint."""
+
+    __tablename__ = "import_previews"
+
+    id: Mapped[str] = mapped_column(
+        String(64), primary_key=True, default=lambda: f"imp_{secrets.token_urlsafe(20)}"
+    )
+    session_scope: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    preview_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    replace_existing: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    db_state_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
     status: Mapped[str] = mapped_column(String(24), default="pending", nullable=False, index=True)
     created_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
     expires_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

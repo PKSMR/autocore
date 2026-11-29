@@ -78,7 +78,12 @@ class LocalTaskCreateConnector:
             final_status=ActionStatus.COMPLETED,
             summary=f"Task created: '{task.title}'.",
             external_ref=task.id,
-            payload={"task_id": task.id, "title": task.title, "status": task.status},
+            payload={
+                "task_id": task.id,
+                "title": task.title,
+                "status": task.status,
+                "target_revision": task.revision,
+            },
         )
 
 
@@ -137,7 +142,11 @@ class LocalTaskCompleteConnector:
             final_status=ActionStatus.COMPLETED,
             summary=f"Task marked completed: '{task.title}'.",
             external_ref=task.id,
-            payload={"task_id": task.id, "status": task.status},
+            payload={
+                "task_id": task.id,
+                "status": task.status,
+                "target_revision": task.revision,
+            },
         )
 
 

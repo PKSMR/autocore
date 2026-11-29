@@ -165,21 +165,85 @@ def _verify_plan_binding(
             )
 
 
+def _load_target_binding(proposal: ConfirmationProposalRecord) -> dict[str, Any]:
+    if not proposal.target_binding_json:
+        return {}
+    try:
+        parsed = json.loads(proposal.target_binding_json)
+        return parsed if isinstance(parsed, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
 def _verify_undo_binding(db: Session, proposal: ConfirmationProposalRecord) -> None:
-    """Verify undo target record revision hasn't drifted since proposal issuance."""
-    if proposal.operation_type != "undo" or not proposal.target_record_id:
+    """Verify undo target record existence, monotonic revision, and canonical fingerprint against live DB state."""
+    if proposal.operation_type != "undo":
         return
-    if not proposal.expected_record_revision:
-        return
-    act = db.get(ActionRecord, proposal.target_record_id)
-    if act is None:
-        return
-    current_rev = _ensure_utc(act.updated_at).isoformat()
-    if current_rev != proposal.expected_record_revision:
+    if not proposal.target_record_id:
         raise ConfirmationProposalError(
-            "Target record changed after the undo confirmation prompt was issued.",
+            "Undo confirmation proposal is missing bound action identifier.",
+            code="CONFIRMATION_TARGET_MISSING",
+            details={"proposal_id": proposal.id},
+        )
+
+    from app.services.undo import _evaluate_undo
+
+    act = db.scalars(
+        select(ActionRecord)
+        .where(ActionRecord.id == proposal.target_record_id)
+        .execution_options(populate_existing=True)
+    ).first()
+    if act is None:
+        raise ConfirmationProposalError(
+            "Bound undo action no longer exists.",
+            code="CONFIRMATION_TARGET_MISSING",
+            details={"proposal_id": proposal.id, "target_record_id": proposal.target_record_id},
+        )
+
+    binding = _load_target_binding(proposal)
+    expected_fp = binding.get("state_fingerprint") or proposal.expected_record_revision
+    expected_rev = binding.get("target_revision")
+    expected_dt = binding.get("target_updated_at")
+    if not expected_fp and expected_dt is None and expected_rev is None:
+        raise ConfirmationProposalError(
+            "Undo confirmation proposal is missing target state binding.",
             code="CONFIRMATION_TARGET_CHANGED",
             details={"proposal_id": proposal.id, "target_record_id": proposal.target_record_id},
+        )
+
+    # Support legacy unit tests setting ActionRecord.updated_at directly when target_binding_json is absent
+    if not binding and proposal.expected_record_revision:
+        rev_str = proposal.expected_record_revision
+        # Legacy test format passed an ISO timestamp string rather than 64-char SHA-256 fingerprint
+        if len(rev_str) != 64 or "T" in rev_str:
+            current_rev = _ensure_utc(act.updated_at).isoformat()
+            if current_rev != rev_str:
+                raise ConfirmationProposalError(
+                    "Target record changed after the undo confirmation prompt was issued.",
+                    code="CONFIRMATION_TARGET_CHANGED",
+                    details={"proposal_id": proposal.id, "target_record_id": proposal.target_record_id},
+                )
+            return
+
+    ev = _evaluate_undo(
+        db,
+        act,
+        expected_target_updated_at=expected_dt,
+        expected_target_revision=int(expected_rev) if expected_rev is not None else None,
+        expected_state_fingerprint=expected_fp if (expected_fp and len(str(expected_fp)) == 64) else None,
+        cancel_linked_reminders=bool(proposal.cancel_linked_reminders),
+    )
+    if not ev.eligible:
+        code = "CONFIRMATION_TARGET_MISSING" if ev.reason_code == "TARGET_NOT_FOUND" else "CONFIRMATION_TARGET_CHANGED"
+        raise ConfirmationProposalError(
+            ev.explanation or "Target record changed or is no longer eligible after the undo confirmation prompt was issued.",
+            code=code,
+            details={
+                "proposal_id": proposal.id,
+                "target_record_id": proposal.target_record_id,
+                "reason_code": ev.reason_code,
+            },
+            recovery_hint="Review eligible actions again before confirming undo.",
         )
 
 
@@ -195,6 +259,7 @@ def create_confirmation_proposal(
     action_params_hashes: dict[str, str] | None = None,
     target_record_id: str | None = None,
     expected_record_revision: str | None = None,
+    target_binding: dict[str, Any] | None = None,
     cancel_linked_reminders: bool = False,
     summary_en: str = "",
     summary_hi: str = "",
@@ -270,6 +335,13 @@ def create_confirmation_proposal(
     created_dt = _ensure_utc(now_utc) if now_utc is not None else datetime.now(UTC)
     expires_dt = created_dt + timedelta(seconds=ttl)
 
+    expected_record_rev_val = expected_record_revision
+    binding_json: str | None = None
+    if target_binding is not None:
+        binding_json = json.dumps(target_binding, sort_keys=True)
+        if not expected_record_rev_val and target_binding.get("state_fingerprint"):
+            expected_record_rev_val = str(target_binding["state_fingerprint"])
+
     proposal = ConfirmationProposalRecord(
         id=secrets.token_urlsafe(24),
         session_scope=clean_scope,
@@ -281,10 +353,11 @@ def create_confirmation_proposal(
         action_params_hashes_json=json.dumps(resolved_hashes, sort_keys=True),
         target_record_id=sanitize_single_line_text(target_record_id, 64) if target_record_id else None,
         expected_record_revision=(
-            sanitize_single_line_text(expected_record_revision, 64)
-            if expected_record_revision
+            sanitize_single_line_text(expected_record_rev_val, 64)
+            if expected_record_rev_val
             else None
         ),
+        target_binding_json=binding_json,
         cancel_linked_reminders=bool(cancel_linked_reminders),
         summary_en=sanitize_multiline_text(summary_en, 2000),
         summary_hi=sanitize_multiline_text(summary_hi, 2000),
@@ -348,6 +421,7 @@ def consume_confirmation_proposal_atomic(
     *,
     now_utc: datetime | None = None,
     expected_action_ids: list[str] | None = None,
+    expected_cancel_linked_reminders: bool | None = None,
 ) -> ConfirmationProposalRecord:
     """Atomically claim a pending, unexpired, session-bound confirmation proposal for one-time execution."""
     now = _ensure_utc(now_utc) if now_utc is not None else datetime.now(UTC)
@@ -361,6 +435,17 @@ def consume_confirmation_proposal_atomic(
         raise PolicyRejectionError(
             "Confirmation proposal does not belong to the active session.",
             details={"proposal_id": proposal_id},
+        )
+
+    if (
+        expected_cancel_linked_reminders is not None
+        and bool(expected_cancel_linked_reminders) != bool(existing.cancel_linked_reminders)
+    ):
+        raise ConfirmationProposalError(
+            "Cancellation options changed after review; request a new confirmation proposal.",
+            code="CONFIRMATION_OPTIONS_CHANGED",
+            details={"proposal_id": proposal_id},
+            recovery_hint="Re-submit your undo choice with the desired linked-reminder option.",
         )
 
     _verify_plan_binding(db, existing, expected_action_ids=expected_action_ids)
@@ -503,3 +588,29 @@ def invalidate_proposals_for_session(db: Session, session_scope: str) -> int:
     result = db.execute(stmt)
     db.flush()
     return int(result.rowcount or 0)
+
+
+def invalidate_undo_proposals_for_target(db: Session, target_id: str) -> int:
+    """Invalidate pending undo confirmation proposals referencing a modified/deleted target record."""
+    if not target_id:
+        return 0
+    pending = list(
+        db.scalars(
+            select(ConfirmationProposalRecord)
+            .where(
+                ConfirmationProposalRecord.operation_type == "undo",
+                ConfirmationProposalRecord.status == "pending",
+            )
+            .execution_options(populate_existing=True)
+        ).all()
+    )
+    count = 0
+    for prop in pending:
+        binding = _load_target_binding(prop)
+        linked = binding.get("linked_revisions") or {}
+        if prop.target_record_id == target_id or binding.get("target_id") == target_id or target_id in linked:
+            prop.status = "invalidated"
+            count += 1
+    if count:
+        db.flush()
+    return count

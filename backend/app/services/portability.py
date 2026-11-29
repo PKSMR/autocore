@@ -5,7 +5,7 @@ import hashlib
 import hmac
 import io
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -18,16 +18,17 @@ from pydantic import (
     ValidationError,
     ValidationInfo,
 )
-from sqlalchemy import select
+from sqlalchemy import desc, select, update
 from sqlalchemy.orm import Session
 
-from app.core.errors import ValidationDomainError
+from app.core.errors import AutoCoreError, PolicyRejectionError, ValidationDomainError
 from app.core.security import sanitize_multiline_text, sanitize_single_line_text
 from app.persistence.database import transactional_session
 from app.persistence.models import (
     CalendarEvent,
     CommandTemplate,
     Contact,
+    ImportPreviewRecord,
     InstallationPreference,
     ReminderItem,
     TaskItem,
@@ -542,11 +543,99 @@ def _match_existing_event(db: Session, item: _ImportCalendarEvent) -> CalendarEv
     return None
 
 
-def preview_import_json(db: Session, payload: dict[str, Any] | str | bytes) -> dict[str, Any]:
-    """Validate an import bundle and detect duplicates/conflicts without mutating the database."""
+def compute_db_state_fingerprint(db: Session) -> str:
+    """Compute canonical fingerprint across portability domain tables to detect concurrent mutations."""
+    contacts = [
+        (c.id, c.name, c.phone_e164, c.email, c.relationship_label, _ensure_utc(c.updated_at).isoformat())
+        for c in db.scalars(select(Contact).order_by(Contact.id).execution_options(populate_existing=True)).all()
+    ]
+    tasks = [
+        (
+            t.id,
+            t.title,
+            t.description,
+            _ensure_utc(t.due_at_utc).isoformat() if t.due_at_utc else None,
+            t.status,
+            int(getattr(t, "revision", 1) or 1),
+            _ensure_utc(t.updated_at).isoformat(),
+        )
+        for t in db.scalars(select(TaskItem).order_by(TaskItem.id).execution_options(populate_existing=True)).all()
+    ]
+    events = [
+        (
+            e.id,
+            e.title,
+            e.location,
+            e.description,
+            _ensure_utc(e.start_at_utc).isoformat(),
+            _ensure_utc(e.end_at_utc).isoformat(),
+            e.status,
+            int(getattr(e, "revision", 1) or 1),
+            _ensure_utc(e.updated_at).isoformat(),
+        )
+        for e in db.scalars(select(CalendarEvent).order_by(CalendarEvent.id).execution_options(populate_existing=True)).all()
+    ]
+    reminders = [
+        (
+            r.id,
+            r.title,
+            _ensure_utc(r.remind_at_utc).isoformat(),
+            r.offset_minutes,
+            r.status,
+            int(getattr(r, "revision", 1) or 1),
+            _ensure_utc(r.updated_at).isoformat(),
+        )
+        for r in db.scalars(select(ReminderItem).order_by(ReminderItem.id).execution_options(populate_existing=True)).all()
+    ]
+    templates = [
+        (tp.id, tp.normalized_name, tp.command_text, _ensure_utc(tp.updated_at).isoformat())
+        for tp in db.scalars(select(CommandTemplate).order_by(CommandTemplate.id).execution_options(populate_existing=True)).all()
+    ]
+    pref = db.scalars(
+        select(InstallationPreference)
+        .where(InstallationPreference.id == "default")
+        .execution_options(populate_existing=True)
+    ).first()
+    pref_sig = (
+        (
+            pref.timezone,
+            pref.preferred_language,
+            pref.tts_enabled,
+            pref.ui_language,
+            _ensure_utc(pref.updated_at).isoformat(),
+        )
+        if pref is not None
+        else None
+    )
+    canonical = {
+        "contacts": contacts,
+        "tasks": tasks,
+        "events": events,
+        "reminders": reminders,
+        "templates": templates,
+        "preferences": pref_sig,
+    }
+    return hashlib.sha256(
+        json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def preview_import_json(
+    db: Session,
+    payload: dict[str, Any] | str | bytes,
+    *,
+    session_scope: str = "local_standalone",
+    replace_existing: bool | None = None,
+    ttl_seconds: int = 300,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Validate an import bundle, persist a short-lived server preview record, and detect duplicates."""
     bundle = _parse_and_validate_bundle(payload)
     _verify_bundle_relationships(db, bundle)
     preview_hash = compute_bundle_preview_hash(bundle)
+    db_fp = compute_db_state_fingerprint(db)
+    now_dt = _ensure_utc(now_utc) if now_utc is not None else datetime.now(UTC)
+    exp_dt = now_dt + timedelta(seconds=max(1, int(ttl_seconds)))
 
     duplicate_contacts: list[dict[str, str]] = []
     duplicate_templates: list[dict[str, str]] = []
@@ -562,7 +651,7 @@ def preview_import_json(db: Session, payload: dict[str, Any] | str | bytes) -> d
     for tpl in bundle.templates:
         match = _match_existing_template(db, tpl)
         if match is not None:
-            duplicate_templates.append({"incoming_name": tpl.name, "existing_id": match.id, "existing_name": match.name})
+            duplicate_templates.append({"incoming_name": tpl.name, "existing_id": match.id, "existing_name": tpl.name})
 
     for ev in bundle.calendar_events:
         match = _match_existing_event(db, ev)
@@ -579,10 +668,27 @@ def preview_import_json(db: Session, payload: dict[str, Any] | str | bytes) -> d
 
     pref_exists = bundle.preferences is not None and db.get(InstallationPreference, "default") is not None
 
+    rec = ImportPreviewRecord(
+        session_scope=sanitize_single_line_text(session_scope, 64) or "local_standalone",
+        preview_hash=preview_hash,
+        replace_existing=bool(replace_existing) if replace_existing is not None else None,
+        db_state_fingerprint=db_fp,
+        status="pending",
+        created_at_utc=now_dt,
+        expires_at_utc=exp_dt,
+        consumed_at_utc=None,
+    )
+    with transactional_session(db):
+        db.add(rec)
+        db.flush()
+
     return {
         "schema_version": bundle.schema_version,
         "valid": True,
+        "preview_id": rec.id,
         "preview_hash": preview_hash,
+        "replace_existing": rec.replace_existing,
+        "expires_at_utc": rec.expires_at_utc,
         "counts": {
             "contacts": {
                 "total": len(bundle.contacts),
@@ -631,8 +737,11 @@ def apply_import_json(
     replace_existing: bool = False,
     *,
     expected_preview_hash: str | None = None,
+    preview_id: str | None = None,
+    session_scope: str = "local_standalone",
+    now_utc: datetime | None = None,
 ) -> dict[str, Any]:
-    """Transactionally apply a validated JSON import bundle (never executing plans)."""
+    """Transactionally apply a validated JSON import bundle with single-use preview and state binding."""
     bundle = _parse_and_validate_bundle(payload)
     _verify_bundle_relationships(db, bundle)
     preview_hash = compute_bundle_preview_hash(bundle)
@@ -644,11 +753,105 @@ def apply_import_json(
             details={"expected_preview_hash": expected_preview_hash, "actual_preview_hash": preview_hash},
         )
 
+    now_dt = _ensure_utc(now_utc) if now_utc is not None else datetime.now(UTC)
+    clean_scope = sanitize_single_line_text(session_scope, 64) or "local_standalone"
     created = {"contacts": 0, "tasks": 0, "calendar_events": 0, "reminders": 0, "templates": 0, "preferences": 0}
     updated = {"contacts": 0, "tasks": 0, "calendar_events": 0, "reminders": 0, "templates": 0, "preferences": 0}
     skipped = {"contacts": 0, "tasks": 0, "calendar_events": 0, "reminders": 0, "templates": 0, "preferences": 0}
 
+    resolved_preview_id: str | None = None
+    replaced_target_ids: list[str] = []
+
     with transactional_session(db):
+        bound_preview: ImportPreviewRecord | None = None
+        if preview_id is not None:
+            bound_preview = db.scalars(
+                select(ImportPreviewRecord)
+                .where(ImportPreviewRecord.id == preview_id)
+                .execution_options(populate_existing=True)
+            ).first()
+            if bound_preview is None:
+                raise AutoCoreError(
+                    code="IMPORT_PREVIEW_NOT_FOUND",
+                    message=f"Import preview '{preview_id}' was not found.",
+                    status_code=404,
+                    recoverable=True,
+                )
+        elif expected_preview_hash is not None:
+            bound_preview = db.scalars(
+                select(ImportPreviewRecord)
+                .where(
+                    ImportPreviewRecord.session_scope == clean_scope,
+                    ImportPreviewRecord.preview_hash == expected_preview_hash,
+                )
+                .order_by(desc(ImportPreviewRecord.created_at_utc))
+                .execution_options(populate_existing=True)
+            ).first()
+
+        if bound_preview is not None:
+            if not hmac.compare_digest(bound_preview.session_scope, clean_scope):
+                raise PolicyRejectionError(
+                    "Import preview does not belong to the active session.",
+                    details={"preview_id": bound_preview.id},
+                )
+            if not hmac.compare_digest(bound_preview.preview_hash, preview_hash):
+                raise ValidationDomainError(
+                    "Import bundle does not match the previewed bundle hash (preview_hash mismatch).",
+                    details={"preview_id": bound_preview.id},
+                )
+            if bound_preview.status != "pending":
+                raise AutoCoreError(
+                    code="IMPORT_PREVIEW_ALREADY_USED",
+                    message=f"Import preview has already been '{bound_preview.status}'; preview again before applying.",
+                    status_code=409,
+                    recoverable=True,
+                )
+            if _ensure_utc(bound_preview.expires_at_utc) <= now_dt:
+                bound_preview.status = "expired"
+                db.flush()
+                raise AutoCoreError(
+                    code="IMPORT_PREVIEW_EXPIRED",
+                    message="Import preview has expired; preview the bundle again before applying.",
+                    status_code=409,
+                    recoverable=True,
+                )
+            if (
+                bound_preview.replace_existing is not None
+                and bool(replace_existing) != bool(bound_preview.replace_existing)
+            ):
+                raise AutoCoreError(
+                    code="IMPORT_OPTIONS_CHANGED",
+                    message="Import replacement option changed after preview; run Preview import again before applying.",
+                    status_code=409,
+                    recoverable=True,
+                )
+            current_fp = compute_db_state_fingerprint(db)
+            if not hmac.compare_digest(current_fp, bound_preview.db_state_fingerprint):
+                raise AutoCoreError(
+                    code="IMPORT_PREVIEW_STALE",
+                    message="Database records changed after this import was previewed; run Preview import again.",
+                    status_code=409,
+                    recoverable=True,
+                )
+            claim = db.execute(
+                update(ImportPreviewRecord)
+                .where(
+                    ImportPreviewRecord.id == bound_preview.id,
+                    ImportPreviewRecord.session_scope == clean_scope,
+                    ImportPreviewRecord.status == "pending",
+                    ImportPreviewRecord.expires_at_utc > now_dt,
+                )
+                .values(status="consumed", consumed_at_utc=now_dt)
+                .execution_options(synchronize_session="fetch")
+            )
+            if claim.rowcount != 1:
+                raise AutoCoreError(
+                    code="IMPORT_PREVIEW_ALREADY_USED",
+                    message="Import preview was concurrently consumed or invalidated.",
+                    status_code=409,
+                    recoverable=True,
+                )
+            resolved_preview_id = bound_preview.id
         if bundle.preferences is not None:
             p_in = bundle.preferences
             tz = _validate_strict_timezone(p_in.timezone, "preferences")
@@ -744,6 +947,7 @@ def apply_import_json(
                     match.description = desc_txt
                     match.status = ev.status
                     updated["calendar_events"] += 1
+                    replaced_target_ids.append(match.id)
                 else:
                     skipped["calendar_events"] += 1
             else:
@@ -782,6 +986,7 @@ def apply_import_json(
                     match.status = t.status
                     match.completed_at = comp_utc
                     updated["tasks"] += 1
+                    replaced_target_ids.append(match.id)
                 else:
                     skipped["tasks"] += 1
             else:
@@ -823,6 +1028,7 @@ def apply_import_json(
                     match.status = r.status
                     match.delivered_at = deliv_utc
                     updated["reminders"] += 1
+                    replaced_target_ids.append(match.id)
                 else:
                     skipped["reminders"] += 1
             else:
@@ -879,10 +1085,17 @@ def apply_import_json(
                 )
                 created["templates"] += 1
 
+        if replaced_target_ids:
+            from app.services.confirmations import invalidate_undo_proposals_for_target
+
+            for tid in replaced_target_ids:
+                invalidate_undo_proposals_for_target(db, tid)
+
         db.flush()
 
     return {
         "schema_version": bundle.schema_version,
+        "preview_id": resolved_preview_id,
         "preview_hash": preview_hash,
         "replace_existing": replace_existing,
         "created": created,

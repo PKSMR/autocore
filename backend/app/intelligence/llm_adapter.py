@@ -949,6 +949,11 @@ def _apply_post_llm_safety_guards(
                     if det_rec and det_rec.lower() not in pronoun_recs:
                         if llm_rec in pronoun_recs or det_rec.lower() in bounded_text.lower():
                             act.params["recipient_query"] = det_rec
+                    elif det_rec.lower() in pronoun_recs:
+                        llm_tokens = [tok for tok in re.findall(r"[a-z0-9@.+]+", llm_rec) if len(tok) >= 2]
+                        text_l = bounded_text.lower()
+                        if not llm_tokens or not any(tok in text_l for tok in llm_tokens):
+                            act.params["recipient_query"] = det_rec or "unknown"
                 if act.action_type == "reminder_create":
                     if act.params.get("offset_minutes") is None and det_match.params.get("offset_minutes") is not None:
                         act.params["offset_minutes"] = det_match.params["offset_minutes"]
@@ -959,9 +964,18 @@ def _apply_post_llm_safety_guards(
             return det_check
         else:
             # Deterministic was incomplete: allow genuine LLM completion if it is a valid superset or fills missing entities;
+            # preserve dangling-pronoun communication clarifications instead of masking them with intent_confirmation;
             # on material disagreement (neither is a superset of the other), clarify rather than blindly merging.
             is_superset = all(llm_counts[k] >= det_counts[k] for k in det_counts)
             if not is_superset:
+                has_unresolved_comm_recipient = any(
+                    a.action_type in {"whatsapp_prepare", "email_draft"}
+                    and str(a.params.get("recipient_query") or "").strip().lower()
+                    in {"", "unknown", "him", "her", "them", "usko", "unko", "use"}
+                    for a in det_check.actions
+                )
+                if has_unresolved_comm_recipient:
+                    return det_check
                 if "uncertainty_prompt" not in det_check.actions[0].params:
                     det_labels = ", ".join(sorted(det_types))
                     llm_labels = ", ".join(sorted(llm_counts.keys()))
@@ -975,6 +989,20 @@ def _apply_post_llm_safety_guards(
                         "allowed_format": "choice",
                     }
                 return det_check
+            pronoun_recs = {"", "unknown", "him", "her", "them", "usko", "unko", "use"}
+            text_l = bounded_text.lower()
+            has_det_unresolved = any(
+                da.action_type in {"whatsapp_prepare", "email_draft"}
+                and str(da.params.get("recipient_query") or "").strip().lower() in pronoun_recs
+                for da in det_check.actions
+            )
+            if has_det_unresolved:
+                for act in filtered:
+                    if act.action_type in {"whatsapp_prepare", "email_draft"}:
+                        llm_rec = str(act.params.get("recipient_query") or "").strip().lower()
+                        llm_tokens = [tok for tok in re.findall(r"[a-z0-9@.+]+", llm_rec) if len(tok) >= 2]
+                        if not llm_tokens or not any(tok in text_l for tok in llm_tokens):
+                            act.params["recipient_query"] = "unknown"
 
         # Guarantee referential integrity across all retained action refs after arbitration
         valid_ids = {a.ref_id for a in filtered}

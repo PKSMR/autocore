@@ -14,7 +14,7 @@ from app.core.errors import NotFoundError, StalePlanVersionError, ValidationDoma
 from app.persistence.models import ActionRecord, ApprovalRecord, ExecutionAttempt, Plan
 from app.planning.engine import recompute_plan_states
 from app.policy.engine import evaluate_action_policy, has_valid_approval
-from app.schemas.actions import ActionStatus, ErrorClassification
+from app.schemas.actions import ActionStatus, ActionType, ErrorClassification
 
 _NON_APPROVABLE_ACTION_STATUSES = {
     ActionStatus.COMPLETED.value,
@@ -329,6 +329,21 @@ def execute_plan(
 
         if final_result.final_status in {ActionStatus.COMPLETED, ActionStatus.AWAITING_USER_ACTION} and final_result.payload:
             resolved_payloads[action.id] = final_result.payload
+        if (
+            final_result.final_status == ActionStatus.COMPLETED
+            and final_result.external_ref
+            and action.action_type in {
+                ActionType.TASK_COMPLETE.value,
+                ActionType.TASK_REOPEN.value,
+                ActionType.TASK_RENAME.value,
+                ActionType.CALENDAR_RESCHEDULE.value,
+                ActionType.REMINDER_RESCHEDULE.value,
+                ActionType.REMINDER_CANCEL.value,
+            }
+        ):
+            from app.services.confirmations import invalidate_undo_proposals_for_target
+
+            invalidate_undo_proposals_for_target(db, final_result.external_ref)
 
         recompute_plan_states(db, plan)
         db.commit()

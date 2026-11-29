@@ -492,12 +492,28 @@ class UndoEligibleTargetResponse(BaseModel):
     target_type: str
     target_id: str
     target_title: str | None = None
+    target_description: str | None = None
+    target_status: str | None = None
+    target_scheduled_at_utc: str | None = None
+    target_timezone: str | None = None
+    target_created_at: str | None = None
+    target_revision: int | None = None
     target_updated_at: str | None = None
+    compensation_operation: str | None = None
+    linked_summary: str | None = None
     completed_at: str
+
+
+class UndoProposeRequest(StrictAPIModel):
+    action_id: str = Field(min_length=1, max_length=32)
+    expected_target_revision: int | None = Field(default=None, ge=1)
+    expected_target_updated_at: datetime | None = None
+    cancel_linked_reminders: bool = False
 
 
 class UndoExecuteRequest(StrictAPIModel):
     action_id: str = Field(min_length=1, max_length=32)
+    expected_target_revision: int | None = Field(default=None, ge=1)
     expected_target_updated_at: datetime | None = None
     cancel_linked_reminders: bool = False
 
@@ -519,13 +535,17 @@ class UndoExecuteResponse(BaseModel):
 class ImportPreviewResponse(BaseModel):
     schema_version: str
     valid: bool
+    preview_id: str | None = None
     preview_hash: str | None = None
+    replace_existing: bool | None = None
+    expires_at_utc: UTCDatetime | None = None
     counts: dict[str, Any]
     duplicates: dict[str, Any]
 
 
 class ImportApplyResponse(BaseModel):
     schema_version: str
+    preview_id: str | None = None
     preview_hash: str | None = None
     replace_existing: bool
     created: dict[str, int]
