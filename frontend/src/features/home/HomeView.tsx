@@ -949,11 +949,17 @@ export function HomeView() {
 
           {workflow.error && (!activePlan || workflow.lastErrorOrigin === "interpret") && (
             <Alert
-              variant={workflow.error.isPolicyRejected ? "error" : "warning"}
+              variant={
+                workflow.error.isPolicyRejected && !workflow.error.isUnmatchedUnsupported
+                  ? "error"
+                  : "warning"
+              }
               title={
-                workflow.error.isPolicyRejected
-                  ? t("home.policyRejectedTitle")
-                  : t("home.interpretErrorTitle")
+                workflow.error.isUnmatchedUnsupported
+                  ? t("home.unsupportedTitle")
+                  : workflow.error.isPolicyRejected
+                    ? t("home.policyRejectedTitle")
+                    : t("home.interpretErrorTitle")
               }
               actions={
                 <Button variant="quiet" onClick={workflow.dismissNotices}>

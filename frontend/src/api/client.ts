@@ -115,6 +115,14 @@ export class ApiError extends Error {
     return this.status === 403 && this.code === "POLICY_REJECTED";
   }
 
+  get isUnmatchedUnsupported(): boolean {
+    if (!this.isPolicyRejected) return false;
+    if (this.details?.reason_kind === "unmatched") return true;
+    return /^(I could not match|Didn't catch a supported action|No actions were created)/i.test(
+      this.message,
+    );
+  }
+
   get isUnauthenticated(): boolean {
     return this.status === 401 || this.code === "UNAUTHENTICATED";
   }

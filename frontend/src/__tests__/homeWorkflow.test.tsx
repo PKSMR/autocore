@@ -361,7 +361,33 @@ describe("Command Interpretation, Capability States, & Plan Preview", () => {
     await user.click(screen.getByRole("button", { name: /Review my plan/i }));
 
     expect((await screen.findAllByText(/Shell commands are not permitted\./i)).length).toBeGreaterThan(0);
+    expect(screen.getByText(/Instruction not permitted/i)).toBeInTheDocument();
     expect(textarea.value).toBe("run bash rm -rf /");
+  });
+
+  it("shows Request not supported (not Instruction not permitted) when a benign input has no matched action", async () => {
+    vi.spyOn(autoCoreApi, "interpretCommand").mockRejectedValueOnce(
+      new ApiError({
+        status: 403,
+        code: "POLICY_REJECTED",
+        message: "Didn't catch a supported action. Try asking for a calendar event, task, reminder, WhatsApp message, or email draft.",
+        details: { reason_kind: "unmatched" },
+        recoverable: false,
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /Review my plan/i })).toBeEnabled(),
+    );
+
+    const textarea = screen.getByLabelText(/Your instruction/i) as HTMLTextAreaElement;
+    await user.type(textarea, "testing random text");
+    await user.click(screen.getByRole("button", { name: /Review my plan/i }));
+
+    expect(await screen.findByText(/Request not supported/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Instruction not permitted/i)).not.toBeInTheDocument();
   });
 
   it("supports preference hydration without overwriting in-flight user changes and handles unavailable backend gracefully", async () => {

@@ -1802,8 +1802,8 @@ def parse_command_deterministic(
             language_detected=lang,  # type: ignore[arg-type]
             summary="Could not map instruction to a supported action.",
             unsupported_reason=(
-                "I could not match this instruction to a supported local action "
-                "(calendar event, .ics export, task, reminder, WhatsApp draft, or email draft)."
+                "Didn't catch a supported action. Try asking for a calendar event, "
+                "task, reminder, WhatsApp message, or email draft."
             ),
         )
 

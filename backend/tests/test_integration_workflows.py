@@ -248,6 +248,12 @@ def test_scenario_i_j_security_and_speech_unavailable(client: TestClient):
         r = client.post("/api/v1/commands/interpret", json={"text": malicious})
         assert r.status_code == 403
         assert r.json()["error"]["code"] == "POLICY_REJECTED"
+        assert r.json()["error"]["details"]["reason_kind"] == "policy"
+
+    unmatched = client.post("/api/v1/commands/interpret", json={"text": "testing random unmatched phrase"})
+    assert unmatched.status_code == 403
+    assert unmatched.json()["error"]["code"] == "POLICY_REJECTED"
+    assert unmatched.json()["error"]["details"]["reason_kind"] == "unmatched"
 
     # Disallowed cross-origin request rejected
     bad_origin = client.post(

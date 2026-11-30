@@ -245,11 +245,13 @@ export function PlanStatusBanner({
 
       {error && (
         <Alert
-          variant={error.isPolicyRejected ? "error" : "warning"}
+          variant={error.isPolicyRejected && !error.isUnmatchedUnsupported ? "error" : "warning"}
           title={
-            error.isPolicyRejected
-              ? t("home.policyRejectedTitle")
-              : tx("extra.couldNotComplete")
+            error.isUnmatchedUnsupported
+              ? t("home.unsupportedTitle")
+              : error.isPolicyRejected
+                ? t("home.policyRejectedTitle")
+                : tx("extra.couldNotComplete")
           }
           actions={
             <Button variant="quiet" onClick={onDismissNotices}>

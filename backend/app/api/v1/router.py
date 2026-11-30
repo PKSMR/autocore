@@ -469,8 +469,14 @@ def interpret_and_plan(
             interpret_sem.release()
 
     if intel.kind == "unsupported":
+        reason_text = intel.unsupported_reason or "This request is not supported by AutoCore."
+        is_safety_policy = (
+            "safety policy" in (intel.summary or "").lower()
+            or "cannot execute" in reason_text.lower()
+        )
         raise PolicyRejectionError(
-            intel.unsupported_reason or "This request is not supported by AutoCore."
+            reason_text,
+            details={"reason_kind": "policy" if is_safety_policy else "unmatched"},
         )
     if intel.kind in {"approval", "rejection"}:
         raise ValidationDomainError(
